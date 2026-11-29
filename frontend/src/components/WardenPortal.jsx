@@ -153,19 +153,37 @@ export default function WardenPortal({ user, apiUrl, modules }) {
 
   useEffect(() => {
     if (page !== 'biometric_attendance' && page !== 'leave_passes') return undefined;
+    let active = true;
+    let inFlight = false;
+    let activeController = null;
     const timer = window.setInterval(async () => {
+      if (!active || inFlight) return;
+      inFlight = true;
+      const controller = new AbortController();
+      activeController = controller;
       const leaveVersion = leavePassVersionRef.current;
       const logVersion = attendanceLogVersionRef.current;
       try {
-        const response = await apiFetch(`${apiUrl}/api/portal/bootstrap?hostel_block=${encodeURIComponent(hostelBlock)}`);
+        const response = await apiFetch(`${apiUrl}/api/portal/bootstrap?hostel_block=${encodeURIComponent(hostelBlock)}`, {
+          signal: controller.signal
+        });
         const data = await readResponse(response, 'Could not refresh attendance logs.');
+        if (!active || controller.signal.aborted) return;
         if (logVersion === attendanceLogVersionRef.current) updateAttendanceLogs(data.attendance_logs || []);
         if (leaveVersion === leavePassVersionRef.current) updateLeavePasses(data.leave_passes || []);
       } catch (error) {
+        if (!active || controller.signal.aborted || error?.name === 'AbortError') return;
         setMsg(error.message || 'Could not refresh attendance logs.');
+      } finally {
+        if (activeController === controller) activeController = null;
+        inFlight = false;
       }
     }, 30000);
-    return () => window.clearInterval(timer);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      activeController?.abort();
+    };
   }, [apiUrl, hostelBlock, page, updateAttendanceLogs, updateLeavePasses]);
 
   const handleOpenEditStudent = (st) => {

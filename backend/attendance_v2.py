@@ -1,3 +1,4 @@
+import asyncio
 import csv
 import base64
 import hashlib
@@ -541,6 +542,32 @@ def _beacon(conn, backend, beacon_id, scope=None):
     return result
 
 
+def _beacons_by_id(conn, backend, beacon_ids, scope_by_id=None):
+    unique_ids = []
+    seen = set()
+    for beacon_id in beacon_ids:
+        if beacon_id and beacon_id not in seen:
+            seen.add(beacon_id)
+            unique_ids.append(beacon_id)
+    if not unique_ids:
+        return {}
+    placeholders = ", ".join("?" for _ in unique_ids)
+    rows = backend["db_exec"](
+        conn,
+        f"SELECT * FROM attendance_v2_beacons WHERE college_id = ? AND id IN ({placeholders})",
+        (backend["ACTIVE_COLLEGE_ID"].get(), *unique_ids),
+    ).fetchall()
+    by_id = {row["id"]: dict(row) for row in rows}
+    for beacon_id in unique_ids:
+        result = by_id.get(beacon_id)
+        if not result:
+            raise HTTPException(status_code=404, detail="Beacon not found.")
+        expected_scope = scope_by_id.get(beacon_id) if scope_by_id else None
+        if expected_scope and result["scope"] != expected_scope:
+            raise HTTPException(status_code=400, detail=f"A {expected_scope.lower()} beacon is required.")
+    return by_id
+
+
 def _session_roster(conn, backend, session):
     db_exec = backend["db_exec"]
     college_id = backend["ACTIVE_COLLEGE_ID"].get()
@@ -814,38 +841,46 @@ def _report_data(conn, backend, session):
     }
 
 
+def _sweep_expired_sessions(backend):
+    reports_to_email = []
+    tenant_token = backend["ACTIVE_COLLEGE_ID"].set("*")
+    conn = None
+    try:
+        conn = backend["get_conn"]()
+        rows = backend["db_exec"](
+            conn,
+            "SELECT * FROM attendance_v2_sessions WHERE status = 'OPEN' AND expires_at IS NOT NULL",
+        ).fetchall()
+        for row in rows:
+            session = dict(row)
+            expiry = _parse_time(session.get("expires_at"))
+            if expiry and expiry <= _now():
+                session_token = backend["ACTIVE_COLLEGE_ID"].set(session["college_id"])
+                try:
+                    _close_session(conn, backend, session)
+                    report = _report_data(conn, backend, session)
+                    conn.commit()
+                    if report and report.get("report_email_verified") and report.get("report_email"):
+                        reports_to_email.append(report)
+                finally:
+                    backend["ACTIVE_COLLEGE_ID"].reset(session_token)
+    except Exception:
+        if conn:
+            conn.rollback()
+        logger.exception("Attendance-v2 session expiry worker failed")
+    finally:
+        if conn:
+            conn.close()
+        backend["ACTIVE_COLLEGE_ID"].reset(tenant_token)
+    return reports_to_email
+
+
 async def expire_sessions_worker(backend):
     while True:
-        await __import__("asyncio").sleep(10)
-        tenant_token = backend["ACTIVE_COLLEGE_ID"].set("*")
-        conn = None
-        try:
-            conn = backend["get_conn"]()
-            rows = backend["db_exec"](
-                conn,
-                "SELECT * FROM attendance_v2_sessions WHERE status = 'OPEN' AND expires_at IS NOT NULL",
-            ).fetchall()
-            for row in rows:
-                session = dict(row)
-                expiry = _parse_time(session.get("expires_at"))
-                if expiry and expiry <= _now():
-                    session_token = backend["ACTIVE_COLLEGE_ID"].set(session["college_id"])
-                    try:
-                        _close_session(conn, backend, session)
-                        report = _report_data(conn, backend, session)
-                        conn.commit()
-                        if report and report.get("report_email_verified") and report.get("report_email"):
-                            await __import__("asyncio").to_thread(_email_report_safely, report)
-                    finally:
-                        backend["ACTIVE_COLLEGE_ID"].reset(session_token)
-        except Exception:
-            if conn:
-                conn.rollback()
-            logger.exception("Attendance-v2 session expiry worker failed")
-        finally:
-            if conn:
-                conn.close()
-            backend["ACTIVE_COLLEGE_ID"].reset(tenant_token)
+        await asyncio.sleep(10)
+        reports_to_email = await asyncio.to_thread(_sweep_expired_sessions, backend)
+        for report in reports_to_email:
+            await asyncio.to_thread(_email_report_safely, report)
 
 
 @router.get("/beacons")
@@ -1548,15 +1583,7 @@ def start_session(body: SessionInput, request: Request):
         conn.close()
 
 
-def _get_session(conn, backend, session_id):
-    row = backend["db_exec"](
-        conn,
-        "SELECT * FROM attendance_v2_sessions WHERE college_id = ? AND id = ?",
-        (backend["ACTIVE_COLLEGE_ID"].get(), session_id),
-    ).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="Attendance session not found.")
-    session = dict(row)
+def _ensure_session_nonce(conn, backend, session):
     if session["status"] == "OPEN" and not _session_expired(session):
         nonce_expiry = _parse_time(session["nonce_expires_at"])
         if not nonce_expiry or nonce_expiry <= _now():
@@ -1571,10 +1598,21 @@ def _get_session(conn, backend, session_id):
                 """,
                 (
                     session["current_nonce"], session["nonce_expires_at"],
-                    backend["ACTIVE_COLLEGE_ID"].get(), session_id,
+                    backend["ACTIVE_COLLEGE_ID"].get(), session["id"],
                 ),
             )
     return session
+
+
+def _get_session(conn, backend, session_id):
+    row = backend["db_exec"](
+        conn,
+        "SELECT * FROM attendance_v2_sessions WHERE college_id = ? AND id = ?",
+        (backend["ACTIVE_COLLEGE_ID"].get(), session_id),
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Attendance session not found.")
+    return _ensure_session_nonce(conn, backend, dict(row))
 
 
 def _session_expired(session):
@@ -1991,10 +2029,11 @@ def ingest_reverse_ble_batch(body: ReverseBleBatchInput, request: Request):
 def list_open_sessions(request: Request, scope: Optional[str] = None):
     actor = _require_roles(request, "Faculty", "Warden", "Dean")
     backend = request.app.state.attendance_v2_backend
+    college_id = backend["ACTIVE_COLLEGE_ID"].get()
     conn = backend["get_conn"]()
     try:
         query = "SELECT * FROM attendance_v2_sessions WHERE college_id = ? AND status = 'OPEN'"
-        params = [backend["ACTIVE_COLLEGE_ID"].get()]
+        params = [college_id]
         if scope:
             scope = _validate_scope(scope)
             _require_feature(request, "class_attendance" if scope == "CLASS" else "hostel_attendance")
@@ -2004,24 +2043,104 @@ def list_open_sessions(request: Request, scope: Optional[str] = None):
             query += " AND UPPER(created_by) = ?"
             params.append(str(actor["user_id"]).upper())
         rows = backend["db_exec"](conn, query + " ORDER BY created_at DESC", tuple(params)).fetchall()
-        result = []
+        active_sessions = []
+        nonce_updated = False
         for row in rows:
-            session = _get_session(conn, backend, dict(row)["id"])
+            session = dict(row)
             if session["status"] != "OPEN" or _session_expired(session):
                 continue
             _require_feature(request, "class_attendance" if session["scope"] == "CLASS" else "hostel_attendance")
-            roster = _session_roster(conn, backend, session)
+            previous_nonce = session.get("current_nonce")
+            session = _ensure_session_nonce(conn, backend, session)
+            if session.get("current_nonce") != previous_nonce:
+                nonce_updated = True
+            active_sessions.append(session)
+        if not active_sessions:
+            return []
+
+        session_ids = [item["id"] for item in active_sessions]
+        rec_placeholders = ", ".join("?" for _ in session_ids)
+        record_rows = backend["db_exec"](
+            conn,
+            f"SELECT * FROM attendance_v2_records WHERE college_id = ? AND session_id IN ({rec_placeholders})",
+            (college_id, *session_ids),
+        ).fetchall()
+        records_by_session = {}
+        for rec in record_rows:
+            rec_dict = dict(rec)
+            sid = rec_dict["session_id"]
+            records_by_session.setdefault(sid, {})[str(rec_dict["student_id"]).upper()] = rec_dict
+
+        structured_class_ids = [
+            item["id"] for item in active_sessions
+            if item["scope"] == "CLASS" and item.get("department") and item.get("year") and item.get("division")
+        ]
+        roster_by_session = {}
+        if structured_class_ids:
+            roster_placeholders = ", ".join("?" for _ in structured_class_ids)
+            roster_rows = backend["db_exec"](
+                conn,
+                f"""
+                SELECT session_id, student_id, roll_no, student_name
+                FROM attendance_v2_session_roster
+                WHERE college_id = ? AND session_id IN ({roster_placeholders})
+                ORDER BY UPPER(roll_no), roll_no
+                """,
+                (college_id, *structured_class_ids),
+            ).fetchall()
+            for r_row in roster_rows:
+                roster_by_session.setdefault(r_row["session_id"], []).append(r_row)
+
+        course_ids = list({item["course_id"] for item in active_sessions if item["scope"] == "CLASS" and item.get("course_id")})
+        courses_by_id = {}
+        if course_ids:
+            c_placeholders = ", ".join("?" for _ in course_ids)
+            c_rows = backend["db_exec"](
+                conn,
+                f"SELECT id, code, title FROM attendance_v2_courses WHERE college_id = ? AND id IN ({c_placeholders})",
+                (college_id, *course_ids),
+            ).fetchall()
+            courses_by_id = {c_row["id"]: dict(c_row) for c_row in c_rows}
+
+        faculty_ids = list({str(item["created_by"]).upper() for item in active_sessions if item["scope"] == "CLASS" and item.get("created_by")})
+        faculty_by_id = {}
+        if faculty_ids:
+            f_placeholders = ", ".join("?" for _ in faculty_ids)
+            f_rows = backend["db_exec"](
+                conn,
+                f"SELECT user_id, full_name FROM users WHERE college_id = ? AND UPPER(user_id) IN ({f_placeholders})",
+                (college_id, *faculty_ids),
+            ).fetchall()
+            faculty_by_id = {str(f_row["user_id"]).upper(): f_row["full_name"] for f_row in f_rows}
+
+        result = []
+        for session in active_sessions:
+            sid = session["id"]
+            if sid in roster_by_session or (
+                session["scope"] == "CLASS" and session.get("department") and session.get("year") and session.get("division")
+            ):
+                base_rows = roster_by_session.get(sid, [])
+                by_student = records_by_session.get(sid, {})
+                roster = []
+                for r_row in base_rows:
+                    student_id = r_row["student_id"]
+                    record = by_student.get(str(student_id).upper()) if student_id else None
+                    roster.append({
+                        "student_id": student_id,
+                        "roll_no": r_row["roll_no"],
+                        "student_name": r_row["student_name"],
+                        "status": record["status"] if record else "ABSENT",
+                        "method": record.get("method") if record else None,
+                        "marked_at": record.get("marked_at") if record else None,
+                        "override_reason": record.get("override_reason") if record else None,
+                    })
+            else:
+                roster = _session_roster(conn, backend, session)
             session["students"] = roster
             session["present_count"] = sum(item["status"] == "PRESENT" for item in roster)
             session["absent_count"] = sum(item["status"] == "ABSENT" for item in roster)
             if session["scope"] == "CLASS":
-                course = None
-                if session.get("course_id"):
-                    course = backend["db_exec"](
-                        conn,
-                        "SELECT code, title FROM attendance_v2_courses WHERE college_id = ? AND id = ?",
-                        (backend["ACTIVE_COLLEGE_ID"].get(), session["course_id"]),
-                    ).fetchone()
+                course = courses_by_id.get(session.get("course_id")) if session.get("course_id") else None
                 session["class_group"] = " · ".join(
                     item for item in (
                         session.get("department"), session.get("year"), session.get("division")
@@ -2029,14 +2148,11 @@ def list_open_sessions(request: Request, scope: Optional[str] = None):
                 )
                 session["course_code"] = course["code"] if course else session["class_group"]
                 session["course_title"] = course["title"] if course else "Class attendance"
-                faculty = backend["db_exec"](
-                    conn,
-                    "SELECT full_name FROM users WHERE college_id = ? AND UPPER(user_id) = ?",
-                    (backend["ACTIVE_COLLEGE_ID"].get(), str(session["created_by"]).upper()),
-                ).fetchone()
-                session["faculty_name"] = faculty["full_name"] if faculty else session["created_by"]
+                creator_key = str(session["created_by"]).upper()
+                session["faculty_name"] = faculty_by_id.get(creator_key) or session["created_by"]
             result.append(session)
-        conn.commit()
+        if nonce_updated:
+            conn.commit()
         return result
     except Exception:
         conn.rollback()
@@ -2113,33 +2229,67 @@ def student_open_sessions(request: Request):
                 student["user_id"].upper(), college_id, *enabled_scopes,
             ),
         ).fetchall()
-        sessions = []
+        active_sessions = []
+        nonce_updated = False
+        all_beacon_ids = []
+        beacon_scopes = {}
+        course_ids = []
+        faculty_ids = []
         for row in rows:
-            session = _get_session(conn, backend, dict(row)["id"])
+            session = dict(row)
             if session["status"] != "OPEN" or _session_expired(session):
                 continue
             _require_feature(request, "class_attendance" if session["scope"] == "CLASS" else "hostel_attendance")
-            beacon = _beacon(conn, backend, session["beacon_id"], session["scope"])
+            previous_nonce = session.get("current_nonce")
+            session = _ensure_session_nonce(conn, backend, session)
+            if session.get("current_nonce") != previous_nonce:
+                nonce_updated = True
             allowed_beacon_ids = json.loads(session.get("beacon_ids_json") or "[]") or [session["beacon_id"]]
-            beacons = [
-                _beacon(conn, backend, beacon_id, session["scope"])
-                for beacon_id in allowed_beacon_ids
-            ]
-            course = None
+            for bid in [session["beacon_id"], *allowed_beacon_ids]:
+                if bid:
+                    all_beacon_ids.append(bid)
+                    beacon_scopes.setdefault(bid, session["scope"])
             if session["scope"] == "CLASS":
                 if session.get("course_id"):
-                    course = backend["db_exec"](
-                        conn,
-                        "SELECT code, title FROM attendance_v2_courses WHERE college_id = ? AND id = ?",
-                        (college_id, session["course_id"]),
-                    ).fetchone()
-                faculty = backend["db_exec"](
-                    conn,
-                    "SELECT full_name FROM users WHERE college_id = ? AND UPPER(user_id) = ?",
-                    (college_id, str(session["created_by"]).upper()),
-                ).fetchone()
-            else:
-                faculty = None
+                    course_ids.append(session["course_id"])
+                if session.get("created_by"):
+                    faculty_ids.append(str(session["created_by"]).upper())
+            active_sessions.append((session, allowed_beacon_ids))
+        if not active_sessions:
+            return []
+
+        beacons_map = _beacons_by_id(conn, backend, all_beacon_ids, beacon_scopes)
+        courses_map = {}
+        unique_course_ids = list(dict.fromkeys(course_ids))
+        if unique_course_ids:
+            c_placeholders = ", ".join("?" for _ in unique_course_ids)
+            c_rows = backend["db_exec"](
+                conn,
+                f"SELECT id, code, title FROM attendance_v2_courses WHERE college_id = ? AND id IN ({c_placeholders})",
+                (college_id, *unique_course_ids),
+            ).fetchall()
+            courses_map = {c_row["id"]: dict(c_row) for c_row in c_rows}
+        faculty_map = {}
+        unique_faculty_ids = list(dict.fromkeys(faculty_ids))
+        if unique_faculty_ids:
+            f_placeholders = ", ".join("?" for _ in unique_faculty_ids)
+            f_rows = backend["db_exec"](
+                conn,
+                f"SELECT user_id, full_name FROM users WHERE college_id = ? AND UPPER(user_id) IN ({f_placeholders})",
+                (college_id, *unique_faculty_ids),
+            ).fetchall()
+            faculty_map = {str(f_row["user_id"]).upper(): f_row["full_name"] for f_row in f_rows}
+
+        sessions = []
+        for session, allowed_beacon_ids in active_sessions:
+            beacon = beacons_map[session["beacon_id"]]
+            beacons = [beacons_map[beacon_id] for beacon_id in allowed_beacon_ids]
+            course = courses_map.get(session.get("course_id")) if session["scope"] == "CLASS" else None
+            faculty_name = (
+                faculty_map.get(str(session["created_by"]).upper())
+                if session["scope"] == "CLASS" and session.get("created_by")
+                else None
+            )
             class_group = " · ".join(
                 item for item in (
                     session.get("department"), session.get("year"), session.get("division")
@@ -2150,7 +2300,7 @@ def student_open_sessions(request: Request):
                 "rp_id": rp_id,
                 "course_code": course["code"] if course else class_group,
                 "course_title": course["title"] if course else "Class attendance",
-                "faculty_name": faculty["full_name"] if faculty else session.get("created_by"),
+                "faculty_name": faculty_name if faculty_name else session.get("created_by"),
                 "class_group": class_group,
                 "beacon": {
                     "name": beacon["name"],
@@ -2165,7 +2315,8 @@ def student_open_sessions(request: Request):
                     "min_rssi": item["min_rssi"],
                 } for item in beacons],
             })
-        conn.commit()
+        if nonce_updated:
+            conn.commit()
         return sessions
     except Exception:
         conn.rollback()
@@ -2244,11 +2395,18 @@ def override_attendance(session_id: str, body: OverrideInput, request: Request):
 def get_session_attendance_audit(session_id: str, request: Request):
     actor = _require_roles(request, "Faculty", "Warden", "Dean")
     backend = request.app.state.attendance_v2_backend
+    college_id = backend["ACTIVE_COLLEGE_ID"].get()
     conn = backend["get_conn"]()
     try:
-        session = _get_session(conn, backend, session_id)
-        _require_feature(request, "class_attendance" if session["scope"] == "CLASS" else "hostel_attendance")
-        if session["created_by"] != actor["user_id"] and str(actor["role"]).upper() != "DEAN":
+        session_row = backend["db_exec"](
+            conn,
+            "SELECT scope, created_by FROM attendance_v2_sessions WHERE college_id = ? AND id = ?",
+            (college_id, session_id),
+        ).fetchone()
+        if not session_row:
+            raise HTTPException(status_code=404, detail="Attendance session not found.")
+        _require_feature(request, "class_attendance" if session_row["scope"] == "CLASS" else "hostel_attendance")
+        if session_row["created_by"] != actor["user_id"] and str(actor["role"]).upper() != "DEAN":
             raise HTTPException(status_code=403, detail="Only the session owner can review its audit log.")
         rows = backend["db_exec"](
             conn,
@@ -2263,13 +2421,9 @@ def get_session_attendance_audit(session_id: str, request: Request):
             WHERE a.college_id = ? AND a.session_id = ?
             ORDER BY a.created_at DESC
             """,
-            (backend["ACTIVE_COLLEGE_ID"].get(), session_id),
+            (college_id, session_id),
         ).fetchall()
-        conn.commit()
         return [dict(row) for row in rows]
-    except Exception:
-        conn.rollback()
-        raise
     finally:
         conn.close()
 
@@ -3496,46 +3650,51 @@ def device_status(request: Request):
     student = _require_roles(request, "Student")
     _require_attendance_enabled(request)
     backend = request.app.state.attendance_v2_backend
+    college_id = backend["ACTIVE_COLLEGE_ID"].get()
+    uid = student["user_id"].upper()
     conn = backend["get_conn"]()
     try:
-        device = backend["db_exec"](
+        status_row = backend["db_exec"](
             conn,
-            "SELECT locked_at FROM attendance_v2_student_devices WHERE college_id = ? AND UPPER(student_id) = ?",
-            (backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"].upper()),
+            """
+            SELECT
+                (SELECT locked_at FROM attendance_v2_student_devices
+                 WHERE college_id = ? AND UPPER(student_id) = ? LIMIT 1) AS locked_at,
+                (SELECT CASE WHEN COALESCE(biometric_cred_id, '') <> ''
+                                  OR COALESCE(device_token_hash, '') <> ''
+                             THEN 1 ELSE 0 END
+                 FROM users
+                 WHERE college_id = ? AND UPPER(user_id) = ? AND role = 'Student'
+                 LIMIT 1) AS legacy_locked,
+                w.expires_at AS window_expires_at,
+                w.campaign_id AS window_campaign_id,
+                c.status AS campaign_status,
+                c.expires_at AS campaign_expires_at
+            FROM (SELECT 1) AS _probe
+            LEFT JOIN attendance_v2_enrollment_windows w
+              ON w.college_id = ? AND UPPER(w.student_id) = ?
+            LEFT JOIN attendance_v2_enrollment_campaigns c
+              ON c.college_id = w.college_id AND c.campaign_id = w.campaign_id
+            LIMIT 1
+            """,
+            (college_id, uid, college_id, uid, college_id, uid),
         ).fetchone()
-        legacy_device = backend["db_exec"](
-            conn,
-            "SELECT biometric_cred_id, device_token_hash FROM users WHERE college_id = ? AND UPPER(user_id) = ? AND role = 'Student'",
-            (backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"].upper()),
-        ).fetchone()
-        window = backend["db_exec"](
-            conn,
-            "SELECT expires_at, campaign_id FROM attendance_v2_enrollment_windows WHERE college_id = ? AND UPPER(student_id) = ?",
-            (backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"].upper()),
-        ).fetchone()
-        expires_at = window["expires_at"] if window else None
-        is_open = bool(expires_at and (_parse_time(expires_at) or _now()) > _now())
-        campaign_id = window["campaign_id"] if is_open and window else ""
+        locked_at = status_row["locked_at"] if status_row else None
+        device_locked = bool(locked_at or (status_row and status_row["legacy_locked"]))
+        expires_at = status_row["window_expires_at"] if status_row else None
+        now = _now()
+        is_open = bool(expires_at and (_parse_time(expires_at) or now) > now)
+        campaign_id = status_row["window_campaign_id"] if is_open and status_row else ""
         if campaign_id:
-            campaign = backend["db_exec"](
-                conn,
-                """
-                SELECT status, expires_at FROM attendance_v2_enrollment_campaigns
-                WHERE college_id = ? AND campaign_id = ?
-                """,
-                (backend["ACTIVE_COLLEGE_ID"].get(), campaign_id),
-            ).fetchone()
             is_open = bool(
-                campaign and campaign["status"] == "OPEN"
-                and (_parse_time(campaign["expires_at"]) or _now()) > _now()
+                status_row["campaign_status"] == "OPEN"
+                and (_parse_time(status_row["campaign_expires_at"]) or now) > now
             )
-        if device or (legacy_device and (legacy_device["biometric_cred_id"] or legacy_device["device_token_hash"])):
+        if device_locked:
             is_open = False
         return {
-            "device_locked": bool(
-                device or (legacy_device and (legacy_device["biometric_cred_id"] or legacy_device["device_token_hash"]))
-            ),
-            "locked_at": device["locked_at"] if device else None,
+            "device_locked": device_locked,
+            "locked_at": locked_at,
             "enrollment_window_expires_at": expires_at if is_open else None,
             "enrollment_campaign_id": campaign_id if is_open else "",
         }
@@ -3669,12 +3828,20 @@ def check_in(body: CheckInInput, request: Request):
             raise HTTPException(status_code=409, detail="The session nonce expired. Refresh and try again.")
         allowed_beacon_ids = json.loads(session.get("beacon_ids_json") or "[]") or [session["beacon_id"]]
         presented_code = re.sub(r"[^0-9a-f]", "", body.uuid.lower())[:8].upper()
-        presented_beacon = None
-        for allowed_beacon_id in allowed_beacon_ids:
-            candidate_beacon = _beacon(conn, backend, allowed_beacon_id, session["scope"])
-            if candidate_beacon["beacon_code"].upper() == presented_code:
-                presented_beacon = candidate_beacon
-                break
+        beacons_map = _beacons_by_id(
+            conn,
+            backend,
+            allowed_beacon_ids,
+            {beacon_id: session["scope"] for beacon_id in allowed_beacon_ids},
+        )
+        presented_beacon = next(
+            (
+                beacons_map[allowed_beacon_id]
+                for allowed_beacon_id in allowed_beacon_ids
+                if beacons_map[allowed_beacon_id]["beacon_code"].upper() == presented_code
+            ),
+            None,
+        )
         if (
             not presented_beacon
             or not presented_beacon["is_active"]

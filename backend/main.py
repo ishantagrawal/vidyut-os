@@ -168,7 +168,22 @@ _USER_AUTH_CACHE_LOCK = threading.Lock()
 USER_CACHE_TTL = 60.0
 ACTIVE_COLLEGE_ID = contextvars.ContextVar("active_college_id", default="SVNIT")
 _TENANT_CACHE: Dict[str, tuple] = {}
+_TENANT_DOMAIN_CACHE: Dict[str, tuple] = {}
 _TENANT_CACHE_LOCK = threading.Lock()
+TENANT_CACHE_TTL = 30.0
+
+
+def _invalidate_tenant_cache(college_id: str) -> None:
+    normalized_id = college_id.strip().upper()
+    with _TENANT_CACHE_LOCK:
+        _TENANT_CACHE.pop(normalized_id, None)
+        stale_domains = [
+            domain
+            for domain, (_, cached_college_id) in _TENANT_DOMAIN_CACHE.items()
+            if cached_college_id == normalized_id
+        ]
+        for domain in stale_domains:
+            _TENANT_DOMAIN_CACHE.pop(domain, None)
 
 CORS_ORIGINS_DEFAULT = [
     "https://svnitcampus.in",
@@ -244,8 +259,8 @@ USE_POSTGRES = bool(DATABASE_URL and psycopg2 is not None)
 # =====================================================================
 # PERSISTENT POSTGRESQL CONNECTION POOL & DROP-IN WRAPPER
 # =====================================================================
-PG_POOL_SIZE = 5
-PG_POOL_MAX_OVERFLOW = 10
+PG_POOL_SIZE = 8
+PG_POOL_MAX_OVERFLOW = 12
 PG_POOL_RECYCLE_SECONDS = 240
 PG_CONNECT_TIMEOUT_SECONDS = 10
 _PG_CONN_CREATED_AT: Dict[int, float] = {}
@@ -311,7 +326,7 @@ if USE_POSTGRES:
             keepalives_interval=5,
             keepalives_count=3,
         )
-        print("✅ PostgreSQL ThreadedConnectionPool Initialized (5-15 warm connections, pre-ping + 240s recycle)")
+        print("✅ PostgreSQL ThreadedConnectionPool Initialized (8-20 warm connections, pre-ping + 240s recycle)")
     except Exception as e:
         print(f"⚠️ Connection pool init fallback: {e}")
         pg_pool = None
@@ -373,9 +388,8 @@ def get_conn():
                         raw_conn = None
                         continue
                     cursor = raw_conn.cursor()
-                    cursor.execute("SELECT 1")
                     cursor.execute(
-                        "SELECT set_config('app.college_id', %s, true)",
+                        "SELECT 1 AS alive, set_config('app.college_id', %s, true) AS active_college_id",
                         (ACTIVE_COLLEGE_ID.get(),),
                     )
                     cursor.close()
@@ -1559,6 +1573,36 @@ def normalized_college_email(email: Optional[str], default_local_part: str) -> s
     return normalized
 
 
+def _resolve_college_id_for_domain(domain: str, fallback_domains: tuple = ()) -> str:
+    normalized_domain = domain.strip().lower().rstrip(".")
+    now = time.time()
+    if normalized_domain:
+        with _TENANT_CACHE_LOCK:
+            cached = _TENANT_DOMAIN_CACHE.get(normalized_domain)
+            if cached and cached[0] > now:
+                return cached[1]
+    conn = get_conn()
+    try:
+        row = db_exec(
+            conn,
+            "SELECT college_id FROM tenants WHERE LOWER(primary_domain) = LOWER(?) AND enabled = 1",
+            (normalized_domain,),
+        ).fetchone()
+        if row:
+            college_id = str(row["college_id"]).upper()
+            if normalized_domain:
+                with _TENANT_CACHE_LOCK:
+                    _TENANT_DOMAIN_CACHE[normalized_domain] = (now + TENANT_CACHE_TTL, college_id)
+            return college_id
+        if normalized_domain in fallback_domains:
+            with _TENANT_CACHE_LOCK:
+                _TENANT_DOMAIN_CACHE[normalized_domain] = (now + TENANT_CACHE_TTL, "SVNIT")
+            return "SVNIT"
+    finally:
+        conn.close()
+    raise HTTPException(status_code=404, detail="This college domain is not configured.")
+
+
 def resolve_tenant_id(request: Request) -> str:
     origin = request.headers.get("origin", "").strip()
     origin_host = (urlparse(origin).hostname or "").lower() if origin else ""
@@ -1567,34 +1611,13 @@ def resolve_tenant_id(request: Request) -> str:
     if candidate_host in {"localhost", "127.0.0.1", "::1"}:
         selected_domain = request.headers.get("x-campus-domain", "").strip().lower().rstrip(".")
         if selected_domain:
-            conn = get_conn()
-            try:
-                row = db_exec(
-                    conn,
-                    "SELECT college_id FROM tenants WHERE LOWER(primary_domain) = LOWER(?) AND enabled = 1",
-                    (selected_domain,),
-                ).fetchone()
-                if row:
-                    return str(row["college_id"]).upper()
-            finally:
-                conn.close()
-            raise HTTPException(status_code=404, detail="This college domain is not configured.")
+            return _resolve_college_id_for_domain(selected_domain)
         return "SVNIT"
 
-    conn = get_conn()
-    try:
-        row = db_exec(
-            conn,
-            "SELECT college_id FROM tenants WHERE LOWER(primary_domain) = LOWER(?) AND enabled = 1",
-            (candidate_host,),
-        ).fetchone()
-        if row:
-            return str(row["college_id"]).upper()
-        if candidate_host in {"api.svnitcampus.in", "hms-enterprise-mqvx.onrender.com"}:
-            return "SVNIT"
-    finally:
-        conn.close()
-    raise HTTPException(status_code=404, detail="This college domain is not configured.")
+    return _resolve_college_id_for_domain(
+        candidate_host,
+        fallback_domains=("api.svnitcampus.in", "hms-enterprise-mqvx.onrender.com"),
+    )
 
 
 class PasswordLoginReq(BaseModel):
@@ -2104,6 +2127,39 @@ def require_tenant_module(path: str, tenant: dict) -> None:
         )
 
 
+def _prepare_api_request_sync(request: Request, is_open_path: bool):
+    college_id = resolve_tenant_id(request)
+    tenant = get_tenant_by_id(college_id)
+    if not tenant:
+        raise HTTPException(status_code=404, detail="This college is not enabled.")
+    ACTIVE_COLLEGE_ID.set(college_id)
+    if is_open_path:
+        return college_id, college_id, tenant, None
+
+    account = account_from_bearer(request)
+    if request.url.path.startswith("/api/founder/") and account["role"] != "Founder":
+        raise HTTPException(status_code=403, detail="Founder access is required.")
+    active_college_id = "*" if request.url.path.startswith("/api/founder/tenants") else college_id
+    ACTIVE_COLLEGE_ID.set(active_college_id)
+
+    require_tenant_module(request.url.path, tenant)
+    if account.get("college_id") != college_id:
+        raise HTTPException(status_code=403, detail="This account does not belong to this college.")
+
+    if account.get("password_reset_required") and request.url.path not in {
+        "/api/auth/me",
+        "/api/auth/password",
+    }:
+        raise HTTPException(
+            status_code=428,
+            detail={
+                "code": "PASSWORD_CHANGE_REQUIRED",
+                "message": "Change your temporary password before continuing.",
+            },
+        )
+    return college_id, active_college_id, tenant, account
+
+
 @app.middleware("http")
 async def require_authentication(request: Request, call_next):
     open_paths = {
@@ -2119,38 +2175,17 @@ async def require_authentication(request: Request, call_next):
         return await call_next(request)
     tenant_token = ACTIVE_COLLEGE_ID.set("SVNIT")
     try:
-        college_id = resolve_tenant_id(request)
-        tenant = get_tenant_by_id(college_id, fresh=True)
-        if not tenant:
-            raise HTTPException(status_code=404, detail="This college is not enabled.")
-        ACTIVE_COLLEGE_ID.set(college_id)
+        is_open_path = request.url.path in open_paths
+        college_id, active_college_id, tenant, account = await asyncio.to_thread(
+            _prepare_api_request_sync,
+            request,
+            is_open_path,
+        )
+        ACTIVE_COLLEGE_ID.set(active_college_id)
         request.state.college_id = college_id
         request.state.tenant = tenant
-        if request.url.path in open_paths:
-            return await call_next(request)
-
-        account = account_from_bearer(request)
-        if request.url.path.startswith("/api/founder/") and account["role"] != "Founder":
-            raise HTTPException(status_code=403, detail="Founder access is required.")
-        if request.url.path.startswith("/api/founder/tenants"):
-            ACTIVE_COLLEGE_ID.set("*")
-
-        require_tenant_module(request.url.path, tenant)
-        if account.get("college_id") != college_id:
-            raise HTTPException(status_code=403, detail="This account does not belong to this college.")
-
-        request.state.user = account
-        if account.get("password_reset_required") and request.url.path not in {
-            "/api/auth/me",
-            "/api/auth/password",
-        }:
-            raise HTTPException(
-                status_code=428,
-                detail={
-                    "code": "PASSWORD_CHANGE_REQUIRED",
-                    "message": "Change your temporary password before continuing.",
-                },
-            )
+        if account is not None:
+            request.state.user = account
         return await call_next(request)
     except HTTPException as exc:
         return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
@@ -2305,8 +2340,7 @@ def update_founder_tenant_razorpay_customer(
         raise
     finally:
         conn.close()
-    with _TENANT_CACHE_LOCK:
-        _TENANT_CACHE.pop(normalized_id, None)
+    _invalidate_tenant_cache(normalized_id)
     return {"success": True, "razorpay_customer_id": customer_id}
 
 
@@ -2563,8 +2597,7 @@ def create_tenant(req: TenantCreateReq, request: Request):
         raise
     finally:
         conn.close()
-    with _TENANT_CACHE_LOCK:
-        _TENANT_CACHE.pop(college_id, None)
+    _invalidate_tenant_cache(college_id)
     return {
         "success": True,
         "college_id": college_id,
@@ -2754,8 +2787,7 @@ def update_tenant_modules(college_id: str, req: TenantModulesReq, request: Reque
         conn.commit()
     finally:
         conn.close()
-    with _TENANT_CACHE_LOCK:
-        _TENANT_CACHE.pop(college_id.strip().upper(), None)
+    _invalidate_tenant_cache(college_id)
     return {"success": True, "modules": req.modules}
 
 

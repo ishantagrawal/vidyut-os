@@ -124,16 +124,22 @@ function AuthenticatedApp() {
 
   useEffect(() => {
     let active = true;
+    let inFlight = false;
+    let activeController = null;
     const loadTenantConfig = () => {
+      if (!active || inFlight) return;
+      inFlight = true;
+      const controller = new AbortController();
+      activeController = controller;
       const selectedDomain = localStorage.getItem('vidyut_tenant_domain');
       const headers = selectedDomain ? { 'X-Campus-Domain': selectedDomain } : undefined;
-      fetch(`${API_URL}/api/tenant`, { headers })
+      fetch(`${API_URL}/api/tenant`, { headers, signal: controller.signal })
         .then((response) => {
           if (!response.ok) throw new Error(`College configuration request failed (${response.status}).`);
           return response.json();
         })
         .then((tenantConfig) => {
-          if (!active) return;
+          if (!active || controller.signal.aborted) return;
           if (isNativeApp && selectedDomain) setTenantDomainConnected(true);
           setTenant((current) => (
             current && JSON.stringify(current) === JSON.stringify(tenantConfig)
@@ -150,7 +156,7 @@ function AuthenticatedApp() {
           }
         })
         .catch((error) => {
-          if (!active) return;
+          if (!active || controller.signal.aborted || error?.name === 'AbortError') return;
           if (isNativeApp && localStorage.getItem('vidyut_tenant_domain')) setTenantDomainConnected(false);
           setTenant((current) => (
             current && Object.values(current.modules || {}).some((enabled) => enabled === true)
@@ -158,6 +164,10 @@ function AuthenticatedApp() {
               : current
           ));
           console.error('Could not load college configuration:', error);
+        })
+        .finally(() => {
+          if (activeController === controller) activeController = null;
+          inFlight = false;
         });
     };
     loadTenantConfig();
@@ -167,6 +177,7 @@ function AuthenticatedApp() {
       active = false;
       window.clearInterval(refreshInterval);
       window.removeEventListener('focus', loadTenantConfig);
+      activeController?.abort();
     };
   }, [isNativeApp]);
 

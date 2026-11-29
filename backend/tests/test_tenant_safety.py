@@ -2292,7 +2292,7 @@ class TenantSafetyTests(unittest.TestCase):
 
             def execute(self, sql, params=None):
                 self.queries.append(sql)
-                if self.fail_ping and sql.strip() == "SELECT 1":
+                if self.fail_ping and "SELECT 1" in sql:
                     raise RuntimeError("server closed the connection unexpectedly")
 
             def close(self):
@@ -2334,7 +2334,7 @@ class TenantSafetyTests(unittest.TestCase):
             conn.close()
         self.assertIn("putconn-close:stale", events)
         self.assertIn("putconn:healthy", events)
-        self.assertEqual(healthy_conn.cursor_obj.queries[0], "SELECT 1")
+        self.assertIn("SELECT 1", healthy_conn.cursor_obj.queries[0])
 
     def test_rotating_pass_and_attendance_codes_expire_after_30_seconds(self):
         now = datetime(2030, 1, 1, 12, 0, 5, tzinfo=timezone.utc)

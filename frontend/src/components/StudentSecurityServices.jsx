@@ -800,13 +800,19 @@ export function StudentBiometricAttendancePanel({
 
   useEffect(() => {
     let active = true;
+    let inFlight = false;
+    let activeController = null;
     const refreshStatus = async () => {
+      if (inFlight || !active) return;
+      inFlight = true;
+      const controller = new AbortController();
+      activeController = controller;
       try {
         const data = await responseData(
-          await apiFetch(`${apiUrl}/api/attendance/biometric-status`),
+          await apiFetch(`${apiUrl}/api/attendance/biometric-status`, { signal: controller.signal }),
           'Could not refresh device enrollment status.'
         );
-        if (!active) return;
+        if (!active || controller.signal.aborted) return;
         setBiometricStatus(data.biometric_status);
         setEnrollmentUntil(Number(data.enroll_window_until || 0));
         setFaceEnrolled(Boolean(data.face_enrolled));
@@ -818,7 +824,11 @@ export function StudentBiometricAttendancePanel({
           onUserUpdate?.(data);
         }
       } catch (statusError) {
-        if (active) setError((current) => current || errorText(statusError, 'Could not refresh device enrollment status.'));
+        if (!active || controller.signal.aborted || statusError?.name === 'AbortError') return;
+        setError((current) => current || errorText(statusError, 'Could not refresh device enrollment status.'));
+      } finally {
+        if (activeController === controller) activeController = null;
+        inFlight = false;
       }
     };
     refreshStatus();
@@ -826,6 +836,7 @@ export function StudentBiometricAttendancePanel({
     return () => {
       active = false;
       window.clearInterval(timer);
+      activeController?.abort();
     };
   }, [apiUrl, onUserUpdate, user?.biometric_status, user?.enroll_window_until, user?.face_enrolled]);
 

@@ -411,16 +411,18 @@ export function WardenAttendancePanel({ apiUrl, user }) {
   // oxlint-disable-next-line react/set-state-in-effect
   useEffect(() => { loadSessions(); }, [loadSessions]);
 
-  const loadSelected = useCallback(async () => {
+  const loadSelected = useCallback(async ({ signal } = {}) => {
     if (!selectedSession) return;
     try {
       const sessionData = await readResponse(
-        await apiFetch(`${apiUrl}/api/attendance/sessions/${encodeURIComponent(selectedSession.session_id)}`),
+        await apiFetch(`${apiUrl}/api/attendance/sessions/${encodeURIComponent(selectedSession.session_id)}`, { signal }),
         'Could not load roll-call records.'
       );
+      if (signal?.aborted) return;
       setRecords(sessionData.records || []);
       setError('');
     } catch (loadError) {
+      if (loadError?.name === 'AbortError' || signal?.aborted) return;
       setError(loadError.message || 'Could not refresh this roll call.');
     }
   }, [apiUrl, selectedSession]);
@@ -428,13 +430,32 @@ export function WardenAttendancePanel({ apiUrl, user }) {
   // Refreshes the selected session from the server and binds the live QR.
   useEffect(() => {
     if (!selectedSession) return undefined;
+    let active = true;
+    let inFlight = false;
+    let activeController = null;
+    const poll = async (skipIfInFlight) => {
+      if (!active || (skipIfInFlight && inFlight)) return;
+      inFlight = true;
+      const controller = new AbortController();
+      activeController = controller;
+      try {
+        await loadSelected({ signal: controller.signal });
+        if (skipIfInFlight && active && !controller.signal.aborted) {
+          await loadSessions();
+        }
+      } finally {
+        if (activeController === controller) activeController = null;
+        inFlight = false;
+      }
+    };
     // oxlint-disable-next-line react/set-state-in-effect
-    loadSelected();
-    const timer = window.setInterval(() => {
-      loadSelected();
-      loadSessions();
-    }, 10000);
-    return () => window.clearInterval(timer);
+    void poll(false);
+    const timer = window.setInterval(() => { void poll(true); }, 10000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      activeController?.abort();
+    };
   }, [loadSelected, loadSessions, selectedSession]);
 
   const startRollCall = async () => {
