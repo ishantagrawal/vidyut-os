@@ -5562,20 +5562,25 @@ def _face_embedding_session():
         import onnxruntime as ort
     except ImportError as error:
         logger.exception("Could not import onnxruntime for the shared MobileFaceNet model.")
-        raise HTTPException(status_code=503, detail="The shared face embedding runtime is unavailable.") from error
+        raise HTTPException(
+            status_code=503,
+            detail=f"The shared face embedding runtime is unavailable ({type(error).__name__}: {error}).",
+        ) from error
     model_path = _resolve_face_embedding_model_path()
     if not model_path.is_file():
         logger.error("The shared MobileFaceNet model file is missing at %s", model_path)
-        raise HTTPException(status_code=503, detail="The shared MobileFaceNet model is unavailable.")
-    weights_path = model_path.parent / "mobile_facenet.data"
-    if not weights_path.is_file():
-        logger.error("The shared MobileFaceNet external weights file is missing at %s", weights_path)
-        raise HTTPException(status_code=503, detail="The shared MobileFaceNet model is unavailable.")
+        raise HTTPException(
+            status_code=503,
+            detail=f"The shared MobileFaceNet model is unavailable (FileNotFoundError: missing {model_path}) [path={model_path}].",
+        )
     try:
         session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
     except Exception as error:
         logger.exception("Could not load the shared MobileFaceNet model at %s", model_path)
-        raise HTTPException(status_code=503, detail="The shared MobileFaceNet model could not be loaded.") from error
+        raise HTTPException(
+            status_code=503,
+            detail=f"The shared MobileFaceNet model is unavailable ({type(error).__name__}: {error}) [path={model_path}].",
+        ) from error
     inputs = session.get_inputs()
     outputs = session.get_outputs()
     if (
@@ -5590,7 +5595,10 @@ def _face_embedding_session():
             [(meta.name, meta.shape) for meta in inputs],
             [(meta.name, meta.shape) for meta in outputs],
         )
-        raise HTTPException(status_code=503, detail="The shared MobileFaceNet model has an unsupported format.")
+        raise HTTPException(
+            status_code=503,
+            detail=f"The shared MobileFaceNet model has an unsupported format [path={model_path}].",
+        )
     return session
 
 

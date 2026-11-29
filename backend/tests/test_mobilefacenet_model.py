@@ -28,7 +28,6 @@ class MobileFaceNetModelTests(unittest.TestCase):
         main._face_embedding_session.cache_clear()
         model_path = main._resolve_face_embedding_model_path()
         self.assertTrue(model_path.is_file(), f"Missing model file: {model_path}")
-        self.assertTrue((model_path.parent / "mobile_facenet.data").is_file())
 
         session = main._face_embedding_session()
         dummy_rgb = np.full((112, 112, 3), 128, dtype=np.float32) / 255.0
@@ -55,15 +54,51 @@ class MobileFaceNetModelTests(unittest.TestCase):
         self.assertAlmostEqual(float(np.linalg.norm(vector)), 1.0, places=5)
         self.assertTrue(main._verify_embedding(vector.tolist(), encrypted))
 
-    def test_missing_external_weights_logs_and_raises_503(self):
+    def test_single_file_mobilefacenet_loads_standalone_in_isolated_temp_dir(self):
         main._face_embedding_session.cache_clear()
-        src_onnx = main._resolve_face_embedding_model_path()
-        with tempfile.TemporaryDirectory(prefix="vidyut-missing-weights-") as tmpdir:
+        src_onnx = Path(__file__).resolve().parent.parent / "models" / "mobilefacenet.onnx"
+        self.assertTrue(src_onnx.is_file(), f"Expected self-contained model at {src_onnx}")
+
+        with tempfile.TemporaryDirectory(prefix="vidyut-standalone-onnx-") as tmpdir:
             isolated_onnx = Path(tmpdir) / "mobilefacenet.onnx"
             shutil.copy2(src_onnx, isolated_onnx)
+            self.assertFalse((Path(tmpdir) / "mobile_facenet.data").exists())
+
+            dummy_bgr = cv2.cvtColor(np.full((112, 112, 3), 140, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+            ok, encoded = cv2.imencode(".jpg", dummy_bgr)
+            self.assertTrue(ok)
+            image_b64 = "data:image/jpeg;base64," + base64.b64encode(encoded).decode("ascii")
+
             with patch.dict(os.environ, {"FACE_EMBEDDING_MODEL_PATH": str(isolated_onnx)}):
+                main._face_embedding_session.cache_clear()
+                encrypted = main._compute_enrollment_embedding(image_b64)
+                vector = np.frombuffer(
+                    main._embedding_cipher().decrypt(encrypted.encode("ascii")),
+                    dtype=np.float32,
+                )
+                self.assertEqual(vector.shape, (128,))
+                self.assertAlmostEqual(float(np.linalg.norm(vector)), 1.0, places=5)
+
+    def test_missing_or_corrupt_model_surfaces_exact_exception_in_503_detail(self):
+        main._face_embedding_session.cache_clear()
+        with tempfile.TemporaryDirectory(prefix="vidyut-bad-onnx-") as tmpdir:
+            missing_onnx = Path(tmpdir) / "missing.onnx"
+            with patch.dict(os.environ, {"FACE_EMBEDDING_MODEL_PATH": str(missing_onnx)}):
                 with self.assertLogs(main.logger, level="ERROR") as logs:
                     with self.assertRaises(HTTPException) as ctx:
                         main._face_embedding_session()
             self.assertEqual(ctx.exception.status_code, 503)
-            self.assertTrue(any("mobile_facenet.data" in msg for msg in logs.output))
+            self.assertIn("FileNotFoundError", ctx.exception.detail)
+            self.assertIn(str(missing_onnx), ctx.exception.detail)
+            self.assertTrue(any(str(missing_onnx) in msg for msg in logs.output))
+
+            corrupt_onnx = Path(tmpdir) / "corrupt.onnx"
+            corrupt_onnx.write_bytes(b"not a valid onnx model")
+            with patch.dict(os.environ, {"FACE_EMBEDDING_MODEL_PATH": str(corrupt_onnx)}):
+                with self.assertLogs(main.logger, level="ERROR") as logs:
+                    with self.assertRaises(HTTPException) as ctx:
+                        main._face_embedding_session()
+            self.assertEqual(ctx.exception.status_code, 503)
+            self.assertIn(f"[path={corrupt_onnx}]", ctx.exception.detail)
+            self.assertIn(":", ctx.exception.detail)
+            self.assertTrue(any("Could not load the shared MobileFaceNet model" in msg for msg in logs.output))
