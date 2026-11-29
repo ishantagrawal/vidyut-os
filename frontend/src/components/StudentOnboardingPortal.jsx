@@ -46,6 +46,12 @@ export default function StudentOnboardingPortal({ apiUrl, user, modules = {}, co
   const [yearRolloverLoading, setYearRolloverLoading] = useState(false);
   const [yearRolloverSaving, setYearRolloverSaving] = useState(false);
   const [rolloverAcademicYear, setRolloverAcademicYear] = useState('');
+  const [deviceGroups, setDeviceGroups] = useState([]);
+  const [allStudentsCount, setAllStudentsCount] = useState(0);
+  const [deviceCampaign, setDeviceCampaign] = useState(null);
+  const [deviceCampaignOffset, setDeviceCampaignOffset] = useState(0);
+  const [deviceTarget, setDeviceTarget] = useState('');
+  const [deviceWindowMinutes, setDeviceWindowMinutes] = useState('20');
   const selectedStudent = students.find((student) => student.user_id === selectedStudentId) || students[0] || null;
   const selectedHostel = hostels.find((hostel) => hostel.name === form.hostel_block);
 
@@ -111,6 +117,42 @@ export default function StudentOnboardingPortal({ apiUrl, user, modules = {}, co
       setSelectedStudentId(students[0]?.user_id || '');
     }
   }, [students, selectedStudentId]);
+
+  useEffect(() => {
+    if (page !== 'devices') return undefined;
+    let active = true;
+    let loadingDeviceAccess = false;
+    const refresh = async () => {
+      if (loadingDeviceAccess) return;
+      loadingDeviceAccess = true;
+      try {
+        const [groupsResponse, campaignResponse] = await Promise.all([
+          apiFetch(`${apiUrl}/api/attendance-v2/device/enrollment/groups`),
+          apiFetch(`${apiUrl}/api/attendance-v2/device/enrollment/campaigns/active?limit=100&offset=${deviceCampaignOffset}`)
+        ]);
+        const [groupsData, campaignData] = await Promise.all([
+          readJson(groupsResponse, 'Could not load class/division groups.'),
+          readJson(campaignResponse, 'Could not load the active device enrollment window.')
+        ]);
+        if (active) {
+          setDeviceGroups(groupsData.groups);
+          setAllStudentsCount(groupsData.all_students_count);
+          setDeviceCampaign(campaignData.campaign);
+          setError('');
+        }
+      } catch (loadError) {
+        if (active) setError(extractErrorMessage(loadError, 'Could not refresh device enrollment status.'));
+      } finally {
+        loadingDeviceAccess = false;
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(() => { void refresh(); }, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [apiUrl, deviceCampaignOffset, page]);
 
   useEffect(() => {
     if (page !== 'year_rollover') return;
@@ -246,29 +288,96 @@ export default function StudentOnboardingPortal({ apiUrl, user, modules = {}, co
   };
 
   const manageDevice = async (student, action) => {
-    const key = `${student.user_id}:${action}`;
+    const studentId = student.user_id || student.student_id;
+    const key = `${studentId}:${action}`;
     setDeviceAction(key);
     setError('');
     setMessage('');
     try {
       const url = action === 'open'
         ? `${apiUrl}/api/attendance-v2/device/enrollment/open`
-        : `${apiUrl}/api/attendance-v2/device/reset/${encodeURIComponent(student.user_id)}`;
+        : `${apiUrl}/api/attendance-v2/device/reset/${encodeURIComponent(studentId)}`;
       const response = await apiFetch(url, {
         method: 'POST',
         ...(action === 'open'
           ? {
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ student_id: student.user_id, duration_seconds: 120 })
+            body: JSON.stringify({ student_id: studentId, duration_seconds: 120 })
           }
           : {})
       });
-      await readJson(response, 'Could not update the student device lock.');
+      const result = await readJson(response, 'Could not update the student device lock.');
       setMessage(action === 'open'
-        ? `Two-minute device enrollment opened for ${student.user_id}.`
-        : `Device lock reset for ${student.user_id}.`);
+        ? `Two-minute device enrollment opened for ${studentId}.`
+        : result.enrollment_window_reopened
+          ? `Device lock reset for ${studentId}; the active class window is open for this student.`
+          : `Device lock reset for ${studentId}.`);
+      if (action === 'reset' && page === 'devices' && deviceCampaign) {
+        const campaignResponse = await apiFetch(
+          `${apiUrl}/api/attendance-v2/device/enrollment/campaigns/${encodeURIComponent(deviceCampaign.campaign_id)}?limit=100&offset=${deviceCampaignOffset}`
+        );
+        setDeviceCampaign(await readJson(campaignResponse, 'Device lock reset, but the live enrollment list could not be refreshed.'));
+      }
     } catch (deviceError) {
       setError(extractErrorMessage(deviceError));
+    } finally {
+      setDeviceAction('');
+    }
+  };
+
+  const openDeviceCampaign = async (event) => {
+    event.preventDefault();
+    if (!deviceTarget) {
+      setError('Choose a class/division or all classes first.');
+      return;
+    }
+    setDeviceAction('campaign:open');
+    setError('');
+    setMessage('');
+    try {
+      const isAllClasses = deviceTarget === 'all';
+      const selectedGroup = deviceGroups.find((group) => (
+        JSON.stringify([group.department, group.year, group.division]) === deviceTarget
+      ));
+      const response = await apiFetch(`${apiUrl}/api/attendance-v2/device/enrollment/campaigns`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          all_classes: isAllClasses,
+          department: selectedGroup?.department,
+          year: selectedGroup?.year,
+          division: selectedGroup?.division,
+          duration_minutes: Number(deviceWindowMinutes)
+        })
+      });
+      const campaign = await readJson(response, 'Could not open the class-wide enrollment window.');
+      setDeviceCampaign(campaign);
+      setDeviceCampaignOffset(0);
+      setMessage(
+        `Enrollment window opened for ${campaign.target_count} students. ${campaign.already_enrolled_count} already have an active device and cannot rebind without a staff reset.`
+      );
+    } catch (campaignError) {
+      setError(extractErrorMessage(campaignError));
+    } finally {
+      setDeviceAction('');
+    }
+  };
+
+  const closeDeviceCampaign = async () => {
+    if (!deviceCampaign) return;
+    setDeviceAction('campaign:close');
+    setError('');
+    setMessage('');
+    try {
+      const response = await apiFetch(
+        `${apiUrl}/api/attendance-v2/device/enrollment/campaigns/${encodeURIComponent(deviceCampaign.campaign_id)}/close`,
+        { method: 'POST' }
+      );
+      const campaign = await readJson(response, 'Could not close the enrollment window.');
+      setDeviceCampaign(campaign);
+      setMessage('Enrollment window closed. Students who did not bind a device can no longer enroll from this window.');
+    } catch (campaignError) {
+      setError(extractErrorMessage(campaignError));
     } finally {
       setDeviceAction('');
     }
@@ -597,19 +706,101 @@ export default function StudentOnboardingPortal({ apiUrl, user, modules = {}, co
 
         {page === 'devices' && (
           <section className="av-panel">
-            <div className="av-row-between"><div><h2>Student device access</h2><p className="av-subtitle">Open a two-minute enrollment window or reset a lock when a student changes phones.</p></div><button className="av-secondary" type="button" onClick={() => setPage('students')}>Back to directory</button></div>
-            <div className="av-list">
-              {students.map((student) => (
-                <div className="av-list-row av-device-student" key={student.user_id}>
-                  <div><strong>{student.full_name}</strong><small>{student.user_id} · {student.department || '—'} · {student.hostel_block || 'Day Scholar'} {student.wing ? `· ${student.wing}` : ''}</small></div>
-                  <div className="av-device-actions">
-                    <button className="av-secondary" type="button" disabled={Boolean(deviceAction)} onClick={() => manageDevice(student, 'open')}>{deviceAction === `${student.user_id}:open` ? 'Opening…' : 'Open 2-minute window'}</button>
-                    <button className="av-secondary" type="button" disabled={Boolean(deviceAction)} onClick={() => manageDevice(student, 'reset')}>{deviceAction === `${student.user_id}:reset` ? 'Resetting…' : 'Reset device lock'}</button>
-                  </div>
-                </div>
-              ))}
-              {!students.length && <p className="av-empty">No student accounts are loaded.</p>}
+            <div className="av-row-between">
+              <div><h2>Class-wide device enrollment</h2><p className="av-subtitle">Open one timed window for a class/division or all students. Students see a bind-device prompt when they open the app; no staff approval is needed per student.</p></div>
+              <button className="av-secondary" type="button" onClick={() => setPage('students')}>Back to directory</button>
             </div>
+            {deviceCampaign?.status === 'OPEN' ? (
+              <>
+                <div className="av-row-between">
+                  <div>
+                    <StatusPill tone="live"><span className="av-live-dot" /> ENROLLMENT OPEN</StatusPill>
+                    <p className="av-subtitle">
+                      {deviceCampaign.all_classes
+                        ? 'All classes'
+                        : `${deviceCampaign.department} · Year ${deviceCampaign.year} · Division ${deviceCampaign.division}`}
+                      {' · '}Closes {new Date(deviceCampaign.expires_at).toLocaleTimeString()}
+                    </p>
+                  </div>
+                  <button className="av-secondary" type="button" disabled={Boolean(deviceAction)} onClick={closeDeviceCampaign}>
+                    {deviceAction === 'campaign:close' ? 'Closing window…' : 'Close enrollment window'}
+                  </button>
+                </div>
+                <div className="av-stat-grid" aria-live="polite">
+                  <StatTile label="Students in window" value={deviceCampaign.target_count} />
+                  <StatTile label="Devices bound" value={deviceCampaign.bound_count} />
+                  <StatTile label="Pending" value={deviceCampaign.pending_count} />
+                  <StatTile label="Already bound at start" value={deviceCampaign.already_enrolled_count} />
+                </div>
+                <div className="av-list" aria-live="polite">
+                  {deviceCampaign.students.map((student) => (
+                    <div className="av-list-row av-device-student" key={student.student_id}>
+                      <div><strong>{student.full_name}</strong><small>{student.student_id}</small></div>
+                      <StatusPill tone={student.status === 'BOUND' ? 'success' : student.status === 'PENDING' ? 'warning' : 'neutral'}>
+                        {student.status === 'BOUND' ? 'Device bound'
+                          : student.status === 'PENDING' ? 'Waiting for student'
+                            : student.status === 'RESET_REQUIRED' ? 'Already bound · reset required'
+                              : 'Window closed'}
+                      </StatusPill>
+                      {(student.status === 'BOUND' || student.status === 'RESET_REQUIRED') && (
+                        <button
+                          className="av-secondary"
+                          type="button"
+                          disabled={Boolean(deviceAction)}
+                          onClick={() => manageDevice(student, 'reset')}
+                        >
+                          {deviceAction === `${student.student_id}:reset` ? 'Resetting…' : 'Reset device lock'}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  {!deviceCampaign.students.length && <p className="av-empty">No students are in this enrollment window.</p>}
+                </div>
+                {deviceCampaign.target_count > deviceCampaign.limit && (
+                  <div className="av-row-between av-pagination">
+                    <button
+                      type="button"
+                      className="av-secondary"
+                      disabled={deviceCampaignOffset === 0 || Boolean(deviceAction)}
+                      onClick={() => setDeviceCampaignOffset(Math.max(0, deviceCampaignOffset - deviceCampaign.limit))}
+                    >Previous students</button>
+                    <span className="av-subtitle">
+                      Showing {deviceCampaignOffset + 1}–{Math.min(deviceCampaignOffset + deviceCampaign.students.length, deviceCampaign.target_count)} of {deviceCampaign.target_count}
+                    </span>
+                    <button
+                      type="button"
+                      className="av-secondary"
+                      disabled={deviceCampaignOffset + deviceCampaign.limit >= deviceCampaign.target_count || Boolean(deviceAction)}
+                      onClick={() => setDeviceCampaignOffset(deviceCampaignOffset + deviceCampaign.limit)}
+                    >Next students</button>
+                  </div>
+                )}
+              </>
+            ) : (
+              <form className="av-form-grid" onSubmit={openDeviceCampaign}>
+                <label>Students to enroll
+                  <select value={deviceTarget} onChange={(event) => setDeviceTarget(event.target.value)} required>
+                    <option value="">Choose a class/division or all classes</option>
+                    {allStudentsCount > 0 && <option value="all">All students ({allStudentsCount})</option>}
+                    {deviceGroups.map((group) => {
+                      const key = JSON.stringify([group.department, group.year, group.division]);
+                      return <option key={key} value={key}>{group.department} · Year {group.year} · Division {group.division} ({group.student_count})</option>;
+                    })}
+                  </select>
+                </label>
+                <label>Enrollment window
+                  <select value={deviceWindowMinutes} onChange={(event) => setDeviceWindowMinutes(event.target.value)}>
+                    <option value="15">15 minutes</option>
+                    <option value="20">20 minutes</option>
+                    <option value="30">30 minutes</option>
+                  </select>
+                </label>
+                <button className="av-primary" type="submit" disabled={Boolean(deviceAction) || !deviceTarget}>
+                  {deviceAction === 'campaign:open' ? 'Opening enrollment…' : 'Open device enrollment window'}
+                </button>
+                <p className="av-footnote">Each student must use their own phone and confirm the camera/passkey prompt. A device already bound to a student cannot be replaced unless staff resets that student’s lock.</p>
+              </form>
+            )}
           </section>
         )}
       </main>

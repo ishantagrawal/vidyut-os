@@ -4276,13 +4276,37 @@ def validate_pass_times(pass_type: str, departure_at: datetime, return_at: datet
         raise HTTPException(status_code=400, detail="Choose Day or Outstation.")
 
 
-def expected_webauthn_origin(request: Request):
+def expected_webauthn_origin(request: Request, *, for_credential_verification=False):
     origin = request.headers.get("origin", "").strip()
     parsed = urlparse(origin)
     tenant_domain = str(request.state.tenant["primary_domain"]).lower()
     host = (parsed.hostname or "").lower()
     if parsed.scheme not in {"https", "http"} or not host or parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
         raise HTTPException(status_code=400, detail="A valid portal origin is required for passkey verification.")
+    if request.headers.get("x-vidyut-app-platform", "").strip().lower() == "android":
+        if parsed.scheme != "https" or host != "localhost":
+            raise HTTPException(status_code=403, detail="Android passkeys must use the secure Vidyut app origin.")
+        fingerprints = [
+            item.strip() for item in os.getenv("ANDROID_WEBAUTHN_CERT_SHA256", "").split(",")
+            if item.strip()
+        ]
+        if not fingerprints:
+            raise HTTPException(
+                status_code=503,
+                detail="Android passkeys are not configured. Add the APK signing certificate fingerprint to ANDROID_WEBAUTHN_CERT_SHA256.",
+            )
+        android_origins = []
+        for fingerprint in fingerprints:
+            compact = fingerprint.replace(":", "").replace("-", "").strip().upper()
+            if not re.fullmatch(r"[A-F0-9]{64}", compact):
+                raise HTTPException(
+                    status_code=503,
+                    detail="ANDROID_WEBAUTHN_CERT_SHA256 must contain colon-separated SHA-256 certificate fingerprints.",
+                )
+            apk_key_hash = base64.urlsafe_b64encode(bytes.fromhex(compact)).decode("ascii").rstrip("=")
+            android_origins.append(f"android:apk-key-hash:{apk_key_hash}")
+        rp_id = tenant_domain
+        return (android_origins if for_credential_verification else origin.rstrip("/")), rp_id
     is_localhost = host == "localhost"
     if not is_localhost and (parsed.scheme != "https" or host != tenant_domain):
         raise HTTPException(status_code=403, detail="Passkeys must be used from this college's secure portal domain.")
@@ -5750,7 +5774,7 @@ def enroll_student_biometric(req: BiometricEnrollReq, request: Request):
     account = request.state.user
     if account.get("role") != "Student":
         raise HTTPException(status_code=403, detail="Only students can enroll a device passkey.")
-    origin, rp_id = expected_webauthn_origin(request)
+    origin, rp_id = expected_webauthn_origin(request, for_credential_verification=True)
     hardware_id = req.device_hardware_id.strip()
     if not re.fullmatch(r"[A-Za-z0-9._:-]{16,128}", hardware_id):
         raise HTTPException(status_code=400, detail="This browser has an invalid device binding. Refresh and try again.")
@@ -6241,7 +6265,7 @@ def passkey_registration_verify(req: WebAuthnChallengeReq, request: Request):
     student = request.state.user
     if student.get("role") != "Student":
         raise HTTPException(status_code=403, detail="Only students can register attendance passkeys.")
-    origin, rp_id = expected_webauthn_origin(request)
+    origin, rp_id = expected_webauthn_origin(request, for_credential_verification=True)
     conn = get_conn()
     try:
         challenge = db_exec(

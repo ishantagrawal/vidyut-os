@@ -4,4 +4,5 @@
     <string name="title_activity_main">Vidyut OS</string>
     <string name="package_name">com.vidyutos.portal</string>
     <string name="custom_url_scheme">com.vidyutos.portal</string>
+    <string name="asset_statements" translatable="false">[{\&quot;include\&quot;:\&quot;https://svnitcampus.in/.well-known/assetlinks.json\&quot;}]</string>
 </resources>

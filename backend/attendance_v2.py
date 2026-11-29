@@ -139,7 +139,26 @@ TABLES = {
     "attendance_v2_enrollment_windows": """
         CREATE TABLE IF NOT EXISTS attendance_v2_enrollment_windows (
             college_id TEXT NOT NULL, student_id TEXT NOT NULL, approved_by TEXT NOT NULL,
-            expires_at TEXT NOT NULL, PRIMARY KEY (college_id, student_id)
+            expires_at TEXT NOT NULL, campaign_id TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (college_id, student_id)
+        )
+    """,
+    "attendance_v2_enrollment_campaigns": """
+        CREATE TABLE IF NOT EXISTS attendance_v2_enrollment_campaigns (
+            college_id TEXT NOT NULL, campaign_id TEXT NOT NULL,
+            department TEXT NOT NULL DEFAULT '', year TEXT NOT NULL DEFAULT '',
+            division TEXT NOT NULL DEFAULT '', all_classes INTEGER NOT NULL DEFAULT 0,
+            opened_by TEXT NOT NULL, opened_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('OPEN', 'CLOSED', 'EXPIRED')),
+            closed_by TEXT NOT NULL DEFAULT '', closed_at TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (college_id, campaign_id)
+        )
+    """,
+    "attendance_v2_enrollment_campaign_students": """
+        CREATE TABLE IF NOT EXISTS attendance_v2_enrollment_campaign_students (
+            college_id TEXT NOT NULL, campaign_id TEXT NOT NULL, student_id TEXT NOT NULL,
+            initially_locked INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (college_id, campaign_id, student_id)
         )
     """,
     "attendance_v2_pre_approved_staff": """
@@ -173,6 +192,9 @@ INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_attendance_v2_records_student ON attendance_v2_records (college_id, student_id, session_id)",
     "CREATE INDEX IF NOT EXISTS idx_attendance_v2_staff_email ON attendance_v2_pre_approved_staff (college_id, email)",
     "CREATE INDEX IF NOT EXISTS idx_attendance_v2_report_email_expiry ON attendance_v2_report_email_codes (college_id, expires_at)",
+    "CREATE INDEX IF NOT EXISTS idx_attendance_v2_enrollment_campaigns_status ON attendance_v2_enrollment_campaigns (college_id, status, expires_at)",
+    "CREATE INDEX IF NOT EXISTS idx_attendance_v2_enrollment_campaign_students ON attendance_v2_enrollment_campaign_students (college_id, campaign_id, student_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_attendance_v2_single_open_enrollment_campaign ON attendance_v2_enrollment_campaigns (college_id) WHERE status = 'OPEN'",
 )
 
 
@@ -221,6 +243,14 @@ class OverrideInput(BaseModel):
 class EnrollmentWindowInput(BaseModel):
     student_id: str
     duration_seconds: int = Field(default=120, ge=30, le=300)
+
+
+class EnrollmentCampaignInput(BaseModel):
+    all_classes: bool = False
+    department: Optional[str] = Field(default=None, max_length=120)
+    year: Optional[str] = Field(default=None, max_length=40)
+    division: Optional[str] = Field(default=None, max_length=80)
+    duration_minutes: int = Field(default=20, ge=15, le=30)
 
 
 class StaffInput(BaseModel):
@@ -448,6 +478,8 @@ def _sync_v2_rls(conn, backend):
             _ensure_column(conn, backend, table_name, "ble_nonce_expires_at", "TEXT NOT NULL DEFAULT ''")
         elif table_name == "attendance_v2_student_devices":
             _ensure_column(conn, backend, table_name, "ble_secret_enc", "TEXT NOT NULL DEFAULT ''")
+        elif table_name == "attendance_v2_enrollment_windows":
+            _ensure_column(conn, backend, table_name, "campaign_id", "TEXT NOT NULL DEFAULT ''")
         if backend["USE_POSTGRES"]:
             db_exec(conn, f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY")
             db_exec(conn, f"ALTER TABLE {table_name} FORCE ROW LEVEL SECURITY")
@@ -1612,7 +1644,9 @@ def _issue_reverse_ble_token(session_id, body, request, ios):
             raise HTTPException(status_code=403, detail="Enroll an approved passkey and face reference before checking in.")
         if not ios and not device["ble_secret_enc"]:
             raise HTTPException(status_code=403, detail="This device is not enrolled for Reverse BLE attendance.")
-        origin, rp_id = backend["expected_webauthn_origin"](request)
+        origin, rp_id = backend["expected_webauthn_origin"](
+            request, for_credential_verification=True
+        )
         try:
             verified = backend["verify_authentication_response"](
                 credential=body.credential,
@@ -2048,6 +2082,7 @@ def student_open_sessions(request: Request):
         enabled_scopes.append("HOSTEL")
     if not enabled_scopes:
         return []
+    _, rp_id = backend["expected_webauthn_origin"](request)
     conn = backend["get_conn"]()
     try:
         rows = backend["db_exec"](
@@ -2112,6 +2147,7 @@ def student_open_sessions(request: Request):
             )
             sessions.append({
                 **session,
+                "rp_id": rp_id,
                 "course_code": course["code"] if course else class_group,
                 "course_title": course["title"] if course else "Class attendance",
                 "faculty_name": faculty["full_name"] if faculty else session.get("created_by"),
@@ -2837,6 +2873,19 @@ def open_device_enrollment(body: EnrollmentWindowInput, request: Request):
         ).fetchone()
         if active_device or student["biometric_cred_id"] or student["device_token_hash"]:
             raise HTTPException(status_code=409, detail="Reset the existing device lock before opening enrollment for a replacement phone.")
+        active_window = backend["db_exec"](
+            conn,
+            """
+            SELECT campaign_id, expires_at FROM attendance_v2_enrollment_windows
+            WHERE college_id = ? AND UPPER(student_id) = ?
+            """,
+            (backend["ACTIVE_COLLEGE_ID"].get(), body.student_id.upper()),
+        ).fetchone()
+        if (
+            active_window and active_window["campaign_id"]
+            and (_parse_time(active_window["expires_at"]) or _now()) > _now()
+        ):
+            raise HTTPException(status_code=409, detail="This student is part of the active class-wide enrollment window.")
         until = int(_now().timestamp()) + body.duration_seconds
         updated = backend["db_exec"](
             conn,
@@ -2851,10 +2900,12 @@ def open_device_enrollment(body: EnrollmentWindowInput, request: Request):
         backend["db_exec"](
             conn,
             """
-            INSERT INTO attendance_v2_enrollment_windows (college_id, student_id, approved_by, expires_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO attendance_v2_enrollment_windows
+                (college_id, student_id, approved_by, expires_at, campaign_id)
+            VALUES (?, ?, ?, ?, '')
             ON CONFLICT (college_id, student_id) DO UPDATE SET
-                approved_by = excluded.approved_by, expires_at = excluded.expires_at
+                approved_by = excluded.approved_by, expires_at = excluded.expires_at,
+                campaign_id = ''
             """,
             (
                 backend["ACTIVE_COLLEGE_ID"].get(), body.student_id, actor["user_id"],
@@ -2863,6 +2914,419 @@ def open_device_enrollment(body: EnrollmentWindowInput, request: Request):
         )
         conn.commit()
         return {"success": True, "expires_at": datetime.fromtimestamp(until, timezone.utc).isoformat()}
+    finally:
+        conn.close()
+
+
+def _close_device_enrollment_campaign(conn, backend, campaign, status, actor_id=""):
+    now_text = _now_text()
+    backend["db_exec"](
+        conn,
+        """
+        UPDATE attendance_v2_enrollment_campaigns
+        SET status = ?, closed_by = ?, closed_at = ?
+        WHERE college_id = ? AND campaign_id = ? AND status = 'OPEN'
+        """,
+        (status, actor_id, now_text, backend["ACTIVE_COLLEGE_ID"].get(), campaign["campaign_id"]),
+    )
+    backend["db_exec"](
+        conn,
+        """
+        DELETE FROM attendance_v2_enrollment_windows
+        WHERE college_id = ? AND campaign_id = ?
+        """,
+        (backend["ACTIVE_COLLEGE_ID"].get(), campaign["campaign_id"]),
+    )
+    backend["db_exec"](
+        conn,
+        """
+        UPDATE users SET biometric_status = 'Not Enrolled', enroll_window_until = 0
+        WHERE college_id = ?
+          AND UPPER(user_id) IN (
+              SELECT UPPER(student_id) FROM attendance_v2_enrollment_campaign_students
+              WHERE college_id = ? AND campaign_id = ?
+          )
+          AND COALESCE(biometric_cred_id, '') = ''
+          AND COALESCE(device_token_hash, '') = ''
+          AND NOT EXISTS (
+              SELECT 1 FROM attendance_v2_student_devices d
+              WHERE d.college_id = users.college_id AND UPPER(d.student_id) = UPPER(users.user_id)
+          )
+        """,
+        (
+            backend["ACTIVE_COLLEGE_ID"].get(),
+            backend["ACTIVE_COLLEGE_ID"].get(),
+            campaign["campaign_id"],
+        ),
+    )
+
+
+def _device_enrollment_campaign_response(conn, backend, campaign, limit=500, offset=0):
+    college_id = backend["ACTIVE_COLLEGE_ID"].get()
+    now = _now_text()
+    campaign_id = campaign["campaign_id"]
+    counts = backend["db_exec"](
+        conn,
+        """
+        SELECT COUNT(*) AS target_count,
+            SUM(CASE WHEN d.student_id IS NOT NULL
+                       OR COALESCE(u.biometric_cred_id, '') != ''
+                       OR COALESCE(u.device_token_hash, '') != '' THEN 1 ELSE 0 END) AS bound_count,
+            SUM(CASE WHEN p.initially_locked = 1 THEN 1 ELSE 0 END) AS already_enrolled_count
+        FROM attendance_v2_enrollment_campaign_students p
+        LEFT JOIN users u ON u.college_id = p.college_id AND UPPER(u.user_id) = UPPER(p.student_id)
+        LEFT JOIN attendance_v2_student_devices d
+            ON d.college_id = p.college_id AND UPPER(d.student_id) = UPPER(p.student_id)
+        WHERE p.college_id = ? AND p.campaign_id = ?
+        """,
+        (college_id, campaign_id),
+    ).fetchone()
+    rows = backend["db_exec"](
+        conn,
+        """
+        SELECT p.student_id, p.initially_locked, COALESCE(u.full_name, '') AS full_name,
+            CASE WHEN d.student_id IS NOT NULL
+                       OR COALESCE(u.biometric_cred_id, '') != ''
+                       OR COALESCE(u.device_token_hash, '') != '' THEN 1 ELSE 0 END AS device_locked,
+            CASE WHEN w.student_id IS NOT NULL THEN 1 ELSE 0 END AS enrollment_open
+        FROM attendance_v2_enrollment_campaign_students p
+        LEFT JOIN users u ON u.college_id = p.college_id AND UPPER(u.user_id) = UPPER(p.student_id)
+        LEFT JOIN attendance_v2_student_devices d
+            ON d.college_id = p.college_id AND UPPER(d.student_id) = UPPER(p.student_id)
+        LEFT JOIN attendance_v2_enrollment_windows w
+            ON w.college_id = p.college_id AND UPPER(w.student_id) = UPPER(p.student_id)
+            AND w.campaign_id = p.campaign_id AND w.expires_at > ?
+        WHERE p.college_id = ? AND p.campaign_id = ?
+        ORDER BY p.student_id
+        LIMIT ? OFFSET ?
+        """,
+        (now, college_id, campaign_id, limit, offset),
+    ).fetchall()
+    target_count = int(counts["target_count"] or 0)
+    bound_count = int(counts["bound_count"] or 0)
+    status = str(campaign["status"])
+    expired = status == "OPEN" and (_parse_time(campaign["expires_at"]) or _now()) <= _now()
+    if expired:
+        status = "EXPIRED"
+    return {
+        "campaign_id": campaign_id,
+        "status": status,
+        "department": campaign["department"],
+        "year": campaign["year"],
+        "division": campaign["division"],
+        "all_classes": bool(campaign["all_classes"]),
+        "opened_by": campaign["opened_by"],
+        "opened_at": campaign["opened_at"],
+        "expires_at": campaign["expires_at"],
+        "target_count": target_count,
+        "bound_count": bound_count,
+        "pending_count": max(0, target_count - bound_count),
+        "already_enrolled_count": int(counts["already_enrolled_count"] or 0),
+        "students": [
+            {
+                "student_id": row["student_id"],
+                "full_name": row["full_name"] or row["student_id"],
+                "status": (
+                    "BOUND" if row["device_locked"]
+                    else "PENDING" if status == "OPEN" and row["enrollment_open"]
+                    else "RESET_REQUIRED" if row["initially_locked"]
+                    else "WINDOW_CLOSED"
+                ),
+            }
+            for row in rows
+        ],
+        "offset": offset,
+        "limit": limit,
+    }
+
+
+def _expire_device_enrollment_campaigns(conn, backend):
+    now = _now_text()
+    expired = backend["db_exec"](
+        conn,
+        """
+        SELECT * FROM attendance_v2_enrollment_campaigns
+        WHERE college_id = ? AND status = 'OPEN' AND expires_at <= ?
+        """,
+        (backend["ACTIVE_COLLEGE_ID"].get(), now),
+    ).fetchall()
+    for campaign in expired:
+        _close_device_enrollment_campaign(conn, backend, campaign, "EXPIRED")
+
+
+@router.get("/device/enrollment/groups")
+def list_device_enrollment_groups(request: Request):
+    _require_roles(request, "StudentOnboarding")
+    _require_attendance_enabled(request)
+    backend = request.app.state.attendance_v2_backend
+    conn = backend["get_conn"]()
+    try:
+        college_id = backend["ACTIVE_COLLEGE_ID"].get()
+        all_count = backend["db_exec"](
+            conn,
+            "SELECT COUNT(*) AS student_count FROM users WHERE college_id = ? AND role = 'Student'",
+            (college_id,),
+        ).fetchone()["student_count"]
+        rows = backend["db_exec"](
+            conn,
+            """
+            SELECT TRIM(department) AS department, TRIM(COALESCE(year, '')) AS year,
+                TRIM(COALESCE(division, '')) AS division, COUNT(*) AS student_count
+            FROM users
+            WHERE college_id = ? AND role = 'Student'
+              AND TRIM(COALESCE(department, '')) != ''
+              AND TRIM(COALESCE(year, '')) != ''
+              AND TRIM(COALESCE(division, '')) != ''
+            GROUP BY TRIM(department), TRIM(COALESCE(year, '')), TRIM(COALESCE(division, ''))
+            ORDER BY TRIM(department), TRIM(COALESCE(year, '')), TRIM(COALESCE(division, ''))
+            """,
+            (college_id,),
+        ).fetchall()
+        return {
+            "all_students_count": int(all_count or 0),
+            "groups": [
+                {
+                    "department": row["department"],
+                    "year": row["year"],
+                    "division": row["division"],
+                    "student_count": int(row["student_count"]),
+                }
+                for row in rows
+            ],
+        }
+    finally:
+        conn.close()
+
+
+@router.get("/device/enrollment/campaigns/active")
+def get_active_device_enrollment_campaign(
+    request: Request,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+):
+    _require_roles(request, "StudentOnboarding")
+    _require_attendance_enabled(request)
+    backend = request.app.state.attendance_v2_backend
+    conn = backend["get_conn"]()
+    try:
+        _expire_device_enrollment_campaigns(conn, backend)
+        conn.commit()
+        campaign = backend["db_exec"](
+            conn,
+            """
+            SELECT * FROM attendance_v2_enrollment_campaigns
+            WHERE college_id = ? AND status = 'OPEN' AND expires_at > ?
+            ORDER BY opened_at DESC LIMIT 1
+            """,
+            (backend["ACTIVE_COLLEGE_ID"].get(), _now_text()),
+        ).fetchone()
+        if not campaign:
+            return {"campaign": None}
+        return {"campaign": _device_enrollment_campaign_response(conn, backend, campaign, limit, offset)}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+@router.post("/device/enrollment/campaigns")
+def open_device_enrollment_campaign(body: EnrollmentCampaignInput, request: Request):
+    actor = _require_roles(request, "StudentOnboarding")
+    _require_attendance_enabled(request)
+    if body.all_classes:
+        if any((body.department, body.year, body.division)):
+            raise HTTPException(status_code=400, detail="Choose either all classes or one class/division.")
+    elif not all(str(value or "").strip() for value in (body.department, body.year, body.division)):
+        raise HTTPException(status_code=400, detail="Choose a department, year, and division, or select all classes.")
+
+    backend = request.app.state.attendance_v2_backend
+    conn = backend["get_conn"]()
+    try:
+        _expire_device_enrollment_campaigns(conn, backend)
+        college_id = backend["ACTIVE_COLLEGE_ID"].get()
+        active = backend["db_exec"](
+            conn,
+            """
+            SELECT campaign_id FROM attendance_v2_enrollment_campaigns
+            WHERE college_id = ? AND status = 'OPEN' AND expires_at > ?
+            LIMIT 1
+            """,
+            (college_id, _now_text()),
+        ).fetchone()
+        if active:
+            raise HTTPException(status_code=409, detail="Close the current enrollment window before opening another.")
+
+        filters = ""
+        parameters = [college_id]
+        if not body.all_classes:
+            filters = """
+                AND LOWER(TRIM(COALESCE(department, ''))) = LOWER(TRIM(?))
+                AND LOWER(TRIM(COALESCE(year, ''))) = LOWER(TRIM(?))
+                AND LOWER(TRIM(COALESCE(division, ''))) = LOWER(TRIM(?))
+            """
+            parameters.extend([body.department.strip(), body.year.strip(), body.division.strip()])
+        students = backend["db_exec"](
+            conn,
+            f"""
+            SELECT user_id, full_name, biometric_cred_id, device_token_hash,
+                EXISTS (
+                    SELECT 1 FROM attendance_v2_student_devices d
+                    WHERE d.college_id = users.college_id AND UPPER(d.student_id) = UPPER(users.user_id)
+                ) AS has_v2_device
+            FROM users
+            WHERE college_id = ? AND role = 'Student' {filters}
+            ORDER BY user_id
+            """,
+            tuple(parameters),
+        ).fetchall()
+        if not students:
+            raise HTTPException(status_code=404, detail="No students were found for that class or college.")
+
+        campaign_id = _new_id("ENROLL")
+        now = _now()
+        expires_at = (now + timedelta(minutes=body.duration_minutes)).isoformat(timespec="seconds")
+        now_text = now.isoformat(timespec="seconds")
+        backend["db_exec"](
+            conn,
+            """
+            INSERT INTO attendance_v2_enrollment_campaigns
+                (college_id, campaign_id, department, year, division, all_classes,
+                 opened_by, opened_at, expires_at, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
+            """,
+            (
+                college_id, campaign_id,
+                "" if body.all_classes else body.department.strip(),
+                "" if body.all_classes else body.year.strip(),
+                "" if body.all_classes else body.division.strip(),
+                1 if body.all_classes else 0, actor["user_id"], now_text, expires_at,
+            ),
+        )
+        expires_epoch = int((now + timedelta(minutes=body.duration_minutes)).timestamp())
+        for student in students:
+            locked = bool(
+                student["has_v2_device"]
+                or student["biometric_cred_id"]
+                or student["device_token_hash"]
+            )
+            backend["db_exec"](
+                conn,
+                """
+                INSERT INTO attendance_v2_enrollment_campaign_students
+                    (college_id, campaign_id, student_id, initially_locked)
+                VALUES (?, ?, ?, ?)
+                """,
+                (college_id, campaign_id, student["user_id"], 1 if locked else 0),
+            )
+            if not locked:
+                backend["db_exec"](
+                    conn,
+                    """
+                    INSERT INTO attendance_v2_enrollment_windows
+                        (college_id, student_id, approved_by, expires_at, campaign_id)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT (college_id, student_id) DO UPDATE SET
+                        approved_by = excluded.approved_by, expires_at = excluded.expires_at,
+                        campaign_id = excluded.campaign_id
+                    """,
+                    (college_id, student["user_id"], actor["user_id"], expires_at, campaign_id),
+                )
+                backend["db_exec"](
+                    conn,
+                    """
+                    UPDATE users SET biometric_status = 'Enrollment Unlocked', enroll_window_until = ?
+                    WHERE college_id = ? AND UPPER(user_id) = ?
+                    """,
+                    (expires_epoch, college_id, student["user_id"].upper()),
+                )
+        conn.commit()
+        campaign = backend["db_exec"](
+            conn,
+            "SELECT * FROM attendance_v2_enrollment_campaigns WHERE college_id = ? AND campaign_id = ?",
+            (college_id, campaign_id),
+        ).fetchone()
+        return _device_enrollment_campaign_response(conn, backend, campaign)
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as error:
+        conn.rollback()
+        if backend["DB_INTEGRITY_ERRORS"] and isinstance(error, backend["DB_INTEGRITY_ERRORS"]):
+            raise HTTPException(status_code=409, detail="An enrollment window is already active. Refresh the device access page.") from error
+        raise
+    finally:
+        conn.close()
+
+
+@router.get("/device/enrollment/campaigns/{campaign_id}")
+def get_device_enrollment_campaign(
+    campaign_id: str,
+    request: Request,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+):
+    _require_roles(request, "StudentOnboarding")
+    _require_attendance_enabled(request)
+    backend = request.app.state.attendance_v2_backend
+    conn = backend["get_conn"]()
+    try:
+        campaign = backend["db_exec"](
+            conn,
+            "SELECT * FROM attendance_v2_enrollment_campaigns WHERE college_id = ? AND campaign_id = ?",
+            (backend["ACTIVE_COLLEGE_ID"].get(), campaign_id),
+        ).fetchone()
+        if not campaign:
+            raise HTTPException(status_code=404, detail="Device enrollment window not found.")
+        if str(campaign["status"]) == "OPEN" and (_parse_time(campaign["expires_at"]) or _now()) <= _now():
+            _close_device_enrollment_campaign(conn, backend, campaign, "EXPIRED")
+            conn.commit()
+            campaign = backend["db_exec"](
+                conn,
+                "SELECT * FROM attendance_v2_enrollment_campaigns WHERE college_id = ? AND campaign_id = ?",
+                (backend["ACTIVE_COLLEGE_ID"].get(), campaign_id),
+            ).fetchone()
+        return _device_enrollment_campaign_response(conn, backend, campaign, limit, offset)
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+@router.post("/device/enrollment/campaigns/{campaign_id}/close")
+def close_device_enrollment_campaign(campaign_id: str, request: Request):
+    actor = _require_roles(request, "StudentOnboarding")
+    _require_attendance_enabled(request)
+    backend = request.app.state.attendance_v2_backend
+    conn = backend["get_conn"]()
+    try:
+        campaign = backend["db_exec"](
+            conn,
+            "SELECT * FROM attendance_v2_enrollment_campaigns WHERE college_id = ? AND campaign_id = ?",
+            (backend["ACTIVE_COLLEGE_ID"].get(), campaign_id),
+        ).fetchone()
+        if not campaign:
+            raise HTTPException(status_code=404, detail="Device enrollment window not found.")
+        if campaign["status"] == "OPEN":
+            campaign_status = "EXPIRED" if (_parse_time(campaign["expires_at"]) or _now()) <= _now() else "CLOSED"
+            _close_device_enrollment_campaign(conn, backend, campaign, campaign_status, actor["user_id"])
+        conn.commit()
+        updated = backend["db_exec"](
+            conn,
+            "SELECT * FROM attendance_v2_enrollment_campaigns WHERE college_id = ? AND campaign_id = ?",
+            (backend["ACTIVE_COLLEGE_ID"].get(), campaign_id),
+        ).fetchone()
+        return _device_enrollment_campaign_response(conn, backend, updated)
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -2907,8 +3371,52 @@ def reset_device_lock(student_id: str, request: Request):
             """,
             (backend["ACTIVE_COLLEGE_ID"].get(), student_id.upper()),
         )
+        campaign = backend["db_exec"](
+            conn,
+            """
+            SELECT c.campaign_id, c.opened_by, c.expires_at
+            FROM attendance_v2_enrollment_campaigns c
+            JOIN attendance_v2_enrollment_campaign_students p
+              ON p.college_id = c.college_id AND p.campaign_id = c.campaign_id
+            WHERE c.college_id = ? AND UPPER(p.student_id) = ?
+              AND c.status = 'OPEN' AND c.expires_at > ?
+            ORDER BY c.opened_at DESC LIMIT 1
+            """,
+            (backend["ACTIVE_COLLEGE_ID"].get(), student_id.upper(), _now_text()),
+        ).fetchone()
+        if campaign:
+            backend["db_exec"](
+                conn,
+                """
+                INSERT INTO attendance_v2_enrollment_windows
+                    (college_id, student_id, approved_by, expires_at, campaign_id)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (college_id, student_id) DO UPDATE SET
+                    approved_by = excluded.approved_by, expires_at = excluded.expires_at,
+                    campaign_id = excluded.campaign_id
+                """,
+                (
+                    backend["ACTIVE_COLLEGE_ID"].get(), student_id, campaign["opened_by"],
+                    campaign["expires_at"], campaign["campaign_id"],
+                ),
+            )
+            backend["db_exec"](
+                conn,
+                """
+                UPDATE users SET biometric_status = 'Enrollment Unlocked', enroll_window_until = ?
+                WHERE college_id = ? AND UPPER(user_id) = ? AND role = 'Student'
+                """,
+                (
+                    int((_parse_time(campaign["expires_at"]) or _now()).timestamp()),
+                    backend["ACTIVE_COLLEGE_ID"].get(), student_id.upper(),
+                ),
+            )
         conn.commit()
-        return {"success": True, "reset_by": actor["user_id"]}
+        return {
+            "success": True,
+            "reset_by": actor["user_id"],
+            "enrollment_window_reopened": bool(campaign),
+        }
     except Exception:
         conn.rollback()
         raise
@@ -2927,13 +3435,38 @@ def device_enrollment_options(request: Request):
     try:
         user = backend["db_exec"](
             conn, """
-            SELECT w.expires_at FROM attendance_v2_enrollment_windows w
-            WHERE w.college_id = ? AND UPPER(w.student_id) = ?
+            SELECT w.expires_at, w.campaign_id, u.biometric_cred_id, u.device_token_hash,
+                EXISTS (
+                    SELECT 1 FROM attendance_v2_student_devices d
+                    WHERE d.college_id = u.college_id AND UPPER(d.student_id) = UPPER(u.user_id)
+                ) AS has_v2_device
+            FROM users u
+            LEFT JOIN attendance_v2_enrollment_windows w
+                ON w.college_id = u.college_id AND UPPER(w.student_id) = UPPER(u.user_id)
+            WHERE u.college_id = ? AND UPPER(u.user_id) = ? AND u.role = 'Student'
             """,
             (backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"].upper()),
         ).fetchone()
-        if not user or (_parse_time(user["expires_at"]) or _now()) <= _now():
+        if not user:
+            raise HTTPException(status_code=404, detail="Student record not found.")
+        if user["has_v2_device"] or user["biometric_cred_id"] or user["device_token_hash"]:
+            raise HTTPException(status_code=409, detail="This account already has an active device. Ask Student Onboarding Staff to reset the device lock first.")
+        if not user["expires_at"] or (_parse_time(user["expires_at"]) or _now()) <= _now():
             raise HTTPException(status_code=403, detail="Ask Student Onboarding Staff to open the timed device enrollment window.")
+        if user["campaign_id"]:
+            campaign = backend["db_exec"](
+                conn,
+                """
+                SELECT status, expires_at FROM attendance_v2_enrollment_campaigns
+                WHERE college_id = ? AND campaign_id = ?
+                """,
+                (backend["ACTIVE_COLLEGE_ID"].get(), user["campaign_id"]),
+            ).fetchone()
+            if (
+                not campaign or campaign["status"] != "OPEN"
+                or (_parse_time(campaign["expires_at"]) or _now()) <= _now()
+            ):
+                raise HTTPException(status_code=403, detail="The class-wide device enrollment window has closed.")
         options = backend["generate_registration_options"](
             rp_id=rp_id,
             rp_name="Campus Attendance",
@@ -2970,17 +3503,41 @@ def device_status(request: Request):
             "SELECT locked_at FROM attendance_v2_student_devices WHERE college_id = ? AND UPPER(student_id) = ?",
             (backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"].upper()),
         ).fetchone()
+        legacy_device = backend["db_exec"](
+            conn,
+            "SELECT biometric_cred_id, device_token_hash FROM users WHERE college_id = ? AND UPPER(user_id) = ? AND role = 'Student'",
+            (backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"].upper()),
+        ).fetchone()
         window = backend["db_exec"](
             conn,
-            "SELECT expires_at FROM attendance_v2_enrollment_windows WHERE college_id = ? AND UPPER(student_id) = ?",
+            "SELECT expires_at, campaign_id FROM attendance_v2_enrollment_windows WHERE college_id = ? AND UPPER(student_id) = ?",
             (backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"].upper()),
         ).fetchone()
         expires_at = window["expires_at"] if window else None
         is_open = bool(expires_at and (_parse_time(expires_at) or _now()) > _now())
+        campaign_id = window["campaign_id"] if is_open and window else ""
+        if campaign_id:
+            campaign = backend["db_exec"](
+                conn,
+                """
+                SELECT status, expires_at FROM attendance_v2_enrollment_campaigns
+                WHERE college_id = ? AND campaign_id = ?
+                """,
+                (backend["ACTIVE_COLLEGE_ID"].get(), campaign_id),
+            ).fetchone()
+            is_open = bool(
+                campaign and campaign["status"] == "OPEN"
+                and (_parse_time(campaign["expires_at"]) or _now()) > _now()
+            )
+        if device or (legacy_device and (legacy_device["biometric_cred_id"] or legacy_device["device_token_hash"])):
+            is_open = False
         return {
-            "device_locked": bool(device),
+            "device_locked": bool(
+                device or (legacy_device and (legacy_device["biometric_cred_id"] or legacy_device["device_token_hash"]))
+            ),
             "locked_at": device["locked_at"] if device else None,
             "enrollment_window_expires_at": expires_at if is_open else None,
+            "enrollment_campaign_id": campaign_id if is_open else "",
         }
     finally:
         conn.close()
@@ -2995,26 +3552,47 @@ def complete_device_enrollment(body: RegistrationInput, request: Request):
     try:
         window = backend["db_exec"](
             conn, """
-            SELECT approved_by, expires_at FROM attendance_v2_enrollment_windows
+            SELECT approved_by, expires_at, campaign_id FROM attendance_v2_enrollment_windows
             WHERE college_id = ? AND UPPER(student_id) = ?
             """,
             (backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"].upper()),
         ).fetchone()
         if not window or (_parse_time(window["expires_at"]) or _now()) <= _now():
             raise HTTPException(status_code=403, detail="The Student Onboarding-approved enrollment window has expired.")
+        legacy_device = backend["db_exec"](
+            conn,
+            "SELECT biometric_cred_id, device_token_hash FROM users WHERE college_id = ? AND UPPER(user_id) = ? AND role = 'Student'",
+            (backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"].upper()),
+        ).fetchone()
+        if legacy_device and (legacy_device["biometric_cred_id"] or legacy_device["device_token_hash"]):
+            raise HTTPException(status_code=409, detail="Ask Student Onboarding Staff to reset the existing device lock before enrolling a replacement.")
         if backend["db_exec"](
             conn,
             "SELECT 1 FROM attendance_v2_student_devices WHERE college_id = ? AND UPPER(student_id) = ?",
             (backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"].upper()),
         ).fetchone():
             raise HTTPException(status_code=409, detail="Ask Student Onboarding Staff to reset the existing device lock before enrolling a replacement.")
+        if window["campaign_id"]:
+            campaign = backend["db_exec"](
+                conn,
+                """
+                SELECT status, expires_at FROM attendance_v2_enrollment_campaigns
+                WHERE college_id = ? AND campaign_id = ?
+                """,
+                (backend["ACTIVE_COLLEGE_ID"].get(), window["campaign_id"]),
+            ).fetchone()
+            if (
+                not campaign or campaign["status"] != "OPEN"
+                or (_parse_time(campaign["expires_at"]) or _now()) <= _now()
+            ):
+                raise HTTPException(status_code=403, detail="The class-wide device enrollment window has closed.")
         challenge = _webauthn_challenge(
             conn, backend, body.challenge_id, student["user_id"],
             f"attendance-v2-enroll:{student['user_id'].upper()}",
         )
         if not challenge:
             raise HTTPException(status_code=400, detail="Enrollment challenge is missing or expired.")
-        origin, rp_id = backend["expected_webauthn_origin"](request)
+        origin, rp_id = backend["expected_webauthn_origin"](request, for_credential_verification=True)
         try:
             verified = backend["verify_registration_response"](
                 credential=body.credential,
@@ -3043,12 +3621,6 @@ def complete_device_enrollment(body: RegistrationInput, request: Request):
                 (college_id, student_id, webauthn_credential_id, public_key_cbor, sign_count,
                  reference_face_embedding_enc, ble_secret_enc, locked_at, approved_by)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (college_id, student_id) DO UPDATE SET
-                webauthn_credential_id = excluded.webauthn_credential_id,
-                public_key_cbor = excluded.public_key_cbor, sign_count = excluded.sign_count,
-                reference_face_embedding_enc = excluded.reference_face_embedding_enc,
-                ble_secret_enc = excluded.ble_secret_enc,
-                locked_at = excluded.locked_at, approved_by = excluded.approved_by
             """,
             (
                 backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"], credential_id,
@@ -3071,8 +3643,10 @@ def complete_device_enrollment(body: RegistrationInput, request: Request):
         if ble_secret and body.ble_public_key:
             result.update(ble_secret_wrapped)
         return result
-    except Exception:
+    except Exception as error:
         conn.rollback()
+        if backend["DB_INTEGRITY_ERRORS"] and isinstance(error, backend["DB_INTEGRITY_ERRORS"]):
+            raise HTTPException(status_code=409, detail="This account already has an active device. Ask Student Onboarding Staff to reset it before enrolling again.") from error
         raise
     finally:
         body.reference_image_base64 = ""
@@ -3119,7 +3693,9 @@ def check_in(body: CheckInInput, request: Request):
         ).fetchone()
         if not device:
             raise HTTPException(status_code=403, detail="Enroll an approved device before checking in.")
-        origin, rp_id = backend["expected_webauthn_origin"](request)
+        origin, rp_id = backend["expected_webauthn_origin"](
+            request, for_credential_verification=True
+        )
         try:
             verified = backend["verify_authentication_response"](
                 credential=body.credential,

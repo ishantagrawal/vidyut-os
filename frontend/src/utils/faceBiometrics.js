@@ -11,7 +11,7 @@ async function loadFaceModel() {
 
 async function getFaceLandmarker() {
   if (!landmarkerPromise) {
-    landmarkerPromise = (async () => {
+    const loading = (async () => {
       const vision = await FilesetResolver.forVisionTasks('/models/wasm');
       const modelAssetBuffer = await loadFaceModel();
       try {
@@ -37,14 +37,48 @@ async function getFaceLandmarker() {
         });
       }
     })();
+    landmarkerPromise = loading.catch((error) => {
+      landmarkerPromise = undefined;
+      throw error;
+    });
   }
   return landmarkerPromise;
 }
 
+function loadFaceLandmarkerWithTimeout(signal) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error, landmarker) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', onAbort);
+      if (error) reject(error);
+      else resolve(landmarker);
+    };
+    const onAbort = () => finish(new DOMException('Face check cancelled.', 'AbortError'));
+    const timeoutId = window.setTimeout(() => {
+      finish(new Error('The on-device face model took too long to load. Check your connection and try again.'));
+    }, 30000);
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    getFaceLandmarker().then(
+      (landmarker) => finish(null, landmarker),
+      (error) => finish(error)
+    );
+  });
+}
+
 export async function verifyLocalBlinkGesture(video, onStatus, signal) {
-  const landmarker = await getFaceLandmarker();
+  onStatus('Loading the on-device face check…');
+  const landmarker = await loadFaceLandmarkerWithTimeout(signal);
   const startedAt = performance.now();
   let eyesWereOpen = false;
+  let blinkDetected = false;
   let lastVideoTime = -1;
 
   onStatus('Center your face and blink both eyes once');
@@ -79,10 +113,17 @@ export async function verifyLocalBlinkGesture(video, onStatus, signal) {
         const categories = result.faceBlendshapes?.[0]?.categories || [];
         const leftBlink = categories.find((category) => category.categoryName === 'eyeBlinkLeft')?.score || 0;
         const rightBlink = categories.find((category) => category.categoryName === 'eyeBlinkRight')?.score || 0;
-        if (result.faceLandmarks?.[0]?.length) {
-          if (leftBlink < 0.25 && rightBlink < 0.25) eyesWereOpen = true;
-          if (eyesWereOpen && leftBlink > 0.45 && rightBlink > 0.45) {
-            finish(null, result.faceLandmarks[0]);
+        const landmarks = result.faceLandmarks?.[0];
+        if (landmarks?.length) {
+          const eyesOpen = leftBlink < 0.25 && rightBlink < 0.25;
+          if (!blinkDetected) {
+            if (eyesOpen) eyesWereOpen = true;
+            if (eyesWereOpen && leftBlink > 0.45 && rightBlink > 0.45) {
+              blinkDetected = true;
+              onStatus('Blink detected. Open both eyes and hold still…');
+            }
+          } else if (eyesOpen) {
+            finish(null, landmarks);
             return;
           }
         } else {

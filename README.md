@@ -102,6 +102,14 @@ For Android on Windows, install Android Studio and its Android SDK, then open
 to the test phone and allow installation from that source. To use the native
 BLE scanner, enable Bluetooth and grant the app's requested nearby-device
 permissions. Re-run `npm run mobile:sync` after changing web assets or plugins.
+Android passkeys also require the portal domain to publish
+`/.well-known/assetlinks.json` and the backend to set
+`ANDROID_WEBAUTHN_CERT_SHA256` to the APK signing certificate's SHA-256
+fingerprint. The checked-in association and fingerprint are for the local debug
+APK only; add the release signing fingerprint before distributing a release
+build. The native app currently declares `svnitcampus.in` as its associated
+portal domain, so additional tenant domains need their own website association
+and an updated app asset statement.
 Vidyut OS uses the native application ID `com.vidyutos.portal`; existing
 Campus OS package installs are a separate app identity and must be replaced
 with a new installation. Update any store, signing, or notification-provider

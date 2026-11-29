@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../api';
 import { Capacitor } from '@capacitor/core';
-import { compressCameraFrame } from '../utils/cameraFrame.js';
 import { extractErrorMessage } from '../utils/errorParser.ts';
 import {
   broadcastIosAttendanceForFiveSeconds,
@@ -16,6 +15,22 @@ import { Button, Icon, ProgressBar, StatusPill } from './ui/DesignSystem';
 import './AttendanceOnlyPortals.css';
 
 const ROOT = '/api/attendance-v2';
+const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
+
+async function captureAlignedFaceImage(video, onStatus, signal) {
+  onStatus('Loading the on-device face check…');
+  const [faceBiometrics, faceEmbedding] = await withRequestTimeout(
+    () => Promise.all([
+      import('../utils/faceBiometrics'),
+      import('../utils/faceEmbedding')
+    ]),
+    signal,
+    30000,
+    'Face verification resources took too long to load. Check your connection and try again.'
+  );
+  const landmarks = await faceBiometrics.verifyLocalBlinkGesture(video, onStatus, signal);
+  return faceEmbedding.encodeAlignedFaceReference(video, landmarks);
+}
 
 async function readSerialProvisioningResponse(reader, onLine) {
   const decoder = new TextDecoder();
@@ -67,22 +82,81 @@ async function writeSerialChunks(writer, bytes) {
   }
 }
 
+async function withRequestTimeout(
+  operation,
+  parentSignal,
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+  timeoutMessage = `The request timed out after ${Math.ceil(timeoutMs / 1000)} seconds. Check your connection and try again.`
+) {
+  const controller = new AbortController();
+  if (parentSignal?.aborted) {
+    controller.abort();
+    throw new DOMException('Request cancelled.', 'AbortError');
+  }
+  let timedOut = false;
+  let parentAbort;
+  let timeoutId;
+  const timeoutPromise = new Promise((_, reject) => {
+    timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      reject(new Error(timeoutMessage));
+    }, timeoutMs);
+  });
+  let parentAbortPromise;
+  if (parentSignal) {
+    parentAbortPromise = new Promise((_, reject) => {
+      parentAbort = () => {
+        controller.abort();
+        reject(new DOMException('Request cancelled.', 'AbortError'));
+      };
+      parentSignal.addEventListener('abort', parentAbort, { once: true });
+    });
+  }
+  try {
+    const operationPromise = Promise.resolve().then(() => operation(controller.signal));
+    return await Promise.race([
+      operationPromise,
+      timeoutPromise,
+      ...(parentAbortPromise ? [parentAbortPromise] : [])
+    ]);
+  } catch (error) {
+    if (timedOut) {
+      throw new Error(timeoutMessage);
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timeoutId);
+    if (parentAbort) parentSignal.removeEventListener('abort', parentAbort);
+  }
+}
+
 async function requestJson(apiUrl, path, options = {}) {
-  const headers = new Headers(options.headers || {});
-  if (!(options.body instanceof FormData) && options.body !== undefined) headers.set('Content-Type', 'application/json');
-  const response = await apiFetch(`${apiUrl}${ROOT}${path}`, { ...options, headers });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(extractErrorMessage(data, `Request failed (${response.status}).`));
-  return data;
+  const { signal, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, ...requestOptions } = options;
+  return withRequestTimeout(async (requestSignal) => {
+    const headers = new Headers(requestOptions.headers || {});
+    if (!(requestOptions.body instanceof FormData) && requestOptions.body !== undefined) headers.set('Content-Type', 'application/json');
+    const response = await apiFetch(`${apiUrl}${ROOT}${path}`, {
+      ...requestOptions, headers, signal: requestSignal
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(extractErrorMessage(data, `Request failed (${response.status}).`));
+    return data;
+  }, signal, timeoutMs);
 }
 
 async function requestAttendanceApi(apiUrl, path, options = {}) {
-  const headers = new Headers(options.headers || {});
-  if (options.body !== undefined) headers.set('Content-Type', 'application/json');
-  const response = await apiFetch(`${apiUrl}/api/attendance${path}`, { ...options, headers });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(extractErrorMessage(data, `Request failed (${response.status}).`));
-  return data;
+  const { signal, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, ...requestOptions } = options;
+  return withRequestTimeout(async (requestSignal) => {
+    const headers = new Headers(requestOptions.headers || {});
+    if (requestOptions.body !== undefined) headers.set('Content-Type', 'application/json');
+    const response = await apiFetch(`${apiUrl}/api/attendance${path}`, {
+      ...requestOptions, headers, signal: requestSignal
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(extractErrorMessage(data, `Request failed (${response.status}).`));
+    return data;
+  }, signal, timeoutMs);
 }
 
 function localDateString() {
@@ -165,8 +239,14 @@ function useDismissSheet(onClose) {
 function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
   const videoRef = useRef(null);
   const streamRef = useRef(null);
+  const checkInAbortRef = useRef(null);
+  const currentSessionRef = useRef(null);
+  const liveImageRef = useRef('');
+  const rollIdRef = useRef(null);
   const [cameraReady, setCameraReady] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [phase, setPhase] = useState('face');
+  const [faceStatus, setFaceStatus] = useState('Center your face and blink both eyes once.');
   const [error, setError] = useState('');
   const dismissProps = useDismissSheet(onClose);
   const isIos = Capacitor.getPlatform() === 'ios';
@@ -186,62 +266,128 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
       .catch((cameraError) => { if (active) setError(extractErrorMessage(cameraError, 'Camera permission is required to check in.')); });
     return () => {
       active = false;
+      checkInAbortRef.current?.abort();
       streamRef.current?.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
+      currentSessionRef.current = null;
+      liveImageRef.current = '';
+      rollIdRef.current = null;
     };
   }, []);
 
-  const checkIn = async () => {
+  const prepareCheckIn = async () => {
     if (!cameraReady || !videoRef.current) {
       setError('Wait for the camera preview before checking in.');
       return;
     }
+    const controller = new AbortController();
+    checkInAbortRef.current = controller;
     setBusy(true);
     setError('');
     try {
-      const liveImage = await compressCameraFrame(videoRef.current);
-      const currentSession = (await requestJson(apiUrl, '/student/open-sessions'))
+      if (!window.isSecureContext || !window.PublicKeyCredential || !navigator.credentials?.get) {
+        throw new Error('Passkey verification requires a supported browser and the secure HTTPS campus portal.');
+      }
+      liveImageRef.current = await captureAlignedFaceImage(videoRef.current, setFaceStatus, controller.signal);
+      setFaceStatus('Blink confirmed. Checking the attendance session…');
+      const currentSession = (await requestJson(apiUrl, '/student/open-sessions', {
+        signal: controller.signal,
+        timeoutMs: 20000
+      }))
         .find((item) => item.id === session.id);
       if (!currentSession) throw new Error('This attendance session is no longer open.');
       const rollId = Number(user?.user_id);
       if (!Number.isInteger(rollId) || rollId < 0 || rollId > 0xffffffff) {
         throw new Error('This student account does not have a numeric 32-bit roll ID for BLE attendance.');
       }
-      const credential = await navigator.credentials.get({
+      currentSessionRef.current = currentSession;
+      rollIdRef.current = rollId;
+      setPhase('passkey');
+      setFaceStatus('Face check passed. Tap Confirm passkey to continue.');
+    } catch (checkInError) {
+      liveImageRef.current = '';
+      currentSessionRef.current = null;
+      if (!controller.signal.aborted) {
+        setError(extractErrorMessage(checkInError, 'Could not verify this check-in.'));
+      }
+    } finally {
+      if (checkInAbortRef.current === controller) checkInAbortRef.current = null;
+      setBusy(false);
+    }
+  };
+
+  const confirmPasskey = async () => {
+    const currentSession = currentSessionRef.current;
+    if (!currentSession || !liveImageRef.current || busy) return;
+    const controller = new AbortController();
+    checkInAbortRef.current = controller;
+    setBusy(true);
+    setError('');
+    try {
+      const nonceExpiry = Date.parse(currentSession.nonce_expires_at || '');
+      if (Number.isFinite(nonceExpiry) && nonceExpiry <= Date.now()) {
+        throw new Error('The attendance challenge expired. Run the face check again to get a fresh challenge.');
+      }
+      setFaceStatus('Confirm your enrolled passkey on this device…');
+      const credentialPromise = navigator.credentials.get({
         publicKey: {
           challenge: bytesFromBase64Url(currentSession.current_nonce),
-          rpId: window.location.hostname,
+          rpId: currentSession.rp_id || window.location.hostname,
           userVerification: 'required',
           timeout: 30000
-        }
+        },
+        signal: controller.signal
       });
+      let credential;
+      try {
+        credential = await credentialPromise;
+      } catch (passkeyError) {
+        if (passkeyError?.name === 'NotAllowedError') {
+          throw new Error('Passkey prompt was cancelled or timed out. Tap Confirm passkey to try again; if the session challenge expired, repeat the face check.');
+        }
+        throw passkeyError;
+      }
       if (!credential) throw new Error('The hardware passkey assertion was cancelled.');
+      setFaceStatus('Passkey confirmed. Matching your face with the enrolled reference…');
       const token = await requestAttendanceApi(
         apiUrl,
         `/sessions/${encodeURIComponent(session.id)}/${isIos ? 'ios-ble-token' : 'android-ble-nonce'}`,
         {
           method: 'POST',
+          signal: controller.signal,
+          timeoutMs: 45000,
           body: JSON.stringify({
             session_nonce: currentSession.current_nonce,
             credential: encodeCredential(credential),
-            live_image_base64: liveImage
+            live_image_base64: liveImageRef.current
           })
         }
       );
+      setFaceStatus('Face matched. Broadcasting the attendance proof…');
       if (isIos) {
         await broadcastIosAttendanceForFiveSeconds(
           token.session_nonce,
-          rollId,
+          rollIdRef.current,
           token.attendance_token
         );
       } else {
-        await broadcastAttendanceForFiveSeconds(token.session_nonce, rollId);
+        await broadcastAttendanceForFiveSeconds(token.session_nonce, rollIdRef.current);
       }
       await impactSuccess().catch((hapticError) => console.error('Could not trigger check-in haptic feedback:', hapticError));
+      liveImageRef.current = '';
+      currentSessionRef.current = null;
       onDone({ iosBleAdvertised: isIos });
     } catch (checkInError) {
-      setError(extractErrorMessage(checkInError, 'Could not verify this check-in.'));
+      if (!controller.signal.aborted) {
+        if (String(checkInError?.message || '').includes('challenge expired')) {
+          liveImageRef.current = '';
+          currentSessionRef.current = null;
+          setPhase('face');
+        }
+        setError(extractErrorMessage(checkInError, 'Could not verify this check-in.'));
+      }
     } finally {
+      if (checkInAbortRef.current === controller) checkInAbortRef.current = null;
       setBusy(false);
     }
   };
@@ -264,7 +410,7 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
           <span className="av-face-guide" aria-hidden="true"><i /><i /></span>
         </div>
         <h1 id="av-checkin-title">Verify your face</h1>
-        <p>Hold your phone at eye level and keep your face in the oval.</p>
+        <p>Center your face in the oval and blink both eyes when prompted.</p>
       </main>
       <section className="av-checkin-panel" role="dialog" aria-modal="true" aria-labelledby="av-checkin-title" {...dismissProps}>
         <div className="av-checkin-status">
@@ -278,16 +424,16 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
         </div>
         <div className="av-checkin-status">
           <span className={`av-checkin-status-icon${busy ? ' is-checking' : ''}`} />
-          <div><strong>Face check</strong><small>{busy ? 'Checking your face…' : cameraReady ? 'Ready to verify your presence' : 'Waiting for camera'}</small></div>
+          <div><strong>{phase === 'passkey' ? 'Passkey and attendance' : 'Face check'}</strong><small>{faceStatus || (cameraReady ? 'Ready to verify your presence' : 'Waiting for camera')}</small></div>
         </div>
         {error && <p className="av-error">{error}</p>}
         <p className="av-checkin-manual"><Icon name="file" size={17} /> Phone issue? Ask your faculty or Warden to mark you manually.</p>
-        <button className="av-primary" disabled={busy || !cameraReady} onClick={checkIn}>
-          {busy ? 'Verifying…' : 'Verify and broadcast attendance'}
-        </button>
+        {phase === 'face'
+          ? <button className="av-primary" disabled={busy || !cameraReady} onClick={prepareCheckIn}>{busy ? 'Checking face…' : 'Check face and liveness'}</button>
+          : <button className="av-primary" disabled={busy} onClick={confirmPasskey}>{busy ? 'Confirming attendance…' : 'Confirm passkey and broadcast attendance'}</button>}
         <p className="av-footnote">{isIos
-          ? 'The compressed live frame is sent for server-side 1:1 verification; the server then issues a one-time BLE token.'
-          : 'The compressed live frame is sent for 1:1 verification and discarded after processing.'}</p>
+          ? 'The aligned live face crop is sent for server-side 1:1 verification; the server then issues a one-time BLE token.'
+          : 'The aligned live face crop is sent securely for 1:1 verification and discarded after processing.'}</p>
       </section>
     </div>
   );
@@ -296,53 +442,137 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
 function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
   const videoRef = useRef(null);
   const streamRef = useRef(null);
+  const enrollmentAbortRef = useRef(null);
+  const challengeRef = useRef(null);
+  const referenceImageRef = useRef('');
+  const blePublicKeyRef = useRef(undefined);
+  const mountedRef = useRef(true);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [cameraStarting, setCameraStarting] = useState(false);
+  const [faceConsent, setFaceConsent] = useState(false);
+  const [phase, setPhase] = useState('camera');
+  const [faceStatus, setFaceStatus] = useState('');
   const [error, setError] = useState('');
   const dismissProps = useDismissSheet(onClose);
 
   useEffect(() => {
-    let active = true;
-    navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false })
-      .then((stream) => {
-        streamRef.current = stream;
-        if (videoRef.current && active) {
-          videoRef.current.srcObject = stream;
-          return videoRef.current.play();
-        }
-        return undefined;
-      })
-      .then(() => { if (active) setReady(true); })
-      .catch((cameraError) => { if (active) setError(extractErrorMessage(cameraError, 'Camera permission is required for enrollment.')); });
-    return () => streamRef.current?.getTracks().forEach((track) => track.stop());
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      enrollmentAbortRef.current?.abort();
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      referenceImageRef.current = '';
+      challengeRef.current = null;
+      blePublicKeyRef.current = undefined;
+    };
   }, []);
 
-  const enroll = async () => {
-    if (!ready || !videoRef.current) return;
+  const startCamera = async () => {
+    if (!faceConsent || cameraStarting || ready) return;
+    setCameraStarting(true);
+    setError('');
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error('This device does not support secure camera access. Open the campus portal in a supported browser or the Android app.');
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
+      if (!mountedRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      streamRef.current = stream;
+      if (!videoRef.current) throw new Error('Camera preview could not be opened. Close this prompt and try again.');
+      videoRef.current.srcObject = stream;
+      await videoRef.current.play();
+      setReady(true);
+      setFaceStatus('Camera ready. Continue to the face and blink check.');
+    } catch (cameraError) {
+      if (mountedRef.current) setError(extractErrorMessage(cameraError, 'Camera permission is required for enrollment.'));
+    } finally {
+      if (mountedRef.current) setCameraStarting(false);
+    }
+  };
+
+  const preparePasskey = async () => {
+    if (!ready || !videoRef.current || !faceConsent) return;
+    const controller = new AbortController();
+    enrollmentAbortRef.current = controller;
     setBusy(true);
     setError('');
     try {
-      const challenge = await requestJson(apiUrl, '/device/enrollment/options', { method: 'POST', body: '{}' });
-      const credential = await navigator.credentials.create({ publicKey: publicKeyOptions(challenge.options) });
-      if (!credential) throw new Error('Passkey enrollment was cancelled.');
-      const referenceImage = await compressCameraFrame(videoRef.current);
-      const blePublicKey = Capacitor.getPlatform() === 'android'
+      if (!window.isSecureContext || !window.PublicKeyCredential || !navigator.credentials?.create) {
+        throw new Error('Passkey enrollment requires a supported browser and the secure HTTPS campus portal.');
+      }
+      referenceImageRef.current = await captureAlignedFaceImage(videoRef.current, setFaceStatus, controller.signal);
+      blePublicKeyRef.current = Capacitor.getPlatform() === 'android'
         ? await getBleKeyAgreementPublicKey()
         : undefined;
+      setFaceStatus('Face check passed. Preparing the passkey prompt…');
+      challengeRef.current = await requestJson(apiUrl, '/device/enrollment/options', {
+        method: 'POST', body: '{}', signal: controller.signal, timeoutMs: 20000
+      });
+      setPhase('passkey');
+      setFaceStatus('Face check passed. Tap Create passkey to continue.');
+    } catch (prepareError) {
+      if (!controller.signal.aborted) {
+        setError(extractErrorMessage(prepareError, 'Could not prepare device enrollment.'));
+      }
+    } finally {
+      if (enrollmentAbortRef.current === controller) enrollmentAbortRef.current = null;
+      setBusy(false);
+    }
+  };
+
+  const createPasskey = async () => {
+    if (!challengeRef.current || !referenceImageRef.current || busy) return;
+    const controller = new AbortController();
+    enrollmentAbortRef.current = controller;
+    setBusy(true);
+    setError('');
+    let completed = false;
+    try {
+      let credential;
+      try {
+        setFaceStatus('Complete the passkey prompt on your device…');
+        const credentialPromise = navigator.credentials.create({
+          publicKey: publicKeyOptions(challengeRef.current.options),
+          signal: controller.signal
+        });
+        credential = await credentialPromise;
+      } catch (passkeyError) {
+        if (passkeyError?.name === 'NotAllowedError') {
+          throw new Error('Passkey setup was cancelled or timed out. On Android, complete the Google Password Manager or screen-lock prompt, then try again.');
+        }
+        throw passkeyError;
+      }
+      if (!credential) throw new Error('Passkey enrollment was cancelled.');
+      setFaceStatus('Passkey verified. Saving your face reference securely…');
       const enrollment = await requestJson(apiUrl, '/device/enrollment/complete', {
         method: 'POST',
         body: JSON.stringify({
-          challenge_id: challenge.challenge_id,
+          challenge_id: challengeRef.current.challenge_id,
           credential: encodeCredential(credential),
-          reference_image_base64: referenceImage,
-          ble_public_key: blePublicKey
-        })
+          reference_image_base64: referenceImageRef.current,
+          ble_public_key: blePublicKeyRef.current
+        }),
+        signal: controller.signal,
+        timeoutMs: 60000
       });
       if (enrollment.reverse_ble_enabled) await installBleHmacKey(enrollment);
+      completed = true;
       onComplete();
-    } catch (enrollError) {
-      setError(extractErrorMessage(enrollError, 'Could not enroll this device.'));
+    } catch (passkeyError) {
+      if (!controller.signal.aborted) {
+        setError(extractErrorMessage(passkeyError, 'Could not enroll this device.'));
+      }
     } finally {
+      if (completed) {
+        referenceImageRef.current = '';
+        challengeRef.current = null;
+        blePublicKeyRef.current = undefined;
+      }
+      if (enrollmentAbortRef.current === controller) enrollmentAbortRef.current = null;
       setBusy(false);
     }
   };
@@ -353,12 +583,87 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
         <button className="av-close" onClick={onClose} aria-label="Close enrollment">×</button>
         <p className="av-kicker">STUDENT ONBOARDING-APPROVED ENROLLMENT</p>
         <h2 id="av-enroll-title">Bind this device</h2>
-        <div className="av-camera"><video ref={videoRef} autoPlay playsInline muted /></div>
+        <p>Use your own phone. You will confirm the passkey with your device, and the face reference is encrypted before it is stored for attendance checks.</p>
+        <label className="av-enrollment-consent">
+          <input type="checkbox" checked={faceConsent} onChange={(event) => setFaceConsent(event.target.checked)} />
+          I consent to the camera blink check and encrypted face-reference enrollment for attendance.
+        </label>
+        {ready && <div className="av-camera"><video ref={videoRef} autoPlay playsInline muted /></div>}
         {error && <p className="av-error">{error}</p>}
-        <button className="av-primary" disabled={busy || !ready} onClick={enroll}>{busy ? 'Securing device...' : 'Create passkey and face reference'}</button>
+        {busy && <p className="av-footnote" role="status">{faceStatus}</p>}
+        {!ready && <button className="av-primary" disabled={!faceConsent || cameraStarting} onClick={startCamera}>{cameraStarting ? 'Opening camera…' : 'Allow camera and continue'}</button>}
+        {ready && phase === 'camera' && <button className="av-primary" disabled={busy || !faceConsent} onClick={preparePasskey}>{busy ? 'Checking face…' : 'Check face and blink'}</button>}
+        {phase === 'passkey' && <button className="av-primary" disabled={busy} onClick={createPasskey}>{busy ? 'Saving secure device…' : 'Create passkey'}</button>}
+        <p className="av-footnote">Android may show Google Password Manager or another passkey provider. It stores the sign-in passkey, not your face. The camera check is separate; this attendance flow sends an enrollment image over HTTPS and stores an encrypted face template on the campus server, not the photo.</p>
         <p className="av-footnote">Only one approved device is active. Ask Student Onboarding Staff to reset the lock when changing phones.</p>
       </section>
     </div>
+  );
+}
+
+export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
+  const [windowInfo, setWindowInfo] = useState(null);
+  const [error, setError] = useState('');
+  const shownWindowRef = useRef('');
+  const lastDeviceLockedRef = useRef(null);
+  const [retry, setRetry] = useState(0);
+  const attendanceEnabled = Boolean(modules?.class_attendance || modules?.hostel_attendance);
+
+  useEffect(() => {
+    if (!attendanceEnabled) return undefined;
+    let active = true;
+    let inFlight = false;
+    const refresh = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const status = await requestJson(apiUrl, '/device/status', { timeoutMs: 10000 });
+        if (!active) return;
+        setError('');
+        const deviceWasLocked = lastDeviceLockedRef.current;
+        lastDeviceLockedRef.current = Boolean(status.device_locked);
+        const campaignId = status.enrollment_campaign_id;
+        const expiresAt = status.enrollment_window_expires_at;
+        if (status.device_locked || !campaignId || !expiresAt) {
+          setWindowInfo(null);
+          return;
+        }
+        const key = `${campaignId}:${expiresAt}`;
+        if (shownWindowRef.current !== key || deviceWasLocked === true) {
+          shownWindowRef.current = key;
+          setWindowInfo({ campaignId, expiresAt });
+        }
+      } catch (statusError) {
+        if (active) setError(extractErrorMessage(statusError, 'Could not check the device enrollment window.'));
+      } finally {
+        inFlight = false;
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(() => { void refresh(); }, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [apiUrl, attendanceEnabled, retry]);
+
+  if (!attendanceEnabled) return null;
+  return (
+    <>
+      {error && !windowInfo && (
+        <div className="av-error av-enrollment-prompt-error" role="alert">
+          Device enrollment status could not be refreshed: {error}
+          <button type="button" className="av-secondary" onClick={() => setRetry((value) => value + 1)}>Retry</button>
+        </div>
+      )}
+      {windowInfo && (
+        <DeviceEnrollment
+          apiUrl={apiUrl}
+          onClose={() => setWindowInfo(null)}
+          onComplete={() => setWindowInfo(null)}
+        />
+      )}
+    </>
   );
 }
 
@@ -561,12 +866,11 @@ function BeaconManager({ apiUrl, scope }) {
   const [form, setForm] = useState({ name: '', hostel_block: '', wing_name: '', min_rssi: -78 });
   const [wifiConfig, setWifiConfig] = useState(() => ({
     wifiSsid: localStorage.getItem('vidyut_esp32_wifi_ssid') || '',
-    wifiPassword: localStorage.getItem('vidyut_esp32_wifi_password') || '',
+    wifiPassword: '',
     apiBaseUrl: localStorage.getItem('vidyut_esp32_api_base_url') || apiUrl,
-    campusDomain: localStorage.getItem('vidyut_esp32_tenant_domain')
-      || localStorage.getItem('vidyut_tenant_domain')
-      || window.location.hostname
+    campusDomain: ''
   }));
+  const legacyWifiPasswordCleared = useRef(false);
   const [provisioning, setProvisioning] = useState(null);
   const [serialBusy, setSerialBusy] = useState(false);
   const [serialStatus, setSerialStatus] = useState({ beaconId: '', message: '' });
@@ -575,6 +879,13 @@ function BeaconManager({ apiUrl, scope }) {
   const [error, setError] = useState('');
   useEffect(() => {
     let active = true;
+    try {
+      localStorage.removeItem('vidyut_esp32_wifi_password');
+      localStorage.removeItem('vidyut_esp32_tenant_domain');
+      legacyWifiPasswordCleared.current = true;
+    } catch {
+      legacyWifiPasswordCleared.current = false;
+    }
     apiFetch(`${apiUrl}/api/auth/me`)
       .then(async (response) => {
         const data = await response.json().catch(() => ({}));
@@ -582,12 +893,18 @@ function BeaconManager({ apiUrl, scope }) {
         const campusDomain = data.tenant?.primary_domain
           || data.user?.tenant?.primary_domain
           || data.user?.college?.primary_domain;
-        if (typeof campusDomain === 'string' && campusDomain.trim() && active) {
-          setWifiConfig((current) => ({ ...current, campusDomain: campusDomain.trim() }));
+        if (typeof campusDomain !== 'string' || !campusDomain.trim()) {
+          throw new Error('The signed-in session did not identify a campus domain.');
+        }
+        if (active) {
+          const domain = campusDomain.trim().toLowerCase();
+          setWifiConfig((current) => ({ ...current, campusDomain: domain }));
         }
       })
       .catch((sessionError) => {
-        if (active) console.warn('Could not resolve the campus domain from the signed-in session:', sessionError);
+        if (active) {
+          setError(`Could not resolve the campus domain from the signed-in session: ${extractErrorMessage(sessionError)}`);
+        }
       });
     return () => { active = false; };
   }, [apiUrl]);
@@ -659,7 +976,7 @@ function BeaconManager({ apiUrl, scope }) {
       return null;
     }
     if (!wifiSsid || wifiSsid.length > 32 || wifiPassword.length > 64) {
-      setError('Enter a Wi-Fi SSID (up to 32 characters) and a password of up to 64 characters.');
+      setError('Enter a Wi-Fi SSID (up to 32 characters) and a password of up to 64 characters, if required.');
       return null;
     }
     if (parsedApiUrl.protocol !== 'https:' || parsedApiUrl.username || parsedApiUrl.password
@@ -668,15 +985,18 @@ function BeaconManager({ apiUrl, scope }) {
       setError('The API base URL must be an HTTPS origin without a path, query, or credentials.');
       return null;
     }
-    if (!tenantDomain || /[/:?#@\s]/.test(tenantDomain)) {
+    if (!legacyWifiPasswordCleared.current) {
+      setError("The browser could not remove a previously saved Wi-Fi password. Clear this site's saved data before provisioning.");
+      return null;
+    }
+    if (!tenantDomain || wifiConfig.campusDomain.trim().toLowerCase() !== tenantDomain
+        || /[/:?#@\s]/.test(tenantDomain)) {
       setError('The campus portal domain is unavailable. Sign in through the campus portal before provisioning.');
       return null;
     }
     try {
       localStorage.setItem('vidyut_esp32_wifi_ssid', wifiSsid);
-      localStorage.setItem('vidyut_esp32_wifi_password', wifiPassword);
       localStorage.setItem('vidyut_esp32_api_base_url', apiBaseUrl);
-      localStorage.setItem('vidyut_esp32_tenant_domain', tenantDomain);
       setWifiConfig((current) => ({ ...current, apiBaseUrl, campusDomain: tenantDomain }));
     } catch (storageError) {
       setError(`Could not save Wi-Fi settings in this browser: ${extractErrorMessage(storageError)}`);
@@ -785,6 +1105,7 @@ function BeaconManager({ apiUrl, scope }) {
         }
       }
       setSerialBusy(false);
+      setWifiConfig((current) => ({ ...current, wifiPassword: '' }));
     }
   };
   const renameBeacon = async (beacon) => {
@@ -832,11 +1153,11 @@ function BeaconManager({ apiUrl, scope }) {
       </form>
       <div className="av-credentials av-provisioning-settings">
         <strong>USB provisioning network settings</strong>
-        <p>Save the campus 2.4 GHz Wi-Fi, campus domain, and API settings once; they stay in this browser for future boards. The campus domain is pre-filled from your signed-in portal.</p>
+        <p>The SSID and API URL stay in this browser; the Wi-Fi password is kept only in this page's memory and cleared after provisioning. Enter a 2.4 GHz WPA/WPA2-Personal network (enterprise/802.1X Wi-Fi is not supported). The campus domain comes from your signed-in portal.</p>
         <div className="av-form-grid">
           <label>Campus 2.4 GHz Wi-Fi SSID<input maxLength="32" autoComplete="off" value={wifiConfig.wifiSsid} onChange={(event) => setWifiConfig({ ...wifiConfig, wifiSsid: event.target.value })} /></label>
           <label>Wi-Fi password<input type="password" maxLength="64" autoComplete="new-password" value={wifiConfig.wifiPassword} onChange={(event) => setWifiConfig({ ...wifiConfig, wifiPassword: event.target.value })} /></label>
-          <label>Campus domain<input type="text" value={wifiConfig.campusDomain} onChange={(event) => setWifiConfig({ ...wifiConfig, campusDomain: event.target.value })} placeholder="campus.example.edu" /></label>
+          <label>Campus domain<input type="text" value={wifiConfig.campusDomain} readOnly placeholder="Loaded from your signed-in portal" /></label>
           <label>API base URL<input type="url" value={wifiConfig.apiBaseUrl} onChange={(event) => setWifiConfig({ ...wifiConfig, apiBaseUrl: event.target.value })} placeholder="https://api.example.edu" /></label>
           <button type="button" className="av-secondary" onClick={saveProvisioningSettings}>Save Wi-Fi settings</button>
         </div>
@@ -1051,7 +1372,12 @@ function FacultyAttendance({ apiUrl }) {
               placeholder="Search department, year, or division"
               aria-label="Search classes by department, year, or division"
             />
-            <select required value={activeGroup} onChange={(event) => setActiveGroup(event.target.value)}>
+            <select
+              required
+              aria-label="Class or division"
+              value={activeGroup}
+              onChange={(event) => setActiveGroup(event.target.value)}
+            >
               <option value="">Choose a class or division</option>
               {selectedClassIsHidden && (
                 <option value={activeGroup}>Selected: {classGroupLabel(selectedClassGroup)}</option>

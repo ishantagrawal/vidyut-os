@@ -6,7 +6,7 @@ import BrandLoadingScreen from './components/BrandLoadingScreen';
 import { CapacitorUpdater } from '@capgo/capacitor-updater';
 import { Capacitor } from '@capacitor/core';
 import PrivacyAndDataDeletion from './components/PrivacyAndDataDeletion';
-import AttendanceOnlyPortals from './components/AttendanceOnlyPortals.jsx';
+import AttendanceOnlyPortals, { StudentEnrollmentWindowPrompt } from './components/AttendanceOnlyPortals.jsx';
 import PasswordChangeForm from './components/PasswordChangeForm.jsx';
 import StudentOnboardingPortal from './components/StudentOnboardingPortal.jsx';
 import CompanyLandingPage from './pages/CompanyLandingPage.tsx';
@@ -827,6 +827,10 @@ function AuthenticatedApp() {
               {user.role === 'StudentOnboarding' && <StudentOnboardingPortal user={user} apiUrl={API_URL} modules={modules} collegeName={tenant?.college_name} />}
             </Suspense>
           </main>
+
+          {user.role === 'Student' && !studentProfileIncomplete && (
+            <StudentEnrollmentWindowPrompt apiUrl={API_URL} modules={modules} />
+          )}
 
           {showProfile && !studentProfileIncomplete && (
             <div className="ptm-modal-backdrop" onClick={() => setShowProfile(false)}>

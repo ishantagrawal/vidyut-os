@@ -28,12 +28,17 @@ namespace {
 constexpr uint32_t kScanInterval = 160;
 constexpr uint32_t kScanWindow = 80;
 constexpr uint32_t kSessionPollIntervalMs = 5000;
+constexpr uint32_t kPollRetryIntervalMs = 15000;
 constexpr uint32_t kUploadIntervalMs = 3000;
+constexpr uint32_t kUploadRetryIntervalMs = 15000;
 constexpr uint32_t kReconnectIntervalMs = 15000;
 constexpr uint32_t kInitialWifiWindowMs = 20000;
+constexpr uint32_t kNtpRetryIntervalMs = 60000;
+constexpr uint32_t kNtpSyncIntervalMs = 3600000;
 constexpr size_t kMaxStudents = 150;
 constexpr int8_t kDefaultRssiThreshold = -78;
 constexpr size_t kMaxProvisioningPayload = 8192;
+constexpr size_t kMaxRootCaPemLength = 6144;
 constexpr char kDefaultRootCaPem[] = R"PEM(-----BEGIN CERTIFICATE-----
 MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw
 TzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2Vh
@@ -159,6 +164,8 @@ unsigned long lastPollAt = 0;
 unsigned long lastUploadAt = 0;
 unsigned long lastReconnectAt = 0;
 unsigned long lastTimeSyncAt = 0;
+bool lastPollSucceeded = true;
+bool lastUploadSucceeded = true;
 bool scanning = false;
 bool initialized = false;
 SemaphoreHandle_t recordsMutex = nullptr;
@@ -172,7 +179,7 @@ bool loadConfig() {
     config.signingSecret = preferences.getString("signing_secret", config.signingSecret);
     config.tenantDomain = preferences.getString("tenant_domain", config.tenantDomain);
     config.wifiSsid = preferences.getString("wifi_ssid", config.wifiSsid);
-    config.wifiPassword = preferences.getString("wifi_password", config.wifiPassword);
+    config.wifiPassword = preferences.getString("wifi_password", "");
     config.apiBaseUrl = preferences.getString("api_base_url", config.apiBaseUrl);
     config.rootCaPem = preferences.getString("root_ca_pem", "");
     if (config.rootCaPem.isEmpty()) config.rootCaPem = kDefaultRootCaPem;
@@ -254,7 +261,10 @@ bool validProvisioningConfig(const JsonDocument &document, DeviceConfig &provisi
   provisioned.wifiPassword = String(document["wifi_password"] | "");
   provisioned.apiBaseUrl = String(document["api_base_url"] | "");
   provisioned.rootCaPem = String(document["root_ca_pem"] | "");
-  if (provisioned.rootCaPem.isEmpty()) provisioned.rootCaPem = kDefaultRootCaPem;
+  const bool validRootCa = provisioned.rootCaPem.isEmpty()
+      || (provisioned.rootCaPem.length() <= kMaxRootCaPemLength
+          && provisioned.rootCaPem.startsWith("-----BEGIN CERTIFICATE-----")
+          && provisioned.rootCaPem.indexOf("-----END CERTIFICATE-----") >= 0);
 
   uint8_t key[32];
   const bool valid = !provisioned.nodeId.isEmpty() && provisioned.nodeId.length() <= 64
@@ -269,9 +279,7 @@ bool validProvisioningConfig(const JsonDocument &document, DeviceConfig &provisi
       && provisioned.apiBaseUrl.substring(8).indexOf('/') < 0
       && provisioned.apiBaseUrl.substring(8).indexOf(' ') < 0
       && provisioned.apiBaseUrl.substring(8).indexOf('?') < 0
-      && provisioned.rootCaPem.length() <= 4096
-      && provisioned.rootCaPem.startsWith("-----BEGIN CERTIFICATE-----")
-      && provisioned.rootCaPem.indexOf("-----END CERTIFICATE-----") >= 0
+      && validRootCa
       && decodeHex(provisioned.signingSecret, key, sizeof(key));
   memset(key, 0, sizeof(key));
   return valid;
@@ -280,15 +288,17 @@ bool validProvisioningConfig(const JsonDocument &document, DeviceConfig &provisi
 bool saveConfig(const DeviceConfig &provisioned) {
   Preferences preferences;
   if (!preferences.begin("vidyut", false)) return false;
-  const bool invalidated = preferences.putBool("configured", false);
-  const bool saved = invalidated && preferences.putString("node_id", provisioned.nodeId) > 0
+  const bool cleared = preferences.clear();
+  const bool saved = cleared && preferences.putString("node_id", provisioned.nodeId) > 0
       && preferences.putString("beacon_id", provisioned.beaconId) > 0
       && preferences.putString("signing_secret", provisioned.signingSecret) > 0
       && preferences.putString("tenant_domain", provisioned.tenantDomain) > 0
       && preferences.putString("wifi_ssid", provisioned.wifiSsid) > 0
-      && preferences.putString("wifi_password", provisioned.wifiPassword) > 0
+      && (provisioned.wifiPassword.isEmpty()
+          || preferences.putString("wifi_password", provisioned.wifiPassword) > 0)
       && preferences.putString("api_base_url", provisioned.apiBaseUrl) > 0
-      && preferences.putString("root_ca_pem", provisioned.rootCaPem) > 0;
+      && (provisioned.rootCaPem.isEmpty()
+          || preferences.putString("root_ca_pem", provisioned.rootCaPem) > 0);
   const bool markedConfigured = saved && preferences.putBool("configured", true);
   preferences.end();
   return markedConfigured;
@@ -503,6 +513,19 @@ class AttendanceScanCallbacks final : public NimBLEScanCallbacks {
 
 AttendanceScanCallbacks scanCallbacks;
 
+void configureTlsTrust(WiFiClientSecure &client, String &caBundle) {
+  if (config.rootCaPem.isEmpty() || config.rootCaPem == kDefaultRootCaPem) {
+    client.setCACert(kDefaultRootCaPem);
+    return;
+  }
+  caBundle = config.rootCaPem + kDefaultRootCaPem;
+  client.setCACert(caBundle.c_str());
+}
+
+bool isTransientHttpStatus(int status) {
+  return status < 0 || status == 408 || status == 425 || status == 429 || status >= 500;
+}
+
 bool refreshActiveSession() {
   if (WiFi.status() != WL_CONNECTED) return false;
   const time_t now = time(nullptr);
@@ -523,7 +546,8 @@ bool refreshActiveSession() {
   if (!signedOk) return false;
 
   WiFiClientSecure client;
-  client.setCACert(kDefaultRootCaPem);
+  String caBundle;
+  configureTlsTrust(client, caBundle);
   HTTPClient http;
   const String url = apiUrl("/api/attendance/esp32-active-session?beacon_id=")
       + encodeQueryValue(config.beaconId);
@@ -551,8 +575,8 @@ bool refreshActiveSession() {
     } else {
       Serial.printf("Active-session API returned HTTP %d.\n", status);
     }
+    if (!isTransientHttpStatus(status)) resetSession();
     http.end();
-    resetSession();
     return false;
   }
   JsonDocument payload;
@@ -595,6 +619,8 @@ bool refreshActiveSession() {
   memcpy(session.nonceBytes, nonceBytes, sizeof(session.nonceBytes));
   session.minRssi = static_cast<int8_t>(minRssi);
   session.active = true;
+  lastUploadSucceeded = true;
+  lastUploadAt = millis();
   startScanner();
   Serial.printf("Online attendance session started: %s.\n", session.id.c_str());
   return true;
@@ -614,7 +640,7 @@ String newBatchId() {
 bool uploadBatch() {
   if (WiFi.status() != WL_CONNECTED || !session.active) return false;
   const auto snapshot = recordSnapshot();
-  if (snapshot.empty()) return false;
+  if (snapshot.empty()) return true;
 
   const String rawRecords = serializeRecords(snapshot);
   uint8_t key[32], digest[32];
@@ -638,7 +664,8 @@ bool uploadBatch() {
   memset(digest, 0, sizeof(digest));
 
   WiFiClientSecure client;
-  client.setCACert(kDefaultRootCaPem);
+  String caBundle;
+  configureTlsTrust(client, caBundle);
   HTTPClient http;
   if (!http.begin(client, apiUrl("/api/attendance/esp32-batch"))) {
     Serial.println("Could not initialize the attendance batch upload.");
@@ -661,7 +688,7 @@ bool uploadBatch() {
   }
   http.end();
   if (uploaded) clearUploadedRecords(snapshot);
-  else resetSession();
+  else if (!isTransientHttpStatus(status)) resetSession();
   return uploaded;
 }
 
@@ -674,7 +701,8 @@ void connectCampusWifi() {
     delay(10);
   }
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.println("Connected to campus Wi-Fi.");
+    Serial.printf("Connected to campus Wi-Fi; IP=%s RSSI=%d dBm.\n",
+        WiFi.localIP().toString().c_str(), static_cast<int>(WiFi.RSSI()));
     processSerialProvisioning();
     syncClock();
   } else {
@@ -682,26 +710,10 @@ void connectCampusWifi() {
   }
 }
 
-void logVisibleWifiNetworks() {
-  Serial.println("[WiFi] Scanning visible 2.4 GHz networks...");
-  const int16_t networkCount = WiFi.scanNetworks();
-  if (networkCount < 0) {
-    Serial.printf("[WiFi] Network scan failed, code=%d.\n", networkCount);
-    return;
-  }
-  if (networkCount == 0) Serial.println("[WiFi] No visible networks found.");
-  for (int16_t index = 0; index < networkCount; ++index) {
-    Serial.printf("[WiFi] SSID=%s RSSI=%d dBm\n",
-        WiFi.SSID(index).c_str(), static_cast<int>(WiFi.RSSI(index)));
-  }
-  WiFi.scanDelete();
-}
-
 void retryCampusWifi() {
-  Serial.println("[WiFi] Starting a fresh connection attempt.");
-  WiFi.disconnect(false, true);
-  delay(300);
-  logVisibleWifiNetworks();
+  Serial.printf("[WiFi] Retrying saved network; status=%d.\n", WiFi.status());
+  WiFi.disconnect(false, false);
+  delay(100);
   WiFi.begin(config.wifiSsid.c_str(), config.wifiPassword.c_str());
 }
 }  // namespace
@@ -709,6 +721,10 @@ void retryCampusWifi() {
 void setup() {
   Serial.setRxBufferSize(4096);
   Serial.begin(115200);
+  const unsigned long serialWaitDeadline = millis() + 5000;
+  while (!Serial && millis() < serialWaitDeadline) {
+    delay(10);
+  }
   Serial.println("VIDYUT_BLE_READY");
   const unsigned long provisioningDeadline = millis() + 3000;
   while (millis() < provisioningDeadline) {
@@ -730,6 +746,7 @@ void setup() {
     return;
   }
 
+  WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(false);
   WiFi.setSleep(false);
@@ -762,7 +779,6 @@ void loop() {
 
   const unsigned long now = millis();
   if (WiFi.status() != WL_CONNECTED) {
-    if (session.active || scanning) resetSession();
     if (now - lastReconnectAt >= kReconnectIntervalMs) {
       lastReconnectAt = now;
       retryCampusWifi();
@@ -771,25 +787,33 @@ void loop() {
     return;
   }
 
-  if (now - lastTimeSyncAt >= 3600000UL || time(nullptr) <= 1700000000) {
+  const bool clockValid = time(nullptr) > 1700000000;
+  const bool syncDue = clockValid
+      ? now - lastTimeSyncAt >= kNtpSyncIntervalMs
+      : lastTimeSyncAt == 0 || now - lastTimeSyncAt >= kNtpRetryIntervalMs;
+  if (syncDue) {
     processSerialProvisioning();
     syncClock();
   }
   if (time(nullptr) <= 1700000000) {
     resetSession();
-    delay(25);
+    delay(250);
     return;
   }
-  if (now - lastPollAt >= kSessionPollIntervalMs) {
+  const uint32_t pollInterval = lastPollSucceeded
+      ? kSessionPollIntervalMs : kPollRetryIntervalMs;
+  if (now - lastPollAt >= pollInterval) {
     processSerialProvisioning();
-    lastPollAt = now;
-    refreshActiveSession();
+    lastPollSucceeded = refreshActiveSession();
+    lastPollAt = millis();
   }
   if (session.active && !scanning) startScanner();
-  if (session.active && now - lastUploadAt >= kUploadIntervalMs) {
+  const uint32_t uploadInterval = lastUploadSucceeded
+      ? kUploadIntervalMs : kUploadRetryIntervalMs;
+  if (session.active && now - lastUploadAt >= uploadInterval) {
     processSerialProvisioning();
-    lastUploadAt = now;
-    uploadBatch();
+    lastUploadSucceeded = uploadBatch();
+    lastUploadAt = millis();
   }
   delay(10);
 }

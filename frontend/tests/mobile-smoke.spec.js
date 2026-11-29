@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 
-function installApiMock(page, role = 'Student', startLive = false) {
-  return page.addInitScript(({ initialRole, initiallyLive }) => {
+function installApiMock(page, role = 'Student', startLive = false, deviceResetTest = false) {
+  return page.addInitScript(({ initialRole, initiallyLive, testDeviceReset }) => {
     const makeUser = (userRole) => ({
       role: userRole,
       user_id: userRole === 'Student' ? '22CE047' : `${userRole.toUpperCase()}-01`,
@@ -20,6 +20,18 @@ function installApiMock(page, role = 'Student', startLive = false) {
     });
     const student = makeUser('Student');
     let activeUser = makeUser(initialRole);
+    let deviceStatus = testDeviceReset
+      ? {
+        device_locked: false,
+        enrollment_campaign_id: 'CAMPAIGN-1',
+        enrollment_window_expires_at: '2030-01-01T12:00:00+00:00'
+      }
+      : {
+        device_locked: false,
+        enrollment_window_expires_at: new Date(Date.now() + 120000).toISOString()
+      };
+    window.__deviceStatusReads = 0;
+    window.__setDeviceStatus = (status) => { deviceStatus = status; };
     const classSession = {
       id: 'CLASS-SESSION',
       scope: 'CLASS',
@@ -98,7 +110,8 @@ function installApiMock(page, role = 'Student', startLive = false) {
       } else if (url.pathname === '/api/attendance-v2/student/hostel-history') {
         data = { wing_name: 'Gajjar - Wing A', room_no: 'A-101', monthly_percentage: 100, records: [] };
       } else if (url.pathname === '/api/attendance-v2/device/status') {
-        data = { device_locked: false, enrollment_window_expires_at: new Date(Date.now() + 120000).toISOString() };
+        window.__deviceStatusReads += 1;
+        data = deviceStatus;
       } else if (url.pathname === '/api/attendance-v2/courses') {
         data = [{ id: 'COURSE-1', code: 'CE101', title: 'Civil Systems' }];
       } else if (url.pathname === '/api/attendance-v2/directory/class-groups') {
@@ -132,7 +145,7 @@ function installApiMock(page, role = 'Student', startLive = false) {
 
       return json(data);
     };
-  }, { initialRole: role, initiallyLive: startLive });
+  }, { initialRole: role, initiallyLive: startLive, testDeviceReset: deviceResetTest });
 }
 
 async function signIn(page, role = 'Student') {
@@ -183,6 +196,32 @@ test('Student login, password request, and attendance return navigation work on 
   await expectNoHorizontalOverflow(page);
 });
 
+test('A staff-reset device lock reopens the same active enrollment prompt', async ({ page }) => {
+  await installApiMock(page, 'Student', false, true);
+  await page.goto('/app');
+  await page.getByLabel('Roll number / username').fill('22CE047');
+  await page.getByLabel('Password', { exact: true }).fill('test-password');
+  await page.getByRole('button', { name: 'Sign in securely' }).click();
+  await expect(page.getByRole('button', { name: 'Home', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Close enrollment' })).toBeVisible();
+  await page.getByRole('button', { name: 'Close enrollment' }).click();
+
+  let reads = await page.evaluate(() => window.__deviceStatusReads);
+  await page.evaluate(() => window.__setDeviceStatus({ device_locked: true }));
+  await expect.poll(() => page.evaluate(() => window.__deviceStatusReads), { timeout: 8000 })
+    .toBeGreaterThan(reads);
+
+  reads = await page.evaluate(() => window.__deviceStatusReads);
+  await page.evaluate(() => window.__setDeviceStatus({
+    device_locked: false,
+    enrollment_campaign_id: 'CAMPAIGN-1',
+    enrollment_window_expires_at: '2030-01-01T12:00:00+00:00'
+  }));
+  await expect.poll(() => page.evaluate(() => window.__deviceStatusReads), { timeout: 8000 })
+    .toBeGreaterThan(reads);
+  await expect(page.getByRole('button', { name: 'Close enrollment' })).toBeVisible();
+});
+
 test('Student calendar, out-pass, complaint, and profile request flows work on mobile', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
   await signIn(page);
@@ -224,7 +263,7 @@ test('Faculty can start class attendance and manually override an absent student
   await page.setViewportSize({ width: 375, height: 812 });
   await signIn(page, 'Faculty');
   await expect(page.getByRole('heading', { name: 'Faculty attendance' })).toBeVisible();
-  await page.getByRole('button', { name: /Civil · A/ }).click();
+  await page.getByLabel('Class or division').selectOption({ label: 'Civil · Year 2 · Division A' });
   await page.getByRole('button', { name: /Classroom 1/ }).click();
   await page.getByRole('button', { name: /Start attendance/ }).click();
   await expect(page.getByText('Attendance is live')).toBeVisible();

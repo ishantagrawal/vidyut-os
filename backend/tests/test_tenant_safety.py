@@ -55,6 +55,26 @@ class FakePool:
 
 
 class TenantSafetyTests(unittest.TestCase):
+    def test_android_webauthn_origin_uses_configured_apk_fingerprint(self):
+        request = build_request([
+            (b"host", b"api.example.edu"),
+            (b"origin", b"https://localhost"),
+            (b"x-vidyut-app-platform", b"android"),
+        ])
+        request.state.tenant = {"primary_domain": "portal.example.edu"}
+        fingerprint = "1B:27:49:42:2C:52:2A:D2:A2:04:F8:40:2B:76:3A:21:6D:B3:A1:C3:E1:CF:4B:0B:36:2E:42:4F:49:19:55:03"
+
+        with patch.dict(os.environ, {"ANDROID_WEBAUTHN_CERT_SHA256": fingerprint}):
+            origins, rp_id = main.expected_webauthn_origin(request, for_credential_verification=True)
+
+        self.assertEqual(origins, ["android:apk-key-hash:GydJQixSKtKiBPhAK3Y6IW2zocPhz0sLNi5CT0kZVQM"])
+        self.assertEqual(rp_id, "portal.example.edu")
+
+        with patch.dict(os.environ, {"ANDROID_WEBAUTHN_CERT_SHA256": ""}):
+            with self.assertRaises(HTTPException) as missing_fingerprint:
+                main.expected_webauthn_origin(request, for_credential_verification=True)
+        self.assertEqual(missing_fingerprint.exception.status_code, 503)
+
     @classmethod
     def setUpClass(cls):
         conn = main.get_conn()
@@ -304,6 +324,92 @@ class TenantSafetyTests(unittest.TestCase):
                 self.assertGreater(student["enroll_window_until"], int(datetime.now(timezone.utc).timestamp()))
             finally:
                 conn.close()
+        finally:
+            main.ACTIVE_COLLEGE_ID.reset(context_token)
+
+    def test_class_wide_device_enrollment_tracks_students_and_resets_inside_window(self):
+        context_token = main.ACTIVE_COLLEGE_ID.set("TESTCOLLEGE")
+        try:
+            conn = main.get_conn()
+            try:
+                attendance = main._attendance_v2_module
+                attendance._sync_v2_rls(conn, main.__dict__)
+                for roll_no, name, department in (
+                    ("BULK-WINDOW-001", "Unbound Student", "Bulk Test"),
+                    ("BULK-WINDOW-002", "Bound Student", "Bulk Test"),
+                    ("BULK-WINDOW-003", "Other Class Student", "Other Test"),
+                ):
+                    main._create_or_update_student_account(
+                        conn,
+                        {
+                            "roll_no": roll_no,
+                            "full_name": name,
+                            "department": department,
+                            "year": "5",
+                            "division": "Z",
+                        },
+                    )
+                main.db_exec(
+                    conn,
+                    "UPDATE users SET biometric_cred_id = ? WHERE college_id = ? AND UPPER(user_id) = ?",
+                    ("existing-credential", "TESTCOLLEGE", "BULK-WINDOW-002"),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            request = build_request([(b"host", b"api.example.edu")])
+            request.scope["app"] = main.app
+            request.state.college_id = "TESTCOLLEGE"
+            request.state.tenant = {"modules": {"class_attendance": True, "hostel_attendance": False}}
+            request.state.user = {"user_id": "ONBOARDING-1", "role": "StudentOnboarding"}
+            attendance = main._attendance_v2_module
+            campaign = attendance.open_device_enrollment_campaign(
+                attendance.EnrollmentCampaignInput(
+                    department="Bulk Test", year="5", division="Z", duration_minutes=15,
+                ),
+                request,
+            )
+            self.assertEqual(campaign["target_count"], 2)
+            self.assertEqual(campaign["bound_count"], 1)
+            self.assertEqual(campaign["pending_count"], 1)
+            self.assertEqual(campaign["already_enrolled_count"], 1)
+            self.assertEqual(
+                {student["status"] for student in campaign["students"]},
+                {"BOUND", "PENDING"},
+            )
+
+            with self.assertRaises(HTTPException) as duplicate:
+                attendance.open_device_enrollment_campaign(
+                    attendance.EnrollmentCampaignInput(all_classes=True),
+                    request,
+                )
+            self.assertEqual(duplicate.exception.status_code, 409)
+
+            reset = attendance.reset_device_lock("BULK-WINDOW-002", request)
+            self.assertTrue(reset["enrollment_window_reopened"])
+            request.state.user = {"user_id": "BULK-WINDOW-002", "role": "Student"}
+            student_status = attendance.device_status(request)
+            self.assertFalse(student_status["device_locked"])
+            self.assertTrue(student_status["enrollment_campaign_id"])
+            self.assertIsNotNone(student_status["enrollment_window_expires_at"])
+
+            request.state.user = {"user_id": "ONBOARDING-1", "role": "StudentOnboarding"}
+            updated_campaign = attendance.get_device_enrollment_campaign(
+                campaign["campaign_id"],
+                request,
+                limit=100,
+                offset=0,
+            )
+            self.assertEqual(updated_campaign["bound_count"], 0)
+            self.assertEqual(updated_campaign["pending_count"], 2)
+            self.assertEqual({student["status"] for student in updated_campaign["students"]}, {"PENDING"})
+
+            closed = attendance.close_device_enrollment_campaign(campaign["campaign_id"], request)
+            self.assertEqual(closed["status"], "CLOSED")
+            request.state.user = {"user_id": "BULK-WINDOW-002", "role": "Student"}
+            closed_status = attendance.device_status(request)
+            self.assertFalse(closed_status["enrollment_window_expires_at"])
         finally:
             main.ACTIVE_COLLEGE_ID.reset(context_token)
 
@@ -708,11 +814,17 @@ class TenantSafetyTests(unittest.TestCase):
             )
             self.assertEqual(marked["method"], "MANUAL_OVERRIDE")
 
-            student_request = build_request([(b"host", b"api.example.edu")])
+            student_request = build_request([
+                (b"host", b"api.example.edu"),
+                (b"origin", b"https://portal.example.edu"),
+            ])
             student_request.scope["app"] = main.app
             student_request.state.college_id = "TESTCOLLEGE"
             student_request.state.user = {"user_id": student_ids[0], "role": "Student"}
-            student_request.state.tenant = request.state.tenant
+            student_request.state.tenant = {
+                **request.state.tenant,
+                "primary_domain": "portal.example.edu",
+            }
             live = attendance.student_open_sessions(student_request)
             self.assertEqual([item["id"] for item in live], [session_id])
             self.assertEqual(live[0]["faculty_name"], "Session Faculty")

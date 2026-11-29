@@ -1,4 +1,5 @@
 import { extractErrorMessage } from './utils/errorParser.ts';
+import { Capacitor } from '@capacitor/core';
 
 export const API_URL = import.meta.env.VITE_API_URL || 'https://api.svnitcampus.in';
 
@@ -17,6 +18,7 @@ export async function apiFetch(input, init = {}) {
   const targetOrigin = new URL(requestUrl, window.location.origin).origin;
 
   if (tenantDomain) headers.set('X-Campus-Domain', tenantDomain);
+  if (Capacitor.getPlatform() === 'android') headers.set('X-Vidyut-App-Platform', 'android');
   if (credential && ALLOWED_API_ORIGINS.has(targetOrigin)) {
     headers.set('Authorization', `Bearer ${credential}`);
   }

@@ -4,7 +4,9 @@ import hmac
 import os
 import sys
 import unittest
+from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from fastapi import HTTPException
 from cryptography.hazmat.primitives import hashes, serialization
@@ -109,6 +111,90 @@ class ReverseBleProtocolTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as error:
             attendance_v2.get_esp32_active_session(make_request("0" * 64), beacon_id)
         self.assertEqual(error.exception.status_code, 401)
+
+    def test_active_session_poll_returns_firmware_protocol_fields(self):
+        secret = b"S" * 32
+        beacon_id = "BEA-1a2b3c"
+        now = attendance_v2._now()
+        session_expires_at = now + timedelta(minutes=5)
+        nonce_expires_at = now + timedelta(seconds=30)
+
+        class FakeCursor:
+            def __init__(self, row=None, rows=None):
+                self.row = row
+                self.rows = rows or []
+
+            def fetchone(self):
+                return self.row
+
+            def fetchall(self):
+                return self.rows
+
+        class FakeConnection:
+            def rollback(self):
+                pass
+
+            def close(self):
+                pass
+
+        beacon = {
+            "id": beacon_id,
+            "scope": "CLASS",
+            "is_active": 1,
+            "min_rssi": -78,
+            "signing_secret_enc": "encrypted",
+        }
+        session = {
+            "id": "SESSION-1",
+            "status": "OPEN",
+            "scope": "CLASS",
+            "beacon_id": beacon_id,
+            "beacon_ids_json": f'["{beacon_id}"]',
+            "expires_at": session_expires_at.isoformat(timespec="seconds"),
+            "ble_nonce": "01020304",
+            "ble_nonce_expires_at": nonce_expires_at.isoformat(timespec="seconds"),
+        }
+
+        def db_exec(_conn, query, _params=()):
+            if "FROM attendance_v2_beacons" in query:
+                return FakeCursor(row=beacon)
+            if "FROM attendance_v2_sessions" in query:
+                return FakeCursor(rows=[session])
+            raise AssertionError(f"Unexpected query: {query}")
+
+        backend = {
+            "ACTIVE_COLLEGE_ID": SimpleNamespace(get=lambda: "college"),
+            "get_conn": FakeConnection,
+            "db_exec": db_exec,
+            "_beacon_signing_cipher": lambda: SimpleNamespace(
+                decrypt=lambda _value: secret.hex().encode("ascii")
+            ),
+        }
+        app = SimpleNamespace(state=SimpleNamespace(attendance_v2_backend=backend))
+        timestamp = str(int(now.timestamp()))
+        signature = attendance_v2._esp32_session_poll_signature(secret, beacon_id, timestamp)
+        request = Request({
+            "type": "http",
+            "method": "GET",
+            "path": "/api/attendance/esp32-active-session",
+            "headers": [
+                (b"x-vidyut-timestamp", timestamp.encode("ascii")),
+                (b"x-vidyut-signature", signature.encode("ascii")),
+            ],
+            "query_string": b"",
+            "app": app,
+        })
+
+        with patch.object(attendance_v2, "_require_feature"):
+            result = attendance_v2.get_esp32_active_session(request, beacon_id)
+
+        self.assertEqual(result, {
+            "active": True,
+            "session_id": "SESSION-1",
+            "session_nonce": "01020304",
+            "expires_at": int(nonce_expires_at.timestamp()),
+            "min_rssi": -78,
+        })
 
     def test_student_proof_covers_full_nonce_and_big_endian_roll_id(self):
         key = b"K" * 32

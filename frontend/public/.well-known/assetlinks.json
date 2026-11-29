@@ -1,0 +1,14 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.get_login_creds"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.vidyutos.portal",
+      "sha256_cert_fingerprints": [
+        "1B:27:49:42:2C:52:2A:D2:A2:04:F8:40:2B:76:3A:21:6D:B3:A1:C3:E1:CF:4B:0B:36:2E:42:4F:49:19:55:03"
+      ]
+    }
+  }
+]
