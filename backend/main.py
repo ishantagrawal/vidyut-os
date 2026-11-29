@@ -5539,11 +5539,20 @@ def _beacon_signing_cipher():
 def _resolve_face_embedding_model_path() -> Path:
     env_path = str(os.getenv("FACE_EMBEDDING_MODEL_PATH") or "").strip()
     if env_path:
-        return Path(env_path).expanduser().resolve()
+        env_candidate = Path(env_path).expanduser()
+        if env_candidate.is_file():
+            return env_candidate
+        logger.warning(
+            "Configured FACE_EMBEDDING_MODEL_PATH does not exist (%s); falling back to bundled model paths.",
+            env_path,
+        )
     base_dir = Path(__file__).resolve().parent
     candidates = [
         base_dir / "models" / "mobilefacenet.onnx",
         base_dir / "frontend" / "public" / "models" / "mobilefacenet.onnx",
+        Path("/home/site/wwwroot/models/mobilefacenet.onnx"),
+        Path("/home/site/wwwroot/frontend/public/models/mobilefacenet.onnx"),
+        Path.cwd() / "models" / "mobilefacenet.onnx",
         base_dir.parent / "frontend" / "public" / "models" / "mobilefacenet.onnx",
     ]
     for candidate in candidates:

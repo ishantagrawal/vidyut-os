@@ -79,19 +79,32 @@ class MobileFaceNetModelTests(unittest.TestCase):
                 self.assertEqual(vector.shape, (128,))
                 self.assertAlmostEqual(float(np.linalg.norm(vector)), 1.0, places=5)
 
-    def test_missing_or_corrupt_model_surfaces_exact_exception_in_503_detail(self):
+    def test_stale_env_path_falls_back_and_missing_or_corrupt_model_surfaces_503_detail(self):
         main._face_embedding_session.cache_clear()
         with tempfile.TemporaryDirectory(prefix="vidyut-bad-onnx-") as tmpdir:
+            # Stale FACE_EMBEDDING_MODEL_PATH falls back cleanly to the bundled self-contained model.
             missing_onnx = Path(tmpdir) / "missing.onnx"
             with patch.dict(os.environ, {"FACE_EMBEDDING_MODEL_PATH": str(missing_onnx)}):
-                with self.assertLogs(main.logger, level="ERROR") as logs:
-                    with self.assertRaises(HTTPException) as ctx:
-                        main._face_embedding_session()
-            self.assertEqual(ctx.exception.status_code, 503)
-            self.assertIn("FileNotFoundError", ctx.exception.detail)
-            self.assertIn(str(missing_onnx), ctx.exception.detail)
+                with self.assertLogs(main.logger, level="WARNING") as logs:
+                    session = main._face_embedding_session()
+            self.assertEqual(len(session.get_inputs()), 2)
             self.assertTrue(any(str(missing_onnx) in msg for msg in logs.output))
 
+            # If no candidate path exists at all, surface FileNotFoundError and checked path in 503 detail.
+            main._face_embedding_session.cache_clear()
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("FACE_EMBEDDING_MODEL_PATH", None)
+                with patch.object(Path, "is_file", return_value=False):
+                    with self.assertLogs(main.logger, level="ERROR") as logs:
+                        with self.assertRaises(HTTPException) as ctx:
+                            main._face_embedding_session()
+            self.assertEqual(ctx.exception.status_code, 503)
+            self.assertIn("FileNotFoundError", ctx.exception.detail)
+            self.assertIn("[path=", ctx.exception.detail)
+            self.assertTrue(any("missing" in msg.lower() or "unavailable" in msg.lower() for msg in logs.output))
+
+            # Corrupt ONNX file at FACE_EMBEDDING_MODEL_PATH surfaces exact exception in 503 detail.
+            main._face_embedding_session.cache_clear()
             corrupt_onnx = Path(tmpdir) / "corrupt.onnx"
             corrupt_onnx.write_bytes(b"not a valid onnx model")
             with patch.dict(os.environ, {"FACE_EMBEDDING_MODEL_PATH": str(corrupt_onnx)}):
