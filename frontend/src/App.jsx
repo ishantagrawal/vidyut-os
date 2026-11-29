@@ -799,6 +799,9 @@ function AuthenticatedApp() {
           </header>
 
           <main className={`ptm-main-container${user.role === 'Student' ? ' ptm-main-container--student' : ''}`}>
+            {user.role === 'Student' && !studentProfileIncomplete && (
+              <StudentEnrollmentWindowPrompt apiUrl={API_URL} modules={modules} />
+            )}
             <Suspense fallback={
               <BrandLoadingScreen />
             }>
@@ -827,10 +830,6 @@ function AuthenticatedApp() {
               {user.role === 'StudentOnboarding' && <StudentOnboardingPortal user={user} apiUrl={API_URL} modules={modules} collegeName={tenant?.college_name} />}
             </Suspense>
           </main>
-
-          {user.role === 'Student' && !studentProfileIncomplete && (
-            <StudentEnrollmentWindowPrompt apiUrl={API_URL} modules={modules} />
-          )}
 
           {showProfile && !studentProfileIncomplete && (
             <div className="ptm-modal-backdrop" onClick={() => setShowProfile(false)}>

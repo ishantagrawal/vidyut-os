@@ -749,7 +749,12 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
           I consent to the camera blink check and encrypted face-reference enrollment for attendance.
         </label>
         {ready && <div className="av-camera"><video ref={videoRef} autoPlay playsInline muted /></div>}
-        {error && <p className="av-error">{error}</p>}
+        {error && (
+        <div className="av-error av-inline-error" role="alert">
+          <span>{error}</span>
+          <button type="button" className="av-secondary" onClick={() => void refresh()}>Retry</button>
+        </div>
+      )}
         {busy && <p className="av-footnote" role="status">{faceStatus}</p>}
         {!ready && <button className="av-primary" disabled={!faceConsent || cameraStarting} onClick={startCamera}>{cameraStarting ? 'Opening camera…' : 'Allow camera and continue'}</button>}
         {ready && phase === 'camera' && <button className="av-primary" disabled={busy || !faceConsent} onClick={preparePasskey}>{busy ? 'Checking face…' : 'Check face and blink'}</button>}
@@ -763,6 +768,8 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
 
 export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
   const [windowInfo, setWindowInfo] = useState(null);
+  const [unboundInfo, setUnboundInfo] = useState(null);
+  const [bannerDismissed, setBannerDismissed] = useState(false);
   const [error, setError] = useState('');
   const shownWindowRef = useRef('');
   const lastDeviceLockedRef = useRef(null);
@@ -773,18 +780,35 @@ export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
     if (!attendanceEnabled) return undefined;
     let active = true;
     let inFlight = false;
+    const fetchDeviceStatusWithRetry = async () => {
+      try {
+        return await requestJson(apiUrl, '/device/status', { timeoutMs: 25000 });
+      } catch (firstError) {
+        if (!active || firstError?.name === 'AbortError') throw firstError;
+        await new Promise((resolve) => window.setTimeout(resolve, 600));
+        if (!active) throw firstError;
+        return await requestJson(apiUrl, '/device/status', { timeoutMs: 25000 });
+      }
+    };
     const refresh = async () => {
       if (inFlight) return;
       inFlight = true;
       try {
-        const status = await requestJson(apiUrl, '/device/status', { timeoutMs: 10000 });
+        const status = await fetchDeviceStatusWithRetry();
         if (!active) return;
         setError('');
         const deviceWasLocked = lastDeviceLockedRef.current;
         lastDeviceLockedRef.current = Boolean(status.device_locked);
         const campaignId = status.enrollment_campaign_id;
         const expiresAt = status.enrollment_window_expires_at;
-        if (status.device_locked || !campaignId || !expiresAt) {
+        if (status.device_locked) {
+          setWindowInfo(null);
+          setUnboundInfo(null);
+          setBannerDismissed(false);
+          return;
+        }
+        setUnboundInfo({ expiresAt: expiresAt || '', campaignId: campaignId || '' });
+        if (!campaignId || !expiresAt) {
           setWindowInfo(null);
           return;
         }
@@ -810,9 +834,40 @@ export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
   if (!attendanceEnabled) return null;
   return (
     <>
+      {unboundInfo && !windowInfo && !bannerDismissed && (
+        <div className="av-enrollment-banner" role="region" aria-label="Device enrollment prompt">
+          <div className="av-enrollment-banner-copy">
+            <strong>{unboundInfo.expiresAt ? 'Enrollment window is open' : 'Device not bound yet'}</strong>
+            <small>
+              {unboundInfo.expiresAt
+                ? 'Complete face and passkey binding on this phone before the window closes.'
+                : 'Ask Student Onboarding Staff for a 2-minute window, then bind this phone.'}
+            </small>
+          </div>
+          <div className="av-enrollment-banner-actions">
+            {unboundInfo.expiresAt && (
+              <button
+                type="button"
+                className="av-primary"
+                onClick={() => setWindowInfo({ campaignId: unboundInfo.campaignId || 'manual', expiresAt: unboundInfo.expiresAt })}
+              >
+                Bind this device
+              </button>
+            )}
+            <button
+              type="button"
+              className="av-enrollment-banner-dismiss"
+              aria-label="Dismiss device notice"
+              onClick={() => setBannerDismissed(true)}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
       {error && !windowInfo && (
         <div className="av-error av-enrollment-prompt-error" role="alert">
-          Device enrollment status could not be refreshed: {error}
+          <span>Device enrollment status could not be refreshed: {error}</span>
           <button type="button" className="av-secondary" onClick={() => setRetry((value) => value + 1)}>Retry</button>
         </div>
       )}
@@ -820,7 +875,11 @@ export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
         <DeviceEnrollment
           apiUrl={apiUrl}
           onClose={() => setWindowInfo(null)}
-          onComplete={() => setWindowInfo(null)}
+          onComplete={() => {
+            setWindowInfo(null);
+            setUnboundInfo(null);
+            setRetry((value) => value + 1);
+          }}
         />
       )}
     </>
@@ -959,7 +1018,12 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
           ))}
         </nav>
       )}
-      {error && <p className="av-error">{error}</p>}
+      {error && (
+        <div className="av-error av-inline-error" role="alert">
+          <span>{error}</span>
+          <button type="button" className="av-secondary" onClick={() => void refresh()}>Retry</button>
+        </div>
+      )}
       {message && <button className="av-message" onClick={() => setMessage('')}>{message} ×</button>}
 
       {tab === 'class' ? (
@@ -1167,7 +1231,12 @@ function AttendanceShell({ title, tabs, tab, setTab, children, error, message, s
         {onHome && <button type="button" className="av-home-button" onClick={onHome}>← Home</button>}
       </header>
       {tabs.length > 1 && <nav className={`av-tabs ${bottomTabs ? 'av-bottom-tabs' : ''}`} aria-label="Attendance sections">{tabs.map((item) => <button key={item.id} className={tab === item.id ? 'is-active' : ''} onClick={() => setTab(item.id)}>{item.label}</button>)}</nav>}
-      {error && <p className="av-error">{error}</p>}
+      {error && (
+        <div className="av-error av-inline-error" role="alert">
+          <span>{error}</span>
+          <button type="button" className="av-secondary" onClick={() => void refresh()}>Retry</button>
+        </div>
+      )}
       {message && <button className="av-message" onClick={() => setMessage('')}>{message} ×</button>}
       {children}
     </div>
@@ -1455,7 +1524,12 @@ function BeaconManager({ apiUrl, scope }) {
       <h2>{scope === 'CLASS' ? 'Room Beacons' : 'Hostel Beacons'}</h2>
       <p className="av-subtitle">Beacon names are display labels in Vidyut OS. Renaming a label does not reflash the ESP32; its signed rotating ID stays linked to this record.</p>
       <p className="av-subtitle">ESP32 iBeacon IDs rotate every 30 seconds and are validated server-side. Rotation rejects stale captures, but not live BLE relays or cloning after a signing key is extracted from a physically accessed device.</p>
-      {error && <p className="av-error">{error}</p>}
+      {error && (
+        <div className="av-error av-inline-error" role="alert">
+          <span>{error}</span>
+          <button type="button" className="av-secondary" onClick={() => void refresh()}>Retry</button>
+        </div>
+      )}
       <form className="av-form-grid" onSubmit={save}>
         <label>Display name<input required maxLength="100" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} placeholder={scope === 'CLASS' ? 'Lecture Hall 1' : 'Gajjar · Wing A beacon 1'} /></label>
         {scope === 'HOSTEL' && <>
@@ -2112,7 +2186,12 @@ function ReportEmailSettings({ apiUrl }) {
     <section className="av-panel">
       <h2>Attendance report email</h2>
       <p className="av-subtitle">{verified ? `Verified: ${email}` : 'Verify an email address to receive closed-session PDF reports.'}</p>
-      {error && <p className="av-error">{error}</p>}
+      {error && (
+        <div className="av-error av-inline-error" role="alert">
+          <span>{error}</span>
+          <button type="button" className="av-secondary" onClick={() => void refresh()}>Retry</button>
+        </div>
+      )}
       {message && <p className="av-success">{message}</p>}
       {!codeSent ? (
         <form className="av-inline-form" onSubmit={sendCode}>
@@ -2186,7 +2265,12 @@ function DailyReportsPanel({ apiUrl, scope, showEmailSettings = true }) {
             <button className="av-secondary" disabled={busy}>{busy ? 'Loading...' : 'View reports'}</button>
           </form>
         </div>
-        {error && <p className="av-error">{error}</p>}
+        {error && (
+        <div className="av-error av-inline-error" role="alert">
+          <span>{error}</span>
+          <button type="button" className="av-secondary" onClick={() => void refresh()}>Retry</button>
+        </div>
+      )}
         <div className="av-list">
           {reports.map((report) => (
             <div key={report.session_id}>

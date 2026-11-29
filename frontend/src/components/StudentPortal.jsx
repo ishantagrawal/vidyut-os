@@ -67,6 +67,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const [profileLoading, setProfileLoading] = useState(false);
   const [profileSubmitting, setProfileSubmitting] = useState(false);
   const [profileError, setProfileError] = useState('');
+  const [profileRetry, setProfileRetry] = useState(0);
   const [hostelConfig, setHostelConfig] = useState([]);
   const [profileDraft, setProfileDraft] = useState({
     hostel_block: safeUser.hostel_block || '',
@@ -274,7 +275,13 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   useEffect(() => {
     if (page !== 'profile') return undefined;
     let active = true;
-    apiFetch(`${apiUrl}/api/profile/requests`)
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 20000);
+    apiFetch(`${apiUrl}/api/profile/requests`, { signal: controller.signal })
       .then(async (res) => {
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.detail || 'Could not load profile change requests.');
@@ -291,13 +298,23 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
         }
       })
       .catch((error) => {
-        if (active) setProfileError(error.message || 'Could not load profile change requests.');
+        if (!active) return;
+        if (timedOut || error?.name === 'AbortError') {
+          setProfileError('Profile change requests timed out. Check your connection and retry.');
+        } else {
+          setProfileError(error.message || 'Could not load profile change requests.');
+        }
       })
       .finally(() => {
+        window.clearTimeout(timeoutId);
         if (active) setProfileLoading(false);
       });
-    return () => { active = false; };
-  }, [apiUrl, page, safeUser.user_id, onUserUpdate]);
+    return () => {
+      active = false;
+      window.clearTimeout(timeoutId);
+      controller.abort();
+    };
+  }, [apiUrl, page, safeUser.user_id, onUserUpdate, profileRetry]);
 
   const handleProfileRequest = async (e) => {
     e.preventDefault();
@@ -1232,7 +1249,22 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                   <p className="ptm-list-sub" style={{ marginBottom: '14px' }}>
                     Profile changes are sent to your hostel warden for approval. Your current details stay active until approved.
                   </p>
-                  {profileError && <div className="ptm-alert-error" role="alert">{profileError}</div>}
+                  {profileError && (
+                    <div className="ptm-alert-error ptm-profile-error-row" role="alert">
+                      <span>{profileError}</span>
+                      <button
+                        type="button"
+                        className="ptm-btn-secondary"
+                        onClick={() => {
+                          setProfileLoading(true);
+                          setProfileError('');
+                          setProfileRetry((value) => value + 1);
+                        }}
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  )}
                   {profileLoading ? (
                     <ListRowSkeleton count={3} />
                   ) : (
