@@ -14,6 +14,7 @@ import {
   getBleKeyAgreementPublicKey,
   installBleHmacKey
 } from '../utils/hardwareAuth.js';
+import { enrollDeviceKey, signChallenge as signDeviceChallenge } from '../utils/deviceKey.js';
 import DeanStaffManager from './DeanStaffManager';
 import StaffAccountAccess from './StaffAccountAccess';
 import { impactSuccess } from '../utils/nativeFeedback';
@@ -338,9 +339,6 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
     setBusy(true);
     setError('');
     try {
-      if (!window.isSecureContext || !window.PublicKeyCredential || !navigator.credentials?.get) {
-        throw new Error('Passkey verification requires a supported browser and the secure HTTPS campus portal.');
-      }
       liveImageRef.current = await captureAlignedFaceImage(videoRef.current, setFaceStatus, controller.signal);
       setFaceStatus('Blink confirmed. Checking the attendance session…');
       const currentSession = (await requestJson(apiUrl, '/student/open-sessions', {
@@ -355,53 +353,35 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
       }
       currentSessionRef.current = currentSession;
       rollIdRef.current = rollId;
-      setPhase('passkey');
-      setFaceStatus('Face check passed. Tap Confirm passkey to continue.');
+      setPhase('signing');
+      setFaceStatus('Face check passed. Signing attendance challenge…');
+      // ── Silent ECDSA device-key sign (no passkey prompt) ──
+      await confirmDeviceSign(controller);
     } catch (checkInError) {
       liveImageRef.current = '';
       currentSessionRef.current = null;
       if (!controller.signal.aborted) {
         setError(extractErrorMessage(checkInError, 'Could not verify this check-in.'));
       }
+      setPhase('face');
     } finally {
       if (checkInAbortRef.current === controller) checkInAbortRef.current = null;
       setBusy(false);
     }
   };
 
-  const confirmPasskey = async () => {
+  const confirmDeviceSign = async (controller) => {
     const currentSession = currentSessionRef.current;
-    if (!currentSession || !liveImageRef.current || busy) return;
-    const controller = new AbortController();
-    checkInAbortRef.current = controller;
-    setBusy(true);
-    setError('');
+    if (!currentSession || !liveImageRef.current) return;
     try {
       const nonceExpiry = Date.parse(currentSession.nonce_expires_at || '');
       if (Number.isFinite(nonceExpiry) && nonceExpiry <= Date.now()) {
         throw new Error('The attendance challenge expired. Run the face check again to get a fresh challenge.');
       }
-      setFaceStatus('Confirm your enrolled passkey on this device…');
-      const credentialPromise = navigator.credentials.get({
-        publicKey: {
-          challenge: bytesFromBase64Url(currentSession.current_nonce),
-          rpId: currentSession.rp_id || window.location.hostname,
-          userVerification: 'required',
-          timeout: 30000
-        },
-        signal: controller.signal
-      });
-      let credential;
-      try {
-        credential = await credentialPromise;
-      } catch (passkeyError) {
-        if (passkeyError?.name === 'NotAllowedError') {
-          throw new Error('Passkey prompt was cancelled or timed out. Tap Confirm passkey to try again; if the session challenge expired, repeat the face check.');
-        }
-        throw passkeyError;
-      }
-      if (!credential) throw new Error('The hardware passkey assertion was cancelled.');
-      setFaceStatus('Passkey confirmed. Matching your face with the enrolled reference…');
+      setFaceStatus("Signing attendance challenge with this device\u2019s key\u2026");
+      const alias = `vidyut-checkin-${user?.user_id || 'student'}`;
+      const signature = await signDeviceChallenge(alias, currentSession.current_nonce);
+      setFaceStatus('Device key confirmed. Matching your face with the enrolled reference…');
       const token = await requestAttendanceApi(
         apiUrl,
         `/sessions/${encodeURIComponent(session.id)}/${isIos ? 'ios-ble-token' : 'android-ble-nonce'}`,
@@ -411,7 +391,7 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
           timeoutMs: 45000,
           body: JSON.stringify({
             session_nonce: currentSession.current_nonce,
-            credential: encodeCredential(credential),
+            credential: { id: alias, signature, type: 'ecdsa-device-key' },
             live_image_base64: liveImageRef.current
           })
         }
@@ -437,18 +417,15 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
           currentSessionRef.current = null;
           setPhase('face');
         }
-        setError(extractErrorMessage(checkInError, 'Could not verify this check-in.'));
+        throw checkInError;
       }
-    } finally {
-      if (checkInAbortRef.current === controller) checkInAbortRef.current = null;
-      setBusy(false);
     }
   };
 
   /* ── derive a smooth ring progress per phase ── */
   const ringProgress = busy
     ? 0.75                       // indeterminate pulse feel
-    : phase === 'passkey'
+    : phase === 'signing'
       ? 1.0                      // face done → full ring
       : cameraReady
         ? 0.33                   // camera live → 1/3 filled
@@ -498,7 +475,7 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
             className={`av-ring-arc${busy ? ' is-spinning' : ''}`}
             cx="120" cy="120" r={R}
             fill="none"
-            stroke={phase === 'passkey' && !busy ? '#34d399' : '#6366f1'}
+            stroke={phase === 'signing' && !busy ? '#34d399' : '#6366f1'}
             strokeWidth="3"
             strokeLinecap="round"
             strokeDasharray={C}
@@ -533,8 +510,8 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
       <div className="av-checkin-hint">
         <h1 id="av-checkin-title">
           {busy
-            ? (phase === 'passkey' ? 'Confirm your passkey' : 'Scanning…')
-            : phase === 'passkey'
+            ? (phase === 'signing' ? 'Signing with device key…' : 'Scanning…')
+            : phase === 'signing'
               ? 'Face verified ✓'
               : cameraReady
                 ? 'Blink once to verify'
@@ -543,8 +520,8 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
         <p>
           {busy
             ? (faceStatus || 'Please wait…')
-            : phase === 'passkey'
-              ? 'Tap the button below to approve with your device passkey.'
+            : phase === 'signing'
+              ? 'Device signature confirmed. Submitting attendance…'
               : 'Hold your phone at eye level and keep your face in the oval.'}
         </p>
       </div>
@@ -578,7 +555,7 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
             <strong>{isIos ? 'iPhone online check-in' : 'In ' + (session.beacon?.name || session.class_group || 'Class')}</strong>
             <small>
               {isIos
-                ? 'Token issued after passkey verification'
+                ? 'Token issued after device-key verification'
                 : 'Class beacon found nearby'}
             </small>
           </div>
@@ -591,42 +568,30 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
         </div>
 
         <div className="av-step-row">
-          <span className={`av-step-icon${phase === 'passkey' ? ' is-done' : busy ? ' is-active' : ''}`} aria-hidden="true">
-            {phase === 'passkey'
+          <span className={`av-step-icon${phase === 'signing' ? ' is-done' : busy ? ' is-active' : ''}`} aria-hidden="true">
+            {phase === 'signing'
               ? <Icon name="check" size={14} />
               : busy
                 ? <span className="av-step-spinner" />
                 : null}
           </span>
           <div>
-            <strong>{phase === 'passkey' ? 'Face verified' : 'Face check'}</strong>
-            <small>{faceStatus || (phase === 'passkey' ? 'Blink confirmed' : 'Looking for a blink')}</small>
+            <strong>{phase === 'signing' ? 'Face verified' : 'Face check'}</strong>
+            <small>{faceStatus || (phase === 'signing' ? 'Blink confirmed' : 'Looking for a blink')}</small>
           </div>
         </div>
 
         {error && <p className="av-error" role="alert">{error}</p>}
 
-        {/* CTA button */}
-        {phase === 'face'
-          ? (
-            <button
-              className="av-checkin-cta"
-              disabled={busy || !cameraReady}
-              onClick={prepareCheckIn}
-              data-testid="av-checkin-face-btn"
-            >
-              {busy ? 'Scanning…' : 'Begin face check'}
-            </button>
-          ) : (
-            <button
-              className="av-checkin-cta is-passkey"
-              disabled={busy}
-              onClick={confirmPasskey}
-              data-testid="av-checkin-passkey-btn"
-            >
-              {busy ? 'Confirming…' : 'Confirm passkey'}
-            </button>
-          )}
+        {/* CTA button – single step now that signing is automatic */}
+        <button
+          className="av-checkin-cta"
+          disabled={busy || !cameraReady}
+          onClick={prepareCheckIn}
+          data-testid="av-checkin-face-btn"
+        >
+          {busy ? 'Scanning…' : 'Begin face check'}
+        </button>
 
         <p className="av-checkin-manual">
           <Icon name="file" size={15} />
@@ -733,26 +698,24 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
     }
   };
 
-  const preparePasskey = async () => {
+  const prepareDeviceKey = async () => {
     if (!ready || !videoRef.current || !faceConsent) return;
     const controller = new AbortController();
     enrollmentAbortRef.current = controller;
     setBusy(true);
     setError('');
     try {
-      if (!window.isSecureContext || !window.PublicKeyCredential || !navigator.credentials?.create) {
-        throw new Error('Passkey enrollment requires a supported browser and the secure HTTPS campus portal.');
-      }
       referenceImageRef.current = await captureAlignedFaceImage(videoRef.current, setFaceStatus, controller.signal);
       blePublicKeyRef.current = Capacitor.getPlatform() === 'android'
         ? await getBleKeyAgreementPublicKey()
         : undefined;
-      setFaceStatus('Face check passed. Preparing the passkey prompt…');
-      challengeRef.current = await requestJson(apiUrl, '/device/enrollment/options', {
-        method: 'POST', body: '{}', signal: controller.signal, timeoutMs: 20000
-      });
-      setPhase('passkey');
-      setFaceStatus('Face check passed. Tap Create passkey to continue.');
+      setFaceStatus('Face check passed. Generating your device key…');
+      // Generate ECDSA P-256 key pair silently (no passkey prompt)
+      const alias = `vidyut-enroll-${Date.now()}`;
+      const { keyId, publicKeySpkiB64 } = await enrollDeviceKey(alias);
+      challengeRef.current = { alias, keyId, publicKeySpkiB64 };
+      setPhase('confirm');
+      setFaceStatus('Device key ready. Tap Bind this device to complete enrollment.');
     } catch (prepareError) {
       if (!controller.signal.aborted) {
         setError(extractErrorMessage(prepareError, 'Could not prepare device enrollment.'));
@@ -763,7 +726,7 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
     }
   };
 
-  const createPasskey = async () => {
+  const completeEnrollment = async () => {
     if (!challengeRef.current || !referenceImageRef.current || busy) return;
     const controller = new AbortController();
     enrollmentAbortRef.current = controller;
@@ -771,27 +734,22 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
     setError('');
     let completed = false;
     try {
-      let credential;
-      try {
-        setFaceStatus('Complete the passkey prompt on your device…');
-        const credentialPromise = navigator.credentials.create({
-          publicKey: publicKeyOptions(challengeRef.current.options),
-          signal: controller.signal
-        });
-        credential = await credentialPromise;
-      } catch (passkeyError) {
-        if (passkeyError?.name === 'NotAllowedError') {
-          throw new Error('Passkey setup was cancelled or timed out. On Android, complete the Google Password Manager or screen-lock prompt, then try again.');
-        }
-        throw passkeyError;
-      }
-      if (!credential) throw new Error('Passkey enrollment was cancelled.');
-      setFaceStatus('Passkey verified. Saving your face reference securely…');
+      setFaceStatus('Saving your secure device binding…');
+      // Sign the enrollment sentinel so the server can verify key ownership.
+      const enrollmentNonce = btoa(`enroll:${challengeRef.current.keyId}`);
+      const signature = await signDeviceChallenge(challengeRef.current.alias, enrollmentNonce);
       const enrollment = await requestJson(apiUrl, '/device/enrollment/complete', {
         method: 'POST',
         body: JSON.stringify({
-          challenge_id: challengeRef.current.challenge_id,
-          credential: encodeCredential(credential),
+          challenge_id: challengeRef.current.keyId,
+          credential: {
+            id: challengeRef.current.alias,
+            key_id: challengeRef.current.keyId,
+            public_key_spki_b64: challengeRef.current.publicKeySpkiB64,
+            signature,
+            enrollment_nonce: enrollmentNonce,
+            type: 'ecdsa-device-key'
+          },
           reference_image_base64: referenceImageRef.current,
           ble_public_key: blePublicKeyRef.current
         }),
@@ -801,9 +759,9 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
       if (enrollment.reverse_ble_enabled) await installBleHmacKey(enrollment);
       completed = true;
       onComplete();
-    } catch (passkeyError) {
+    } catch (enrollError) {
       if (!controller.signal.aborted) {
-        setError(extractErrorMessage(passkeyError, 'Could not enroll this device.'));
+        setError(extractErrorMessage(enrollError, 'Could not enroll this device.'));
       }
     } finally {
       if (completed) {
@@ -822,11 +780,11 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
       void startCamera();
       return;
     }
-    if (phase === 'passkey') {
-      void createPasskey();
+    if (phase === 'confirm') {
+      void completeEnrollment();
       return;
     }
-    void preparePasskey();
+    void prepareDeviceKey();
   };
 
   return (
@@ -835,7 +793,7 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
         <button className="av-close" onClick={onClose} aria-label="Close enrollment">×</button>
         <p className="av-kicker">STUDENT ONBOARDING-APPROVED ENROLLMENT</p>
         <h2 id="av-enroll-title">Bind this device</h2>
-        <p>Use your own phone. You will confirm the passkey with your device, and the face reference is encrypted before it is stored for attendance checks.</p>
+        <p>Use your own phone. This device will be bound using a hardware-backed cryptographic key stored securely on this phone. Your face reference is encrypted before it is stored for attendance checks.</p>
         <label className="av-enrollment-consent">
           <input type="checkbox" checked={faceConsent} onChange={(event) => setFaceConsent(event.target.checked)} />
           I consent to the camera blink check and encrypted face-reference enrollment for attendance.
@@ -851,7 +809,7 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
             <button
               type="button"
               className="av-secondary"
-              disabled={cameraStarting || busy || (phase !== 'passkey' && !faceConsent)}
+              disabled={cameraStarting || busy || (phase !== 'confirm' && !faceConsent)}
               onClick={handleRetry}
             >
               Retry
@@ -860,9 +818,9 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
         )}
         {busy && <p className="av-footnote" role="status">{faceStatus}</p>}
         {!ready && <button className="av-primary" disabled={!faceConsent || cameraStarting} onClick={startCamera}>{cameraStarting ? 'Opening camera…' : 'Allow camera and continue'}</button>}
-        {ready && phase === 'camera' && <button className="av-primary" disabled={busy || !faceConsent} onClick={preparePasskey}>{busy ? 'Checking face…' : 'Check face and blink'}</button>}
-        {phase === 'passkey' && <button className="av-primary" disabled={busy} onClick={createPasskey}>{busy ? 'Saving secure device…' : 'Create passkey'}</button>}
-        <p className="av-footnote">Android may show Google Password Manager or another passkey provider. It stores the sign-in passkey, not your face. The camera check is separate; this attendance flow sends an enrollment image over HTTPS and stores an encrypted face template on the campus server, not the photo.</p>
+        {ready && phase === 'camera' && <button className="av-primary" disabled={busy || !faceConsent} onClick={prepareDeviceKey}>{busy ? 'Checking face…' : 'Check face and blink'}</button>}
+        {phase === 'confirm' && <button className="av-primary" disabled={busy} onClick={completeEnrollment}>{busy ? 'Binding device…' : 'Bind this device'}</button>}
+        <p className="av-footnote">Your device is bound using a secure cryptographic key generated on this phone. No passwords or external accounts are involved. The camera check is separate; this attendance flow sends an enrollment image over HTTPS and stores an encrypted face template on the campus server, not the photo.</p>
         <p className="av-footnote">Only one approved device is active. Ask Student Onboarding Staff to reset the lock when changing phones.</p>
       </section>
     </div>
@@ -874,10 +832,20 @@ export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
   const [unboundInfo, setUnboundInfo] = useState(null);
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const [error, setError] = useState('');
+  // enrollOpen = true once the user clicks "Bind this device"; stays true until
+  // the user explicitly closes (×) or enrollment completes, preventing premature
+  // unmount even if windowInfo is wiped by a stale poll response.
+  const [enrollOpen, setEnrollOpen] = useState(false);
   const shownWindowRef = useRef('');
   const lastDeviceLockedRef = useRef(null);
+  const enrollOpenRef = useRef(false);  // readable inside poll closure without stale capture
   const [retry, setRetry] = useState(0);
   const attendanceEnabled = Boolean(modules?.class_attendance || modules?.hostel_attendance);
+
+  // Keep the ref in sync so the poll closure can read it without a stale capture.
+  useEffect(() => {
+    enrollOpenRef.current = enrollOpen;
+  }, [enrollOpen]);
 
   useEffect(() => {
     if (!attendanceEnabled) return undefined;
@@ -885,7 +853,8 @@ export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
     let inFlight = false;
     let activeController = null;
     const refresh = async () => {
-      if (inFlight || !active) return;
+      // ── Pause polling while the enrollment modal is open ──
+      if (inFlight || !active || enrollOpenRef.current) return;
       inFlight = true;
       const controller = new AbortController();
       activeController = controller;
@@ -925,7 +894,11 @@ export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
         }
       } catch (statusError) {
         if (!active || controller.signal.aborted || statusError?.name === 'AbortError') return;
-        setError(extractErrorMessage(statusError, 'Could not check the device enrollment window.'));
+        // ── Never wipe unboundInfo on transient errors ──
+        // Only surface the error message; leave unboundInfo/windowInfo untouched.
+        if (!isTransientRequestError(statusError)) {
+          setError(extractErrorMessage(statusError, 'Could not check the device enrollment window.'));
+        }
       } finally {
         if (activeController === controller) activeController = null;
         inFlight = false;
@@ -940,16 +913,40 @@ export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
     };
   }, [apiUrl, attendanceEnabled, retry]);
 
+  // Open the modal – set both the data and the locked-open flag atomically.
+  const openEnrollment = (info) => {
+    setWindowInfo(info);
+    setEnrollOpen(true);
+  };
+
+  // User explicitly closes (×) – release the lock.
+  const handleClose = () => {
+    setEnrollOpen(false);
+    setWindowInfo(null);
+  };
+
+  // Enrollment completed successfully – release the lock and trigger re-poll.
+  const handleComplete = () => {
+    setEnrollOpen(false);
+    setWindowInfo(null);
+    setUnboundInfo(null);
+    setRetry((value) => value + 1);
+  };
+
   if (!attendanceEnabled) return null;
+
+  // ── Lock modal mount state: keep DeviceEnrollment mounted while enrollOpen ──
+  const showModal = enrollOpen || Boolean(windowInfo);
+
   return (
     <>
-      {unboundInfo && !windowInfo && !bannerDismissed && (
+      {unboundInfo && !showModal && !bannerDismissed && (
         <div className="av-enrollment-banner" role="region" aria-label="Device enrollment prompt">
           <div className="av-enrollment-banner-copy">
             <strong>{unboundInfo.expiresAt ? 'Enrollment window is open' : 'Device not bound yet'}</strong>
             <small>
               {unboundInfo.expiresAt
-                ? 'Complete face and passkey binding on this phone before the window closes.'
+                ? 'Complete face and device-key binding on this phone before the window closes.'
                 : 'Ask Student Onboarding Staff for a 2-minute window, then bind this phone.'}
             </small>
           </div>
@@ -958,7 +955,7 @@ export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
               <button
                 type="button"
                 className="av-primary"
-                onClick={() => setWindowInfo({ campaignId: unboundInfo.campaignId || 'manual', expiresAt: unboundInfo.expiresAt })}
+                onClick={() => openEnrollment({ campaignId: unboundInfo.campaignId || 'manual', expiresAt: unboundInfo.expiresAt })}
               >
                 Bind this device
               </button>
@@ -974,21 +971,17 @@ export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
           </div>
         </div>
       )}
-      {error && !windowInfo && (
+      {error && !showModal && (
         <div className="av-error av-enrollment-prompt-error" role="alert">
           <span>Device enrollment status could not be refreshed: {error}</span>
           <button type="button" className="av-secondary" onClick={() => setRetry((value) => value + 1)}>Retry</button>
         </div>
       )}
-      {windowInfo && (
+      {showModal && (
         <DeviceEnrollment
           apiUrl={apiUrl}
-          onClose={() => setWindowInfo(null)}
-          onComplete={() => {
-            setWindowInfo(null);
-            setUnboundInfo(null);
-            setRetry((value) => value + 1);
-          }}
+          onClose={handleClose}
+          onComplete={handleComplete}
         />
       )}
     </>

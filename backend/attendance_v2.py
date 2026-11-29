@@ -326,6 +326,69 @@ def _esp32_session_poll_signature(secret, beacon_id, timestamp):
     return _hmac_digest(secret, message).hex()
 
 
+# ── ECDSA P-256 device-key helpers ───────────────────────────────────────────
+
+def _is_ecdsa_device_key_credential(credential: dict) -> bool:
+    """Return True if the credential dict was produced by our ECDSA device key (not WebAuthn)."""
+    return isinstance(credential, dict) and credential.get("type") == "ecdsa-device-key"
+
+
+def _load_p256_public_key_spki(spki_b64: str):
+    """Load a P-256 public key from a standard (non-url-safe) base64 DER SPKI string."""
+    der = base64.b64decode(spki_b64, validate=True)
+    key = serialization.load_der_public_key(der)
+    if not isinstance(key, ec.EllipticCurvePublicKey) or not isinstance(key.curve, ec.SECP256R1):
+        raise ValueError("Key is not a P-256 elliptic curve public key.")
+    return key
+
+
+def _verify_p256_signature(public_key, challenge_b64url: str, signature_b64url: str) -> None:
+    """
+    Verify an ECDSA SHA-256 P-256 signature.
+    Accepts both IEEE P-1363 raw r||s (64 bytes) and ASN.1 DER format.
+    Raises InvalidSignature on failure.
+    """
+    # Decode challenge (base64url)
+    norm = challenge_b64url.replace("-", "+").replace("_", "/")
+    pad = (4 - len(norm) % 4) % 4
+    challenge_bytes = base64.b64decode(norm + "=" * pad)
+
+    # Decode signature (base64url)
+    norm_sig = signature_b64url.replace("-", "+").replace("_", "/")
+    pad_sig = (4 - len(norm_sig) % 4) % 4
+    sig_bytes = base64.b64decode(norm_sig + "=" * pad_sig)
+
+    # Convert raw r||s (64 bytes) to ASN.1 DER if needed.
+    if len(sig_bytes) == 64:
+        from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+        r = int.from_bytes(sig_bytes[:32], "big")
+        s = int.from_bytes(sig_bytes[32:], "big")
+        sig_bytes = encode_dss_signature(r, s)
+
+    public_key.verify(sig_bytes, challenge_bytes, ec.ECDSA(hashes.SHA256()))
+
+
+def _verify_ecdsa_device_key_credential(credential: dict, stored_key_id: str, stored_spki_b64: str, challenge_b64url: str):
+    """
+    Verify an ECDSA device-key credential dict.
+    Enforces key_id == stored_key_id (403 on mismatch).
+    Raises HTTPException on any verification failure.
+    """
+    presented_key_id = credential.get("key_id", "")
+    if stored_key_id and presented_key_id != stored_key_id:
+        raise HTTPException(status_code=403, detail="This account is locked to another registered device.")
+    public_key = _load_p256_public_key_spki(stored_spki_b64)
+    sig = credential.get("signature", "")
+    if not sig:
+        raise HTTPException(status_code=403, detail="Device-key signature is missing.")
+    try:
+        _verify_p256_signature(public_key, challenge_b64url, sig)
+    except InvalidSignature as exc:
+        raise HTTPException(status_code=403, detail="Device-key signature could not be verified.") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=403, detail="Device-key verification failed.") from exc
+
+
 def _webauthn_challenge(conn, backend, challenge_id, user_id, purpose):
     row = backend["db_exec"](
         conn,
@@ -1680,31 +1743,43 @@ def _issue_reverse_ble_token(session_id, body, request, ios):
             (college_id, str(student["user_id"]).upper()),
         ).fetchone()
         if not device:
-            raise HTTPException(status_code=403, detail="Enroll an approved passkey and face reference before checking in.")
-        if (
-            isinstance(body.credential, dict)
-            and body.credential.get("id")
-            and device["webauthn_credential_id"]
-            and body.credential.get("id") != device["webauthn_credential_id"]
-        ):
-            raise HTTPException(status_code=403, detail="This account is locked to another registered device.")
+            raise HTTPException(status_code=403, detail="Enroll an approved device and face reference before checking in.")
         if not ios and not device["ble_secret_enc"]:
             raise HTTPException(status_code=403, detail="This device is not enrolled for Reverse BLE attendance.")
-        origin, rp_id = backend["expected_webauthn_origin"](
-            request, for_credential_verification=True
-        )
-        try:
-            verified = backend["verify_authentication_response"](
-                credential=body.credential,
-                expected_challenge=backend["base64url_to_bytes"](body.session_nonce),
-                expected_rp_id=rp_id,
-                expected_origin=origin,
-                credential_public_key=backend["base64url_to_bytes"](device["public_key_cbor"]),
-                credential_current_sign_count=int(device["sign_count"]),
-                require_user_verification=True,
+        credential_dict = body.credential if isinstance(body.credential, dict) else {}
+        if _is_ecdsa_device_key_credential(credential_dict):
+            # ── ECDSA device-key verification ──────────────────────────────────
+            _verify_ecdsa_device_key_credential(
+                credential_dict,
+                stored_key_id=device["webauthn_credential_id"],
+                stored_spki_b64=device["public_key_cbor"],
+                challenge_b64url=body.session_nonce,
             )
-        except (backend["WebAuthnException"], ValueError, TypeError) as error:
-            raise HTTPException(status_code=403, detail="Hardware passkey assertion could not be verified.") from error
+            new_sign_count = int(device["sign_count"]) + 1
+        else:
+            # ── Legacy WebAuthn passkey verification ───────────────────────────
+            if (
+                credential_dict.get("id")
+                and device["webauthn_credential_id"]
+                and credential_dict.get("id") != device["webauthn_credential_id"]
+            ):
+                raise HTTPException(status_code=403, detail="This account is locked to another registered device.")
+            origin, rp_id = backend["expected_webauthn_origin"](
+                request, for_credential_verification=True
+            )
+            try:
+                verified = backend["verify_authentication_response"](
+                    credential=body.credential,
+                    expected_challenge=backend["base64url_to_bytes"](body.session_nonce),
+                    expected_rp_id=rp_id,
+                    expected_origin=origin,
+                    credential_public_key=backend["base64url_to_bytes"](device["public_key_cbor"]),
+                    credential_current_sign_count=int(device["sign_count"]),
+                    require_user_verification=True,
+                )
+            except (backend["WebAuthnException"], ValueError, TypeError) as error:
+                raise HTTPException(status_code=403, detail="Hardware passkey assertion could not be verified.") from error
+            new_sign_count = verified.new_sign_count
 
         embedding_enc = backend["_compute_enrollment_embedding"](live_image)
         live_image = None
@@ -1741,7 +1816,7 @@ def _issue_reverse_ble_token(session_id, body, request, ios):
             UPDATE attendance_v2_student_devices SET sign_count = ?
             WHERE college_id = ? AND UPPER(student_id) = ?
             """,
-            (verified.new_sign_count, college_id, str(student["user_id"]).upper()),
+            (new_sign_count, college_id, str(student["user_id"]).upper()),
         )
         conn.commit()
         response = {
@@ -3798,25 +3873,50 @@ def complete_device_enrollment(body: RegistrationInput, request: Request):
                 or (_parse_time(campaign["expires_at"]) or _now()) <= _now()
             ):
                 raise HTTPException(status_code=403, detail="The class-wide device enrollment window has closed.")
-        challenge = _webauthn_challenge(
-            conn, backend, body.challenge_id, student["user_id"],
-            f"attendance-v2-enroll:{student['user_id'].upper()}",
-        )
-        if not challenge:
-            raise HTTPException(status_code=400, detail="Enrollment challenge is missing or expired.")
-        origin, rp_id = backend["expected_webauthn_origin"](request, for_credential_verification=True)
-        try:
-            verified = backend["verify_registration_response"](
-                credential=body.credential,
-                expected_challenge=backend["base64url_to_bytes"](challenge["challenge"]),
-                expected_rp_id=rp_id,
-                expected_origin=origin,
-                require_user_verification=True,
+        # ── ECDSA device-key path (new, no WebAuthn) ─────────────────────────
+        credential_dict = body.credential if isinstance(body.credential, dict) else {}
+        if _is_ecdsa_device_key_credential(credential_dict):
+            spki_b64 = credential_dict.get("public_key_spki_b64", "")
+            key_id = credential_dict.get("key_id", "")
+            enrollment_nonce = credential_dict.get("enrollment_nonce", "")
+            sig = credential_dict.get("signature", "")
+            if not spki_b64 or not key_id or not enrollment_nonce or not sig:
+                raise HTTPException(status_code=400, detail="Incomplete ECDSA device-key enrollment payload.")
+            try:
+                pub_key = _load_p256_public_key_spki(spki_b64)
+                _verify_p256_signature(pub_key, enrollment_nonce, sig)
+            except InvalidSignature as exc:
+                raise HTTPException(status_code=400, detail="Device-key enrollment signature could not be verified.") from exc
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Device-key enrollment verification failed.") from exc
+            embedding_enc = backend["_compute_enrollment_embedding"](body.reference_image_base64)
+            # Store key_id in webauthn_credential_id; SPKI base64 in public_key_cbor column.
+            credential_id = key_id
+            public_key_stored = spki_b64
+            sign_count = 0
+        else:
+            # ── Legacy WebAuthn passkey path ──────────────────────────────────
+            challenge = _webauthn_challenge(
+                conn, backend, body.challenge_id, student["user_id"],
+                f"attendance-v2-enroll:{student['user_id'].upper()}",
             )
-        except (backend["WebAuthnException"], ValueError, TypeError) as error:
-            raise HTTPException(status_code=400, detail="Passkey enrollment could not be verified.") from error
-        embedding_enc = backend["_compute_enrollment_embedding"](body.reference_image_base64)
-        credential_id = backend["bytes_to_base64url"](verified.credential_id)
+            if not challenge:
+                raise HTTPException(status_code=400, detail="Enrollment challenge is missing or expired.")
+            origin, rp_id = backend["expected_webauthn_origin"](request, for_credential_verification=True)
+            try:
+                verified = backend["verify_registration_response"](
+                    credential=body.credential,
+                    expected_challenge=backend["base64url_to_bytes"](challenge["challenge"]),
+                    expected_rp_id=rp_id,
+                    expected_origin=origin,
+                    require_user_verification=True,
+                )
+            except (backend["WebAuthnException"], ValueError, TypeError) as error:
+                raise HTTPException(status_code=400, detail="Passkey enrollment could not be verified.") from error
+            embedding_enc = backend["_compute_enrollment_embedding"](body.reference_image_base64)
+            credential_id = backend["bytes_to_base64url"](verified.credential_id)
+            public_key_stored = backend["bytes_to_base64url"](verified.credential_public_key)
+            sign_count = verified.sign_count
         ble_secret = secrets.token_bytes(32) if body.ble_public_key else None
         ble_secret_wrapped = (
             _wrap_ble_secret(body.ble_public_key, ble_secret)
@@ -3836,8 +3936,8 @@ def complete_device_enrollment(body: RegistrationInput, request: Request):
             """,
             (
                 backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"], credential_id,
-                backend["bytes_to_base64url"](verified.credential_public_key),
-                verified.sign_count, embedding_enc, ble_secret_enc, _now_text(), window["approved_by"],
+                public_key_stored,
+                sign_count, embedding_enc, ble_secret_enc, _now_text(), window["approved_by"],
             ),
         )
         backend["db_exec"](
@@ -3923,28 +4023,40 @@ def check_in(body: CheckInInput, request: Request):
         ).fetchone()
         if not device:
             raise HTTPException(status_code=403, detail="Enroll an approved device before checking in.")
-        if (
-            isinstance(body.credential, dict)
-            and body.credential.get("id")
-            and device["webauthn_credential_id"]
-            and body.credential.get("id") != device["webauthn_credential_id"]
-        ):
-            raise HTTPException(status_code=403, detail="This account is locked to another registered device.")
-        origin, rp_id = backend["expected_webauthn_origin"](
-            request, for_credential_verification=True
-        )
-        try:
-            verified = backend["verify_authentication_response"](
-                credential=body.credential,
-                expected_challenge=backend["base64url_to_bytes"](body.session_nonce),
-                expected_rp_id=rp_id,
-                expected_origin=origin,
-                credential_public_key=backend["base64url_to_bytes"](device["public_key_cbor"]),
-                credential_current_sign_count=int(device["sign_count"]),
-                require_user_verification=True,
+        credential_dict = body.credential if isinstance(body.credential, dict) else {}
+        if _is_ecdsa_device_key_credential(credential_dict):
+            # ── ECDSA device-key verification ──────────────────────────────────
+            _verify_ecdsa_device_key_credential(
+                credential_dict,
+                stored_key_id=device["webauthn_credential_id"],
+                stored_spki_b64=device["public_key_cbor"],
+                challenge_b64url=body.session_nonce,
             )
-        except (backend["WebAuthnException"], ValueError, TypeError) as error:
-            raise HTTPException(status_code=403, detail="Hardware passkey assertion could not be verified.") from error
+            new_sign_count = int(device["sign_count"]) + 1
+        else:
+            # ── Legacy WebAuthn passkey verification ───────────────────────────
+            if (
+                credential_dict.get("id")
+                and device["webauthn_credential_id"]
+                and credential_dict.get("id") != device["webauthn_credential_id"]
+            ):
+                raise HTTPException(status_code=403, detail="This account is locked to another registered device.")
+            origin, rp_id = backend["expected_webauthn_origin"](
+                request, for_credential_verification=True
+            )
+            try:
+                verified = backend["verify_authentication_response"](
+                    credential=body.credential,
+                    expected_challenge=backend["base64url_to_bytes"](body.session_nonce),
+                    expected_rp_id=rp_id,
+                    expected_origin=origin,
+                    credential_public_key=backend["base64url_to_bytes"](device["public_key_cbor"]),
+                    credential_current_sign_count=int(device["sign_count"]),
+                    require_user_verification=True,
+                )
+            except (backend["WebAuthnException"], ValueError, TypeError) as error:
+                raise HTTPException(status_code=403, detail="Hardware passkey assertion could not be verified.") from error
+            new_sign_count = verified.new_sign_count
         embedding_enc = backend["_compute_enrollment_embedding"](live_image)
         live_image = None
         candidate_bytes = backend["_embedding_cipher"]().decrypt(embedding_enc.encode("ascii"))
@@ -4004,7 +4116,7 @@ def check_in(body: CheckInInput, request: Request):
         backend["db_exec"](
             conn,
             "UPDATE attendance_v2_student_devices SET sign_count = ? WHERE college_id = ? AND UPPER(student_id) = ?",
-            (verified.new_sign_count, backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"].upper()),
+            (new_sign_count, backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"].upper()),
         )
         conn.commit()
         return {"success": True, "status": "PRESENT", "marked_at": now}

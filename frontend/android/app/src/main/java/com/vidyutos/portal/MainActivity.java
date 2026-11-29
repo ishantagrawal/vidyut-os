@@ -2,6 +2,7 @@ package com.vidyutos.portal;
 
 import android.Manifest;
 import android.content.pm.PackageManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
@@ -11,6 +12,19 @@ import com.getcapacitor.BridgeWebChromeClient;
 import androidx.core.content.ContextCompat;
 import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewFeature;
+
+import java.security.KeyPairGenerator;
+import java.security.KeyStore;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.security.Signature;
+import java.security.spec.ECGenParameterSpec;
+import java.security.KeyPair;
+
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+
+import java.util.Base64;
 
 public class MainActivity extends BridgeActivity {
     private PermissionRequest pendingCameraRequest;
@@ -76,22 +90,127 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    // ── VidyutDeviceKey – Android Keystore-backed ECDSA P-256 bridge ──────────
+
+    /**
+     * Exposed to the WebView as window.VidyutDeviceKey.
+     * All keys are hardware-backed, non-exportable, and scoped to this app.
+     */
+    public class VidyutDeviceKey {
+        private static final String KEYSTORE = "AndroidKeyStore";
+        private static final String KEY_ALIAS_PREFIX = "vidyut_dk_";
+
+        private String keystoreAlias(String alias) {
+            // Sanitise the alias so it is safe as an Android KeyStore entry name.
+            return KEY_ALIAS_PREFIX + alias.replaceAll("[^a-zA-Z0-9_\\-]", "_");
+        }
+
+        /**
+         * Generate a new hardware-backed ECDSA secp256r1 key pair for `alias`.
+         * Returns a JSON string: { "keyId": "<sha256-hex-prefix>", "publicKeySpkiB64": "<base64>" }
+         */
+        @JavascriptInterface
+        public String enrollKey(String alias) {
+            try {
+                String ksAlias = keystoreAlias(alias);
+                KeyPairGenerator kpg = KeyPairGenerator.getInstance(
+                        KeyProperties.KEY_ALGORITHM_EC, KEYSTORE);
+                kpg.initialize(
+                        new KeyGenParameterSpec.Builder(
+                                ksAlias,
+                                KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY)
+                                .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
+                                .setDigests(KeyProperties.DIGEST_SHA256)
+                                .setUserAuthenticationRequired(false)
+                                .build());
+                KeyPair kp = kpg.generateKeyPair();
+                PublicKey pub = kp.getPublic();
+                byte[] spki = pub.getEncoded(); // X.509 DER SPKI
+                String spkiB64 = Base64.getEncoder().encodeToString(spki);
+
+                // Derive a stable keyId from the first 16 bytes of SHA-256(SPKI).
+                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                byte[] digest = md.digest(spki);
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < 16; i++) sb.append(String.format("%02x", digest[i]));
+                String keyId = sb.toString();
+
+                return "{\"keyId\":\"" + keyId + "\",\"publicKeySpkiB64\":\"" + spkiB64 + "\"}";
+            } catch (Exception e) {
+                android.util.Log.e("VidyutDeviceKey", "enrollKey failed", e);
+                return "{\"error\":\"" + e.getMessage() + "\"}";
+            }
+        }
+
+        /**
+         * Sign `challengeB64` (base64url) with the private key stored under `alias`.
+         * Returns a JSON string: { "signature": "<base64url ASN.1 DER sig>" }
+         */
+        @JavascriptInterface
+        public String signChallenge(String alias, String challengeB64) {
+            try {
+                String ksAlias = keystoreAlias(alias);
+                KeyStore ks = KeyStore.getInstance(KEYSTORE);
+                ks.load(null);
+                if (!ks.containsAlias(ksAlias)) {
+                    return "{\"error\":\"Key not found for alias: " + alias + "\"}";
+                }
+                PrivateKey privateKey = (PrivateKey) ks.getKey(ksAlias, null);
+
+                // Decode base64url challenge.
+                String norm = challengeB64.replace('-', '+').replace('_', '/');
+                int pad = (4 - norm.length() % 4) % 4;
+                norm = norm + "====".substring(0, pad);
+                byte[] challengeBytes = Base64.getDecoder().decode(norm);
+
+                Signature sig = Signature.getInstance("SHA256withECDSA");
+                sig.initSign(privateKey);
+                sig.update(challengeBytes);
+                byte[] derSig = sig.sign(); // ASN.1 DER format
+
+                // Encode as base64url (backend accepts both DER and r||s).
+                String sigB64url = Base64.getUrlEncoder().withoutPadding().encodeToString(derSig);
+                return "{\"signature\":\"" + sigB64url + "\"}";
+            } catch (Exception e) {
+                android.util.Log.e("VidyutDeviceKey", "signChallenge failed", e);
+                return "{\"error\":\"" + e.getMessage() + "\"}";
+            }
+        }
+
+        /**
+         * Returns { "exists": true/false } for `alias`.
+         */
+        @JavascriptInterface
+        public String hasKey(String alias) {
+            try {
+                String ksAlias = keystoreAlias(alias);
+                KeyStore ks = KeyStore.getInstance(KEYSTORE);
+                ks.load(null);
+                return "{\"exists\":" + ks.containsAlias(ksAlias) + "}";
+            } catch (Exception e) {
+                android.util.Log.e("VidyutDeviceKey", "hasKey failed", e);
+                return "{\"exists\":false}";
+            }
+        }
+    }
+
     @Override
     public void onCreate(android.os.Bundle savedInstanceState) {
         registerPlugin(HardwareAuthPlugin.class);
         super.onCreate(savedInstanceState);
         if (bridge == null || bridge.getWebView() == null) {
-            android.util.Log.e("VidyutOS", "Passkey support could not access the app WebView.");
+            android.util.Log.e("VidyutOS", "Device key bridge could not access the app WebView.");
             return;
         }
+        // Inject the hardware-backed ECDSA key bridge into the WebView.
+        bridge.getWebView().addJavascriptInterface(new VidyutDeviceKey(), "VidyutDeviceKey");
         bridge.getWebView().setWebChromeClient(new CameraPermissionWebChromeClient(bridge, this));
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_AUTHENTICATION)) {
-            android.util.Log.e("VidyutOS", "Update Android System WebView to enable passkey support.");
-            return;
+        // Retain WebAuthentication support for any legacy path that might still use it.
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_AUTHENTICATION)) {
+            WebSettingsCompat.setWebAuthenticationSupport(
+                    bridge.getWebView().getSettings(),
+                    WebSettingsCompat.WEB_AUTHENTICATION_SUPPORT_FOR_APP);
         }
-        WebSettingsCompat.setWebAuthenticationSupport(
-                bridge.getWebView().getSettings(),
-                WebSettingsCompat.WEB_AUTHENTICATION_SUPPORT_FOR_APP);
     }
 
 }
