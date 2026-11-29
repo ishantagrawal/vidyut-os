@@ -294,3 +294,116 @@ test('Faculty manual override and Warden roll-call controls are reachable on mob
   await expect(page.getByRole('button', { name: 'Start roll call' })).toBeVisible();
   await expectNoHorizontalOverflow(page);
 });
+
+test('Bind this device modal surfaces real camera errors and mounts video preview via fallback chain', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__cameraLog = [];
+    window.__cameraScenario = 'not_allowed';
+    window.__stoppedTrackCount = 0;
+
+    const makeMockStream = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 64;
+      canvas.height = 64;
+      const ctx = canvas.getContext('2d');
+      if (ctx) ctx.fillRect(0, 0, 64, 64);
+      const stream = canvas.captureStream(15);
+      stream.getTracks().forEach((track) => {
+        const origStop = track.stop.bind(track);
+        track.stop = () => {
+          window.__stoppedTrackCount += 1;
+          origStop();
+        };
+      });
+      return stream;
+    };
+
+    const mediaDevicesMock = {
+      async enumerateDevices() {
+        window.__cameraLog.push('enumerateDevices');
+        return [{ kind: 'videoinput', deviceId: 'front-cam-1', label: 'Front Camera', groupId: 'g1' }];
+      },
+      async getUserMedia(constraints) {
+        window.__cameraLog.push(constraints);
+        if (window.__cameraScenario === 'not_allowed') {
+          throw new DOMException('Permission dismissed by user', 'NotAllowedError');
+        }
+        if (window.__cameraScenario === 'fallback_chain') {
+          if (constraints?.video?.facingMode === 'user') {
+            throw new DOMException('Front facing mode unsupported', 'OverconstrainedError');
+          }
+          if (constraints?.video === true) {
+            throw new DOMException('Camera source busy', 'NotReadableError');
+          }
+          if (constraints?.video?.deviceId?.exact === 'front-cam-1') {
+            return makeMockStream();
+          }
+        }
+        throw new DOMException('Unexpected constraints', 'OverconstrainedError');
+      }
+    };
+
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: mediaDevicesMock
+    });
+  });
+
+  await installApiMock(page, 'Student', false, true);
+  await page.goto('/app');
+  await page.getByLabel('Roll number / username').fill('22CE047');
+  await page.getByLabel('Password', { exact: true }).fill('test-password');
+  await page.getByRole('button', { name: 'Sign in securely' }).click();
+
+  await expect(page.getByRole('heading', { name: 'Bind this device' })).toBeVisible();
+  const allowBtn = page.getByRole('button', { name: 'Allow camera and continue' });
+  await expect(allowBtn).toBeDisabled();
+  await expect(page.getByTestId('av-enroll-camera-video')).toHaveCount(0);
+
+  await page.getByLabel(/I consent to the camera blink check/).check();
+  await expect(allowBtn).toBeEnabled();
+  await allowBtn.click();
+
+  const alertBanner = page.locator('.av-sheet [role="alert"]');
+  await expect(alertBanner).toBeVisible();
+  await expect(alertBanner).toContainText('NotAllowedError: Permission dismissed by user');
+  await expect(alertBanner).toContainText('Permissions -> Camera');
+  await expect(alertBanner).not.toContainText('Camera preview could not be opened');
+
+  await page.evaluate(() => {
+    window.__cameraLog = [];
+    window.__cameraScenario = 'fallback_chain';
+  });
+
+  await alertBanner.getByRole('button', { name: 'Retry' }).click();
+
+  const videoEl = page.getByTestId('av-enroll-camera-video');
+  await expect(videoEl).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Check face and blink' })).toBeEnabled();
+  await expect(alertBanner).toHaveCount(0);
+
+  const cameraState = await page.evaluate(() => {
+    const video = document.querySelector('[data-testid="av-enroll-camera-video"]');
+    return {
+      log: window.__cameraLog,
+      hasSrcObject: Boolean(video && video.srcObject),
+      autoPlay: Boolean(video && video.autoplay),
+      playsInline: Boolean(video && video.playsInline),
+      muted: Boolean(video && video.muted)
+    };
+  });
+
+  expect(cameraState.hasSrcObject).toBe(true);
+  expect(cameraState.autoPlay).toBe(true);
+  expect(cameraState.playsInline).toBe(true);
+  expect(cameraState.muted).toBe(true);
+  expect(cameraState.log).toEqual([
+    { video: { facingMode: 'user' }, audio: false },
+    { video: true, audio: false },
+    'enumerateDevices',
+    { video: { deviceId: { exact: 'front-cam-1' } }, audio: false }
+  ]);
+
+  await page.getByRole('button', { name: 'Close enrollment' }).click();
+  await expect.poll(() => page.evaluate(() => window.__stoppedTrackCount)).toBeGreaterThan(0);
+});

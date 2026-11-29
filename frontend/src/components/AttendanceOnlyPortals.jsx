@@ -3,6 +3,12 @@ import { apiFetch } from '../api';
 import { Capacitor } from '@capacitor/core';
 import { extractErrorMessage } from '../utils/errorParser.ts';
 import {
+  acquireFrontCameraStream,
+  formatCameraError,
+  stopMediaStream,
+  stopVideoElementStream
+} from '../utils/cameraStream.js';
+import {
   broadcastIosAttendanceForFiveSeconds,
   broadcastAttendanceForFiveSeconds,
   getBleKeyAgreementPublicKey,
@@ -288,40 +294,34 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
 
   useEffect(() => {
     let active = true;
+    const videoEl = videoRef.current;
     const openCamera = async () => {
       try {
-        if (!navigator.mediaDevices?.getUserMedia) {
-          throw new Error('Camera permission is required to check in.');
-        }
-        streamRef.current?.getTracks().forEach((track) => track.stop());
-        streamRef.current = null;
-        if (videoRef.current) videoRef.current.srcObject = null;
-        let stream;
-        try {
-          stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
-        } catch {
-          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-        }
+        const stream = await acquireFrontCameraStream({
+          activeStream: streamRef.current,
+          videoElement: videoEl
+        });
         if (!active || !videoRef.current) {
-          stream.getTracks().forEach((track) => track.stop());
+          stopMediaStream(stream);
           return;
         }
         streamRef.current = stream;
         videoRef.current.srcObject = stream;
-        await videoRef.current.play();
+        await Promise.resolve(videoRef.current.play());
         if (active) setCameraReady(true);
       } catch (cameraError) {
-        streamRef.current?.getTracks().forEach((track) => track.stop());
+        stopMediaStream(streamRef.current);
         streamRef.current = null;
-        if (active) setError(extractErrorMessage(cameraError, 'Camera permission is required to check in.'));
+        if (active) setError(formatCameraError(cameraError));
       }
     };
     void openCamera();
     return () => {
       active = false;
       checkInAbortRef.current?.abort();
-      streamRef.current?.getTracks().forEach((track) => track.stop());
+      stopMediaStream(streamRef.current);
       streamRef.current = null;
+      stopVideoElementStream(videoEl);
       currentSessionRef.current = null;
       liveImageRef.current = '';
       rollIdRef.current = null;
@@ -645,6 +645,7 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
   const referenceImageRef = useRef('');
   const blePublicKeyRef = useRef(undefined);
   const mountedRef = useRef(true);
+  const [cameraStream, setCameraStream] = useState(null);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [cameraStarting, setCameraStarting] = useState(false);
@@ -659,51 +660,76 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
     return () => {
       mountedRef.current = false;
       enrollmentAbortRef.current?.abort();
-      streamRef.current?.getTracks().forEach((track) => track.stop());
+      stopMediaStream(streamRef.current);
+      streamRef.current = null;
       referenceImageRef.current = '';
       challengeRef.current = null;
       blePublicKeyRef.current = undefined;
     };
   }, []);
 
+  useEffect(() => {
+    const videoEl = videoRef.current;
+    if (!cameraStream || !videoEl) return undefined;
+    let active = true;
+    const attachPreview = async () => {
+      try {
+        videoEl.srcObject = cameraStream;
+        await Promise.resolve(videoEl.play());
+        if (!active || !mountedRef.current) return;
+        setReady(true);
+        setCameraStarting(false);
+        setFaceStatus('Camera ready. Continue to the face and blink check.');
+      } catch (playError) {
+        if (!active || !mountedRef.current) return;
+        stopMediaStream(cameraStream);
+        if (streamRef.current === cameraStream) {
+          streamRef.current = null;
+        }
+        if (videoEl.srcObject === cameraStream) {
+          videoEl.srcObject = null;
+        }
+        setCameraStream(null);
+        setReady(false);
+        setCameraStarting(false);
+        setError(formatCameraError(playError));
+      }
+    };
+    void attachPreview();
+    return () => {
+      active = false;
+      if (videoEl.srcObject === cameraStream) {
+        videoEl.srcObject = null;
+      }
+    };
+  }, [cameraStream]);
+
   const startCamera = async () => {
     if (!faceConsent || cameraStarting || ready) return;
     setCameraStarting(true);
     setError('');
+    setReady(false);
     try {
-      if (!navigator.mediaDevices?.getUserMedia) {
-        throw new Error('This device does not support secure camera access. Open the campus portal in a supported browser or the Android app.');
-      }
-      streamRef.current?.getTracks().forEach((track) => track.stop());
+      stopMediaStream(streamRef.current);
       streamRef.current = null;
-      if (videoRef.current) videoRef.current.srcObject = null;
-      let stream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
-      } catch {
-        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-      }
+      stopVideoElementStream(videoRef.current);
+      setCameraStream(null);
+      const stream = await acquireFrontCameraStream();
       if (!mountedRef.current) {
-        stream.getTracks().forEach((track) => track.stop());
+        stopMediaStream(stream);
         return;
       }
       streamRef.current = stream;
-      if (!videoRef.current) throw new Error('Camera preview could not be opened. Close this prompt and try again.');
-      videoRef.current.srcObject = stream;
-      await videoRef.current.play();
-      setReady(true);
-      setFaceStatus('Camera ready. Continue to the face and blink check.');
+      setCameraStream(stream);
     } catch (cameraError) {
-      streamRef.current?.getTracks().forEach((track) => track.stop());
+      stopMediaStream(streamRef.current);
       streamRef.current = null;
-      const errorName = cameraError && typeof cameraError === 'object' && typeof cameraError.name === 'string'
-        ? ` (${cameraError.name})`
-        : '';
       if (mountedRef.current) {
-        setError(`${extractErrorMessage(cameraError, 'Camera permission is required for enrollment.')}${errorName}`);
+        setCameraStream(null);
+        setReady(false);
+        setCameraStarting(false);
+        setError(formatCameraError(cameraError));
       }
-    } finally {
-      if (mountedRef.current) setCameraStarting(false);
     }
   };
 
@@ -790,6 +816,19 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
     }
   };
 
+  const handleRetry = () => {
+    if (cameraStarting || busy) return;
+    if (!ready) {
+      void startCamera();
+      return;
+    }
+    if (phase === 'passkey') {
+      void createPasskey();
+      return;
+    }
+    void preparePasskey();
+  };
+
   return (
     <div className="av-overlay">
       <section className="av-sheet" role="dialog" aria-modal="true" aria-labelledby="av-enroll-title" {...dismissProps}>
@@ -801,13 +840,24 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
           <input type="checkbox" checked={faceConsent} onChange={(event) => setFaceConsent(event.target.checked)} />
           I consent to the camera blink check and encrypted face-reference enrollment for attendance.
         </label>
-        {ready && <div className="av-camera"><video ref={videoRef} autoPlay playsInline muted /></div>}
+        {cameraStream && (
+          <div className="av-camera">
+            <video ref={videoRef} autoPlay playsInline muted data-testid="av-enroll-camera-video" />
+          </div>
+        )}
         {error && (
-        <div className="av-error av-inline-error" role="alert">
-          <span>{error}</span>
-          <button type="button" className="av-secondary" onClick={() => void refresh()}>Retry</button>
-        </div>
-      )}
+          <div className="av-error av-inline-error" role="alert">
+            <span>{error}</span>
+            <button
+              type="button"
+              className="av-secondary"
+              disabled={cameraStarting || busy || (phase !== 'passkey' && !faceConsent)}
+              onClick={handleRetry}
+            >
+              Retry
+            </button>
+          </div>
+        )}
         {busy && <p className="av-footnote" role="status">{faceStatus}</p>}
         {!ready && <button className="av-primary" disabled={!faceConsent || cameraStarting} onClick={startCamera}>{cameraStarting ? 'Opening camera…' : 'Allow camera and continue'}</button>}
         {ready && phase === 'camera' && <button className="av-primary" disabled={busy || !faceConsent} onClick={preparePasskey}>{busy ? 'Checking face…' : 'Check face and blink'}</button>}
