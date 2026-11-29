@@ -476,7 +476,15 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error('This device does not support secure camera access. Open the campus portal in a supported browser or the Android app.');
       }
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+      if (videoRef.current) videoRef.current.srcObject = null;
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      }
       if (!mountedRef.current) {
         stream.getTracks().forEach((track) => track.stop());
         return;
@@ -488,7 +496,14 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
       setReady(true);
       setFaceStatus('Camera ready. Continue to the face and blink check.');
     } catch (cameraError) {
-      if (mountedRef.current) setError(extractErrorMessage(cameraError, 'Camera permission is required for enrollment.'));
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+      const errorName = cameraError && typeof cameraError === 'object' && typeof cameraError.name === 'string'
+        ? ` (${cameraError.name})`
+        : '';
+      if (mountedRef.current) {
+        setError(`${extractErrorMessage(cameraError, 'Camera permission is required for enrollment.')}${errorName}`);
+      }
     } finally {
       if (mountedRef.current) setCameraStarting(false);
     }
