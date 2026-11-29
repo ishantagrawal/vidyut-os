@@ -244,6 +244,7 @@ class OverrideInput(BaseModel):
 class EnrollmentWindowInput(BaseModel):
     student_id: str
     duration_seconds: int = Field(default=120, ge=30, le=300)
+    allow_relock: bool = False
 
 
 class EnrollmentCampaignInput(BaseModel):
@@ -1680,6 +1681,13 @@ def _issue_reverse_ble_token(session_id, body, request, ios):
         ).fetchone()
         if not device:
             raise HTTPException(status_code=403, detail="Enroll an approved passkey and face reference before checking in.")
+        if (
+            isinstance(body.credential, dict)
+            and body.credential.get("id")
+            and device["webauthn_credential_id"]
+            and body.credential.get("id") != device["webauthn_credential_id"]
+        ):
+            raise HTTPException(status_code=403, detail="This account is locked to another registered device.")
         if not ios and not device["ble_secret_enc"]:
             raise HTTPException(status_code=403, detail="This device is not enrolled for Reverse BLE attendance.")
         origin, rp_id = backend["expected_webauthn_origin"](
@@ -1820,6 +1828,8 @@ def _process_reverse_ble_batch(body, request):
 
         accepted = []
         rejected = []
+        matched_students = []
+        matched_student_ids = []
         for record in records:
             if not isinstance(record, dict):
                 rejected.append({"reason": "malformed"})
@@ -1845,20 +1855,34 @@ def _process_reverse_ble_batch(body, request):
             if rssi < int(beacon["min_rssi"]):
                 rejected.append({"student_roll_id": roll_id, "reason": "weak_signal"})
                 continue
-            device = backend["db_exec"](
+            matched_students.append((student, roll_id, rssi, proof))
+            matched_student_ids.append(str(student["student_id"]).upper())
+
+        devices_by_student = {}
+        unique_student_ids = list(dict.fromkeys(matched_student_ids))
+        if unique_student_ids:
+            dev_placeholders = ", ".join("?" for _ in unique_student_ids)
+            device_rows = backend["db_exec"](
                 conn,
-                """
-                SELECT ble_secret_enc FROM attendance_v2_student_devices
-                WHERE college_id = ? AND UPPER(student_id) = ?
+                f"""
+                SELECT student_id, ble_secret_enc FROM attendance_v2_student_devices
+                WHERE college_id = ? AND UPPER(student_id) IN ({dev_placeholders})
                 """,
-                (college_id, str(student["student_id"]).upper()),
-            ).fetchone()
-            if not device or not device["ble_secret_enc"]:
+                (college_id, *unique_student_ids),
+            ).fetchall()
+            devices_by_student = {
+                str(row["student_id"]).upper(): row["ble_secret_enc"]
+                for row in device_rows
+            }
+
+        for student, roll_id, rssi, proof in matched_students:
+            ble_secret_enc = devices_by_student.get(str(student["student_id"]).upper(), "")
+            if not ble_secret_enc:
                 rejected.append({"student_roll_id": roll_id, "reason": "device_not_enrolled"})
                 continue
             try:
                 student_secret = backend["_embedding_cipher"]().decrypt(
-                    device["ble_secret_enc"].encode("ascii")
+                    ble_secret_enc.encode("ascii")
                 )
             except (ValueError, InvalidToken) as error:
                 raise HTTPException(status_code=503, detail="A student BLE key could not be loaded.") from error
@@ -1869,16 +1893,24 @@ def _process_reverse_ble_batch(body, request):
                 continue
             accepted.append((student, rssi, None))
 
-        now = _now_text()
-        for student, rssi, token_hash in accepted:
-            current = backend["db_exec"](
+        existing_records = {}
+        if accepted:
+            existing_rows = backend["db_exec"](
                 conn,
                 """
-                SELECT method, measured_rssi FROM attendance_v2_records
-                WHERE college_id = ? AND session_id = ? AND student_id = ?
+                SELECT student_id, method, measured_rssi FROM attendance_v2_records
+                WHERE college_id = ? AND session_id = ?
                 """,
-                (college_id, session["id"], student["student_id"]),
-            ).fetchone()
+                (college_id, session["id"]),
+            ).fetchall()
+            existing_records = {
+                str(row["student_id"]).upper(): row
+                for row in existing_rows
+            }
+
+        now = _now_text()
+        for student, rssi, token_hash in accepted:
+            current = existing_records.get(str(student["student_id"]).upper())
             if current and current["method"] == "MANUAL_OVERRIDE":
                 continue
             if current and current["measured_rssi"] is not None and int(current["measured_rssi"]) >= rssi:
@@ -3003,11 +3035,42 @@ def student_hostel_history(request: Request):
         conn.close()
 
 
+def _clear_student_device_credentials(conn, backend, college_id, student_id_upper):
+    backend["db_exec"](
+        conn,
+        "DELETE FROM attendance_v2_student_devices WHERE college_id = ? AND UPPER(student_id) = ?",
+        (college_id, student_id_upper),
+    )
+    backend["db_exec"](
+        conn,
+        "DELETE FROM attendance_v2_enrollment_windows WHERE college_id = ? AND UPPER(student_id) = ?",
+        (college_id, student_id_upper),
+    )
+    backend["db_exec"](
+        conn,
+        "DELETE FROM webauthn_credentials WHERE college_id = ? AND UPPER(user_id) = ?",
+        (college_id, student_id_upper),
+    )
+    backend["db_exec"](
+        conn,
+        """
+        UPDATE users SET biometric_status = 'Not Enrolled', biometric_cred_id = '',
+            device_hardware_id = '', device_token_hash = '', face_reference_encrypted = '',
+            face_embedding_encrypted = '', face_embedding_model = '', device_public_key = '',
+            face_enrolled_at = '', enroll_window_until = 0
+        WHERE college_id = ? AND UPPER(user_id) = ? AND role = 'Student'
+        """,
+        (college_id, student_id_upper),
+    )
+
+
 @router.post("/device/enrollment/open")
 def open_device_enrollment(body: EnrollmentWindowInput, request: Request):
     _require_attendance_enabled(request)
     actor = _require_roles(request, "StudentOnboarding")
     backend = request.app.state.attendance_v2_backend
+    college_id = backend["ACTIVE_COLLEGE_ID"].get()
+    student_id_upper = body.student_id.strip().upper()
     conn = backend["get_conn"]()
     try:
         student = backend["db_exec"](
@@ -3016,24 +3079,27 @@ def open_device_enrollment(body: EnrollmentWindowInput, request: Request):
             SELECT user_id, biometric_status, biometric_cred_id, device_token_hash
             FROM users WHERE college_id = ? AND UPPER(user_id) = ? AND role = 'Student'
             """,
-            (backend["ACTIVE_COLLEGE_ID"].get(), body.student_id.upper()),
+            (college_id, student_id_upper),
         ).fetchone()
         if not student:
             raise HTTPException(status_code=404, detail="Student account not found.")
         active_device = backend["db_exec"](
             conn,
             "SELECT 1 FROM attendance_v2_student_devices WHERE college_id = ? AND UPPER(student_id) = ?",
-            (backend["ACTIVE_COLLEGE_ID"].get(), body.student_id.upper()),
+            (college_id, student_id_upper),
         ).fetchone()
-        if active_device or student["biometric_cred_id"] or student["device_token_hash"]:
-            raise HTTPException(status_code=409, detail="Reset the existing device lock before opening enrollment for a replacement phone.")
+        has_existing_lock = bool(active_device or student["biometric_cred_id"] or student["device_token_hash"])
+        if has_existing_lock:
+            if not body.allow_relock:
+                raise HTTPException(status_code=409, detail="Reset the existing device lock before opening enrollment for a replacement phone.")
+            _clear_student_device_credentials(conn, backend, college_id, student_id_upper)
         active_window = backend["db_exec"](
             conn,
             """
             SELECT campaign_id, expires_at FROM attendance_v2_enrollment_windows
             WHERE college_id = ? AND UPPER(student_id) = ?
             """,
-            (backend["ACTIVE_COLLEGE_ID"].get(), body.student_id.upper()),
+            (college_id, student_id_upper),
         ).fetchone()
         if (
             active_window and active_window["campaign_id"]
@@ -3047,7 +3113,7 @@ def open_device_enrollment(body: EnrollmentWindowInput, request: Request):
             UPDATE users SET enroll_window_until = ?, biometric_status = 'Enrollment Unlocked'
             WHERE college_id = ? AND UPPER(user_id) = ? AND role = 'Student'
             """,
-            (until, backend["ACTIVE_COLLEGE_ID"].get(), body.student_id.upper()),
+            (until, college_id, student_id_upper),
         )
         if updated.rowcount != 1:
             raise HTTPException(status_code=404, detail="Student account not found.")
@@ -3062,12 +3128,17 @@ def open_device_enrollment(body: EnrollmentWindowInput, request: Request):
                 campaign_id = ''
             """,
             (
-                backend["ACTIVE_COLLEGE_ID"].get(), body.student_id, actor["user_id"],
+                college_id, student["user_id"], actor["user_id"],
                 datetime.fromtimestamp(until, timezone.utc).isoformat(),
             ),
         )
         conn.commit()
-        return {"success": True, "expires_at": datetime.fromtimestamp(until, timezone.utc).isoformat()}
+        if backend.get("invalidate_user_cache"):
+            backend["invalidate_user_cache"](student["user_id"])
+        return {"success": True, "expires_at": datetime.fromtimestamp(until, timezone.utc).isoformat(), "device_reset": has_existing_lock}
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -3490,41 +3561,18 @@ def reset_device_lock(student_id: str, request: Request):
     actor = _require_roles(request, "StudentOnboarding")
     _require_attendance_enabled(request)
     backend = request.app.state.attendance_v2_backend
+    college_id = backend["ACTIVE_COLLEGE_ID"].get()
+    student_id_upper = student_id.strip().upper()
     conn = backend["get_conn"]()
     try:
         student = backend["db_exec"](
             conn,
-            "SELECT 1 FROM users WHERE college_id = ? AND UPPER(user_id) = ? AND role = 'Student'",
-            (backend["ACTIVE_COLLEGE_ID"].get(), student_id.upper()),
+            "SELECT user_id FROM users WHERE college_id = ? AND UPPER(user_id) = ? AND role = 'Student'",
+            (college_id, student_id_upper),
         ).fetchone()
         if not student:
             raise HTTPException(status_code=404, detail="Student account not found.")
-        backend["db_exec"](
-            conn,
-            "DELETE FROM attendance_v2_student_devices WHERE college_id = ? AND UPPER(student_id) = ?",
-            (backend["ACTIVE_COLLEGE_ID"].get(), student_id.upper()),
-        )
-        backend["db_exec"](
-            conn,
-            "DELETE FROM attendance_v2_enrollment_windows WHERE college_id = ? AND UPPER(student_id) = ?",
-            (backend["ACTIVE_COLLEGE_ID"].get(), student_id.upper()),
-        )
-        backend["db_exec"](
-            conn,
-            "DELETE FROM webauthn_credentials WHERE college_id = ? AND UPPER(user_id) = ?",
-            (backend["ACTIVE_COLLEGE_ID"].get(), student_id.upper()),
-        )
-        backend["db_exec"](
-            conn,
-            """
-            UPDATE users SET biometric_status = 'Not Enrolled', biometric_cred_id = '',
-                device_hardware_id = '', device_token_hash = '', face_reference_encrypted = '',
-                face_embedding_encrypted = '', face_embedding_model = '', device_public_key = '',
-                face_enrolled_at = '', enroll_window_until = 0
-            WHERE college_id = ? AND UPPER(user_id) = ? AND role = 'Student'
-            """,
-            (backend["ACTIVE_COLLEGE_ID"].get(), student_id.upper()),
-        )
+        _clear_student_device_credentials(conn, backend, college_id, student_id_upper)
         campaign = backend["db_exec"](
             conn,
             """
@@ -3536,7 +3584,7 @@ def reset_device_lock(student_id: str, request: Request):
               AND c.status = 'OPEN' AND c.expires_at > ?
             ORDER BY c.opened_at DESC LIMIT 1
             """,
-            (backend["ACTIVE_COLLEGE_ID"].get(), student_id.upper(), _now_text()),
+            (college_id, student_id_upper, _now_text()),
         ).fetchone()
         if campaign:
             backend["db_exec"](
@@ -3550,7 +3598,7 @@ def reset_device_lock(student_id: str, request: Request):
                     campaign_id = excluded.campaign_id
                 """,
                 (
-                    backend["ACTIVE_COLLEGE_ID"].get(), student_id, campaign["opened_by"],
+                    college_id, student["user_id"], campaign["opened_by"],
                     campaign["expires_at"], campaign["campaign_id"],
                 ),
             )
@@ -3562,10 +3610,12 @@ def reset_device_lock(student_id: str, request: Request):
                 """,
                 (
                     int((_parse_time(campaign["expires_at"]) or _now()).timestamp()),
-                    backend["ACTIVE_COLLEGE_ID"].get(), student_id.upper(),
+                    college_id, student_id_upper,
                 ),
             )
         conn.commit()
+        if backend.get("invalidate_user_cache"):
+            backend["invalidate_user_cache"](student["user_id"])
         return {
             "success": True,
             "reset_by": actor["user_id"],
@@ -3797,7 +3847,17 @@ def complete_device_enrollment(body: RegistrationInput, request: Request):
             "DELETE FROM attendance_v2_enrollment_windows WHERE college_id = ? AND UPPER(student_id) = ?",
             (backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"].upper()),
         )
+        backend["db_exec"](
+            conn,
+            """
+            UPDATE users SET biometric_status = 'Locked', enroll_window_until = 0
+            WHERE college_id = ? AND UPPER(user_id) = ? AND role = 'Student'
+            """,
+            (backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"].upper()),
+        )
         conn.commit()
+        if backend.get("invalidate_user_cache"):
+            backend["invalidate_user_cache"](student["user_id"])
         result = {"success": True, "device_locked": True, "reverse_ble_enabled": bool(ble_secret)}
         if ble_secret and body.ble_public_key:
             result.update(ble_secret_wrapped)
@@ -3860,6 +3920,13 @@ def check_in(body: CheckInInput, request: Request):
         ).fetchone()
         if not device:
             raise HTTPException(status_code=403, detail="Enroll an approved device before checking in.")
+        if (
+            isinstance(body.credential, dict)
+            and body.credential.get("id")
+            and device["webauthn_credential_id"]
+            and body.credential.get("id") != device["webauthn_credential_id"]
+        ):
+            raise HTTPException(status_code=403, detail="This account is locked to another registered device.")
         origin, rp_id = backend["expected_webauthn_origin"](
             request, for_credential_verification=True
         )
@@ -3885,11 +3952,21 @@ def check_in(body: CheckInInput, request: Request):
         if not matched:
             raise HTTPException(status_code=403, detail="Face verification did not match the enrolled reference.")
         if session["scope"] == "CLASS":
-            enrollment = backend["db_exec"](
-                conn,
-                "SELECT roll_no FROM attendance_v2_course_enrollments WHERE college_id = ? AND course_id = ? AND UPPER(student_id) = ?",
-                (backend["ACTIVE_COLLEGE_ID"].get(), session["course_id"], student["user_id"].upper()),
-            ).fetchone()
+            if str(session.get("department") or "").strip():
+                enrollment = backend["db_exec"](
+                    conn,
+                    """
+                    SELECT roll_no FROM attendance_v2_session_roster
+                    WHERE college_id = ? AND session_id = ? AND UPPER(student_id) = ?
+                    """,
+                    (backend["ACTIVE_COLLEGE_ID"].get(), session["id"], student["user_id"].upper()),
+                ).fetchone()
+            else:
+                enrollment = backend["db_exec"](
+                    conn,
+                    "SELECT roll_no FROM attendance_v2_course_enrollments WHERE college_id = ? AND course_id = ? AND UPPER(student_id) = ?",
+                    (backend["ACTIVE_COLLEGE_ID"].get(), session["course_id"], student["user_id"].upper()),
+                ).fetchone()
         else:
             enrollment = backend["db_exec"](
                 conn,

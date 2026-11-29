@@ -23,10 +23,18 @@ export default function LocalFaceCheckModal({ onResult, purpose = 'attendance', 
         if (!navigator.mediaDevices?.getUserMedia) {
           throw new Error('Camera access is not available in this browser.');
         }
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
-          audio: false
-        });
+        if (videoElement?.srcObject && typeof videoElement.srcObject.getTracks === 'function') {
+          videoElement.srcObject.getTracks().forEach((track) => track.stop());
+          videoElement.srcObject = null;
+        }
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+            audio: false
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        }
         if (!active || !videoElement) {
           stream.getTracks().forEach((track) => track.stop());
           return;

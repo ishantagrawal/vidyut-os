@@ -312,7 +312,7 @@ export default function StudentOnboardingPortal({ apiUrl, user, modules = {}, co
         ...(action === 'open'
           ? {
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ student_id: studentId, duration_seconds: 120 })
+            body: JSON.stringify({ student_id: studentId, duration_seconds: 120, allow_relock: true })
           }
           : {})
       });

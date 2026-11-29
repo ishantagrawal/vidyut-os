@@ -5675,6 +5675,11 @@ def unlock_student_biometric(req: BiometricUnlockReq, request: Request):
         if not student:
             raise HTTPException(status_code=404, detail="Student record not found.")
         until = int(time.time()) + 120
+        db_exec(
+            conn,
+            "DELETE FROM attendance_v2_student_devices WHERE college_id = ? AND UPPER(student_id) = ?",
+            (ACTIVE_COLLEGE_ID.get(), student_id),
+        )
         if student["biometric_cred_id"]:
             db_exec(
                 conn,
@@ -5682,6 +5687,23 @@ def unlock_student_biometric(req: BiometricUnlockReq, request: Request):
                 "WHERE college_id = ? AND credential_id = ? AND UPPER(user_id) = ?",
                 (ACTIVE_COLLEGE_ID.get(), student["biometric_cred_id"], student_id),
             )
+        db_exec(
+            conn,
+            """
+            INSERT INTO attendance_v2_enrollment_windows
+                (college_id, student_id, approved_by, expires_at, campaign_id)
+            VALUES (?, ?, ?, ?, '')
+            ON CONFLICT (college_id, student_id) DO UPDATE SET
+                approved_by = excluded.approved_by, expires_at = excluded.expires_at,
+                campaign_id = ''
+            """,
+            (
+                ACTIVE_COLLEGE_ID.get(),
+                student["user_id"],
+                onboarding_staff["user_id"],
+                datetime.fromtimestamp(until, timezone.utc).isoformat(),
+            ),
+        )
         db_exec(
             conn,
             """

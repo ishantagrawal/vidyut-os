@@ -253,17 +253,35 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
 
   useEffect(() => {
     let active = true;
-    navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false })
-      .then((stream) => {
-        streamRef.current = stream;
-        if (videoRef.current && active) {
-          videoRef.current.srcObject = stream;
-          return videoRef.current.play();
+    const openCamera = async () => {
+      try {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error('Camera permission is required to check in.');
         }
-        return undefined;
-      })
-      .then(() => { if (active) setCameraReady(true); })
-      .catch((cameraError) => { if (active) setError(extractErrorMessage(cameraError, 'Camera permission is required to check in.')); });
+        streamRef.current?.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+        if (videoRef.current) videoRef.current.srcObject = null;
+        let stream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        }
+        if (!active || !videoRef.current) {
+          stream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+        streamRef.current = stream;
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play();
+        if (active) setCameraReady(true);
+      } catch (cameraError) {
+        streamRef.current?.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+        if (active) setError(extractErrorMessage(cameraError, 'Camera permission is required to check in.'));
+      }
+    };
+    void openCamera();
     return () => {
       active = false;
       checkInAbortRef.current?.abort();

@@ -3,6 +3,8 @@ package com.vidyutos.portal;
 import android.Manifest;
 import android.content.pm.PackageManager;
 import android.webkit.PermissionRequest;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeWebChromeClient;
@@ -11,6 +13,41 @@ import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewFeature;
 
 public class MainActivity extends BridgeActivity {
+    private PermissionRequest pendingCameraRequest;
+
+    private final ActivityResultLauncher<String> cameraPermissionLauncher =
+            registerForActivityResult(new ActivityResultContracts.RequestPermission(), isGranted -> {
+                PermissionRequest pending = pendingCameraRequest;
+                pendingCameraRequest = null;
+                if (pending == null) {
+                    return;
+                }
+                if (isGranted) {
+                    pending.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
+                } else {
+                    pending.deny();
+                }
+            });
+
+    private void handleWebViewPermissionRequest(PermissionRequest request, CameraPermissionWebChromeClient fallback) {
+        boolean requestsVideoCapture = java.util.Arrays.asList(request.getResources())
+                .contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE);
+        if (!requestsVideoCapture) {
+            fallback.superOnPermissionRequest(request);
+            return;
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED) {
+            request.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
+            return;
+        }
+        if (pendingCameraRequest != null) {
+            pendingCameraRequest.deny();
+        }
+        pendingCameraRequest = request;
+        cameraPermissionLauncher.launch(Manifest.permission.CAMERA);
+    }
+
     private static class CameraPermissionWebChromeClient extends BridgeWebChromeClient {
         private final MainActivity activity;
 
@@ -19,17 +56,23 @@ public class MainActivity extends BridgeActivity {
             this.activity = activity;
         }
 
+        void superOnPermissionRequest(PermissionRequest request) {
+            super.onPermissionRequest(request);
+        }
+
         @Override
         public void onPermissionRequest(PermissionRequest request) {
-            boolean requestsVideoCapture = java.util.Arrays.asList(request.getResources())
-                    .contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE);
-            if (requestsVideoCapture
-                    && ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA)
-                    == PackageManager.PERMISSION_GRANTED) {
-                request.grant(request.getResources());
-                return;
-            }
-            super.onPermissionRequest(request);
+            activity.runOnUiThread(() -> activity.handleWebViewPermissionRequest(request, this));
+        }
+
+        @Override
+        public void onPermissionRequestCanceled(PermissionRequest request) {
+            activity.runOnUiThread(() -> {
+                if (activity.pendingCameraRequest == request) {
+                    activity.pendingCameraRequest = null;
+                }
+                super.onPermissionRequestCanceled(request);
+            });
         }
     }
 

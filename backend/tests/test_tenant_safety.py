@@ -2336,6 +2336,66 @@ class TenantSafetyTests(unittest.TestCase):
         self.assertIn("putconn:healthy", events)
         self.assertIn("SELECT 1", healthy_conn.cursor_obj.queries[0])
 
+    def test_allow_relock_clears_existing_device_and_reopens_window(self):
+        context_token = main.ACTIVE_COLLEGE_ID.set("TESTCOLLEGE")
+        try:
+            conn = main.get_conn()
+            try:
+                main._create_or_update_student_account(
+                    conn,
+                    {
+                        "roll_no": "RELOCK-001",
+                        "full_name": "Relock Student",
+                        "department": "Relock Test",
+                        "year": "9",
+                        "division": "R",
+                    },
+                )
+                main.db_exec(
+                    conn,
+                    """
+                    INSERT OR REPLACE INTO attendance_v2_student_devices
+                        (college_id, student_id, webauthn_credential_id, public_key_cbor,
+                         sign_count, reference_face_embedding_enc, ble_secret_enc, locked_at, approved_by)
+                    VALUES (?, ?, ?, ?, 1, ?, '', ?, ?)
+                    """,
+                    (
+                        "TESTCOLLEGE", "RELOCK-001", "old-cred-id", "old-pub-cbor",
+                        "enc-embed", datetime.now(timezone.utc).isoformat(), "ONBOARDING-1",
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            attendance = main._attendance_v2_module
+            request = build_request([(b"host", b"api.example.edu")])
+            request.scope["app"] = main.app
+            request.state.college_id = "TESTCOLLEGE"
+            request.state.tenant = {"modules": {"class_attendance": True, "hostel_attendance": False}}
+            request.state.user = {"user_id": "ONBOARDING-1", "role": "StudentOnboarding"}
+
+            with self.assertRaises(HTTPException) as blocked:
+                attendance.open_device_enrollment(
+                    attendance.EnrollmentWindowInput(student_id="RELOCK-001"),
+                    request,
+                )
+            self.assertEqual(blocked.exception.status_code, 409)
+
+            reopened = attendance.open_device_enrollment(
+                attendance.EnrollmentWindowInput(student_id="RELOCK-001", allow_relock=True),
+                request,
+            )
+            self.assertTrue(reopened["success"])
+            self.assertTrue(reopened["device_reset"])
+
+            request.state.user = {"user_id": "RELOCK-001", "role": "Student"}
+            status = attendance.device_status(request)
+            self.assertFalse(status["device_locked"])
+            self.assertIsNotNone(status["enrollment_window_expires_at"])
+        finally:
+            main.ACTIVE_COLLEGE_ID.reset(context_token)
+
     def test_rotating_pass_and_attendance_codes_expire_after_30_seconds(self):
         now = datetime(2030, 1, 1, 12, 0, 5, tzinfo=timezone.utc)
         pass_row = {"pass_id": "OP-123", "qr_secret": "pass-secret"}
