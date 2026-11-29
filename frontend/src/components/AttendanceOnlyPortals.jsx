@@ -14,7 +14,7 @@ import {
   getBleKeyAgreementPublicKey,
   installBleHmacKey
 } from '../utils/hardwareAuth.js';
-import { enrollDeviceKey, signChallenge as signDeviceChallenge } from '../utils/deviceKey.js';
+import { enrollDeviceKey, getActiveDeviceKey, signChallenge as signDeviceChallenge } from '../utils/deviceKey.js';
 import DeanStaffManager from './DeanStaffManager';
 import StaffAccountAccess from './StaffAccountAccess';
 import { impactSuccess } from '../utils/nativeFeedback';
@@ -379,7 +379,8 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
         throw new Error('The attendance challenge expired. Run the face check again to get a fresh challenge.');
       }
       setFaceStatus("Signing attendance challenge with this device\u2019s key\u2026");
-      const alias = `vidyut-checkin-${user?.user_id || 'student'}`;
+      const activeKey = getActiveDeviceKey();
+      const alias = activeKey.alias || `vidyut-checkin-${user?.user_id || 'student'}`;
       const signature = await signDeviceChallenge(alias, currentSession.current_nonce);
       setFaceStatus('Device key confirmed. Matching your face with the enrolled reference…');
       const token = await requestAttendanceApi(
@@ -391,7 +392,12 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
           timeoutMs: 45000,
           body: JSON.stringify({
             session_nonce: currentSession.current_nonce,
-            credential: { id: alias, signature, type: 'ecdsa-device-key' },
+            credential: {
+              id: alias,
+              key_id: activeKey.keyId || undefined,
+              signature,
+              type: 'ecdsa-device-key'
+            },
             live_image_base64: liveImageRef.current
           })
         }

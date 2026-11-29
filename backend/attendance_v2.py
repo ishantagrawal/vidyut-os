@@ -333,30 +333,30 @@ def _is_ecdsa_device_key_credential(credential: dict) -> bool:
     return isinstance(credential, dict) and credential.get("type") == "ecdsa-device-key"
 
 
+def _b64_decode_any(value: str) -> bytes:
+    """Decode standard or URL-safe Base64 with or without padding."""
+    norm = str(value or "").strip().replace("-", "+").replace("_", "/")
+    pad = (4 - len(norm) % 4) % 4
+    return base64.b64decode(norm + "=" * pad, validate=True)
+
+
 def _load_p256_public_key_spki(spki_b64: str):
-    """Load a P-256 public key from a standard (non-url-safe) base64 DER SPKI string."""
-    der = base64.b64decode(spki_b64, validate=True)
+    """Load a P-256 public key from a standard or URL-safe base64 DER SPKI string."""
+    der = _b64_decode_any(spki_b64)
     key = serialization.load_der_public_key(der)
     if not isinstance(key, ec.EllipticCurvePublicKey) or not isinstance(key.curve, ec.SECP256R1):
         raise ValueError("Key is not a P-256 elliptic curve public key.")
     return key
 
 
-def _verify_p256_signature(public_key, challenge_b64url: str, signature_b64url: str) -> None:
+def _verify_p256_signature(public_key, challenge: str, signature_b64url: str) -> None:
     """
-    Verify an ECDSA SHA-256 P-256 signature.
+    Verify an ECDSA SHA-256 P-256 signature over the exact UTF-8 bytes of `challenge`.
     Accepts both IEEE P-1363 raw r||s (64 bytes) and ASN.1 DER format.
     Raises InvalidSignature on failure.
     """
-    # Decode challenge (base64url)
-    norm = challenge_b64url.replace("-", "+").replace("_", "/")
-    pad = (4 - len(norm) % 4) % 4
-    challenge_bytes = base64.b64decode(norm + "=" * pad)
-
-    # Decode signature (base64url)
-    norm_sig = signature_b64url.replace("-", "+").replace("_", "/")
-    pad_sig = (4 - len(norm_sig) % 4) % 4
-    sig_bytes = base64.b64decode(norm_sig + "=" * pad_sig)
+    challenge_bytes = str(challenge).encode("utf-8")
+    sig_bytes = _b64_decode_any(signature_b64url)
 
     # Convert raw r||s (64 bytes) to ASN.1 DER if needed.
     if len(sig_bytes) == 64:

@@ -23,8 +23,9 @@ import java.security.KeyPair;
 
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
+import android.util.Base64;
 
-import java.util.Base64;
+import java.nio.charset.StandardCharsets;
 
 public class MainActivity extends BridgeActivity {
     private PermissionRequest pendingCameraRequest;
@@ -126,7 +127,7 @@ public class MainActivity extends BridgeActivity {
                 KeyPair kp = kpg.generateKeyPair();
                 PublicKey pub = kp.getPublic();
                 byte[] spki = pub.getEncoded(); // X.509 DER SPKI
-                String spkiB64 = Base64.getEncoder().encodeToString(spki);
+                String spkiB64 = Base64.encodeToString(spki, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
 
                 // Derive a stable keyId from the first 16 bytes of SHA-256(SPKI).
                 java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
@@ -157,19 +158,16 @@ public class MainActivity extends BridgeActivity {
                 }
                 PrivateKey privateKey = (PrivateKey) ks.getKey(ksAlias, null);
 
-                // Decode base64url challenge.
-                String norm = challengeB64.replace('-', '+').replace('_', '/');
-                int pad = (4 - norm.length() % 4) % 4;
-                norm = norm + "====".substring(0, pad);
-                byte[] challengeBytes = Base64.getDecoder().decode(norm);
+                // Sign the exact UTF-8 bytes of the challenge string.
+                byte[] challengeBytes = challengeB64.getBytes(StandardCharsets.UTF_8);
 
                 Signature sig = Signature.getInstance("SHA256withECDSA");
                 sig.initSign(privateKey);
                 sig.update(challengeBytes);
                 byte[] derSig = sig.sign(); // ASN.1 DER format
 
-                // Encode as base64url (backend accepts both DER and r||s).
-                String sigB64url = Base64.getUrlEncoder().withoutPadding().encodeToString(derSig);
+                // Encode as URL-safe Base64 without padding or line wraps.
+                String sigB64url = Base64.encodeToString(derSig, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
                 return "{\"signature\":\"" + sigB64url + "\"}";
             } catch (Exception e) {
                 android.util.Log.e("VidyutDeviceKey", "signChallenge failed", e);

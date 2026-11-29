@@ -14,6 +14,32 @@
 const IDB_DB_NAME = 'vidyut-device-keys';
 const IDB_STORE   = 'ecdsa-keys';
 const IDB_VERSION = 1;
+const ACTIVE_ALIAS_KEY = 'vidyut_device_key_alias';
+const ACTIVE_KEY_ID_KEY = 'vidyut_device_key_id';
+
+function saveActiveKeyMeta(alias, keyId) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(ACTIVE_ALIAS_KEY, alias);
+      localStorage.setItem(ACTIVE_KEY_ID_KEY, keyId);
+    }
+  } catch {
+    // Ignore storage quota / private mode errors.
+  }
+}
+
+export function getActiveDeviceKey() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const alias = localStorage.getItem(ACTIVE_ALIAS_KEY) || '';
+      const keyId = localStorage.getItem(ACTIVE_KEY_ID_KEY) || '';
+      if (alias || keyId) return { alias, keyId };
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return { alias: '', keyId: '' };
+}
 
 // ── IndexedDB helpers ──────────────────────────────────────────────────────────
 
@@ -57,12 +83,6 @@ function bufToB64url(buf) {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-function b64urlToBytes(str) {
-  const norm  = str.replace(/-/g, '+').replace(/_/g, '/');
-  const padded = norm + '='.repeat((4 - norm.length % 4) % 4);
-  return Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
-}
-
 // ── Android Keystore bridge ────────────────────────────────────────────────────
 
 function hasAndroidBridge() {
@@ -72,12 +92,21 @@ function hasAndroidBridge() {
 async function androidEnroll(alias) {
   const result = await Promise.resolve().then(() => window.VidyutDeviceKey.enrollKey(alias));
   const parsed = typeof result === 'string' ? JSON.parse(result) : result;
+  if (parsed?.error) throw new Error(parsed.error);
+  if (!parsed?.keyId || !parsed?.publicKeySpkiB64) {
+    throw new Error('Android device key bridge returned an invalid enrollment payload.');
+  }
+  saveActiveKeyMeta(alias, parsed.keyId);
   return { keyId: parsed.keyId, publicKeySpkiB64: parsed.publicKeySpkiB64 };
 }
 
-async function androidSign(alias, challengeB64) {
-  const sig = await Promise.resolve().then(() => window.VidyutDeviceKey.signChallenge(alias, challengeB64));
-  return typeof sig === 'string' ? sig : sig.signature;
+async function androidSign(alias, challenge) {
+  const raw = await Promise.resolve().then(() => window.VidyutDeviceKey.signChallenge(alias, String(challenge)));
+  const parsed = typeof raw === 'string' && raw.trim().startsWith('{') ? JSON.parse(raw) : raw;
+  if (parsed?.error) throw new Error(parsed.error);
+  const signature = typeof parsed === 'string' ? parsed : parsed?.signature;
+  if (!signature) throw new Error('Android device key bridge returned an empty signature.');
+  return signature;
 }
 
 async function androidHasKey(alias) {
@@ -97,7 +126,7 @@ const ALGO = { name: 'ECDSA', namedCurve: 'P-256' };
 async function webEnroll(alias) {
   const keyPair = await crypto.subtle.generateKey(ALGO, false, ['sign', 'verify']);
   const spki    = await crypto.subtle.exportKey('spki', keyPair.publicKey);
-  const spkiB64 = btoa(String.fromCharCode(...new Uint8Array(spki)));
+  const spkiB64 = bufToB64url(spki);
 
   // Derive a stable keyId from the SPKI fingerprint.
   const digest = await crypto.subtle.digest('SHA-256', spki);
@@ -106,15 +135,16 @@ async function webEnroll(alias) {
   const db = await openIdb();
   await idbPut(db, alias, { privateKey: keyPair.privateKey, publicKey: keyPair.publicKey, keyId, spkiB64 });
   db.close();
+  saveActiveKeyMeta(alias, keyId);
   return { keyId, publicKeySpkiB64: spkiB64 };
 }
 
-async function webSign(alias, challengeB64) {
+async function webSign(alias, challenge) {
   const db  = await openIdb();
   const rec = await idbGet(db, alias);
   db.close();
   if (!rec) throw new Error(`Device key not found for alias "${alias}". Re-enroll this device.`);
-  const challengeBytes = b64urlToBytes(challengeB64);
+  const challengeBytes = new TextEncoder().encode(String(challenge));
   const sigBuf = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, rec.privateKey, challengeBytes);
   return bufToB64url(sigBuf);
 }
