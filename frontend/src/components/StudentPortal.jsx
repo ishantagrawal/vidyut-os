@@ -158,11 +158,48 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
       const controller = new AbortController();
       activeController = controller;
       try {
+        const fetchOnce = async (path) => {
+          const reqController = new AbortController();
+          let timedOut = false;
+          const onParentAbort = () => reqController.abort();
+          controller.signal.addEventListener('abort', onParentAbort, { once: true });
+          const timeoutId = window.setTimeout(() => {
+            timedOut = true;
+            reqController.abort();
+          }, 20000);
+          try {
+            const response = await apiFetch(`${apiUrl}/api/attendance-v2${path}`, { signal: reqController.signal });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) {
+              const error = new Error(data.detail || `Attendance request failed (${response.status}).`);
+              error.status = response.status;
+              throw error;
+            }
+            return data;
+          } catch (error) {
+            if (timedOut) {
+              const timeoutError = new Error('Attendance request timed out after 20 seconds.');
+              timeoutError.isTimeout = true;
+              throw timeoutError;
+            }
+            throw error;
+          } finally {
+            window.clearTimeout(timeoutId);
+            controller.signal.removeEventListener('abort', onParentAbort);
+          }
+        };
         const fetchData = async (path) => {
-          const response = await apiFetch(`${apiUrl}/api/attendance-v2${path}`, { signal: controller.signal });
-          const data = await response.json().catch(() => ({}));
-          if (!response.ok) throw new Error(data.detail || `Attendance request failed (${response.status}).`);
-          return data;
+          try {
+            return await fetchOnce(path);
+          } catch (firstError) {
+            const retryable = firstError?.isTimeout || firstError instanceof TypeError || (firstError?.status >= 500);
+            if (!active || controller.signal.aborted || firstError?.name === 'AbortError' || !retryable) {
+              throw firstError;
+            }
+            await new Promise((resolve) => window.setTimeout(resolve, 500));
+            if (!active || controller.signal.aborted) throw firstError;
+            return await fetchOnce(path);
+          }
         };
         const requests = [
           fetchData('/student/open-sessions').then((data) => ['sessions', data])

@@ -1257,6 +1257,9 @@
 
 .av-st-header h1 {
   margin: 0;
+  overflow: visible;
+  text-overflow: unset;
+  white-space: normal;
   font-size: clamp(22px, 5.5vw, 26px);
   font-weight: 700;
   line-height: 1.15;

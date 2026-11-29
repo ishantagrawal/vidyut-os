@@ -3101,10 +3101,11 @@ def open_device_enrollment(body: EnrollmentWindowInput, request: Request):
             """,
             (college_id, student_id_upper),
         ).fetchone()
-        if (
+        in_open_campaign = bool(
             active_window and active_window["campaign_id"]
             and (_parse_time(active_window["expires_at"]) or _now()) > _now()
-        ):
+        )
+        if in_open_campaign and not body.allow_relock:
             raise HTTPException(status_code=409, detail="This student is part of the active class-wide enrollment window.")
         until = int(_now().timestamp()) + body.duration_seconds
         updated = backend["db_exec"](
@@ -3117,19 +3118,21 @@ def open_device_enrollment(body: EnrollmentWindowInput, request: Request):
         )
         if updated.rowcount != 1:
             raise HTTPException(status_code=404, detail="Student account not found.")
+        preserved_campaign_id = active_window["campaign_id"] if in_open_campaign else ""
         backend["db_exec"](
             conn,
             """
             INSERT INTO attendance_v2_enrollment_windows
                 (college_id, student_id, approved_by, expires_at, campaign_id)
-            VALUES (?, ?, ?, ?, '')
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT (college_id, student_id) DO UPDATE SET
                 approved_by = excluded.approved_by, expires_at = excluded.expires_at,
-                campaign_id = ''
+                campaign_id = excluded.campaign_id
             """,
             (
                 college_id, student["user_id"], actor["user_id"],
                 datetime.fromtimestamp(until, timezone.utc).isoformat(),
+                preserved_campaign_id,
             ),
         )
         conn.commit()

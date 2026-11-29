@@ -194,7 +194,18 @@
 .ptm-founder-page-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; padding: 8px 0 4px; }
 .ptm-founder-page-header h1 { margin: 8px 0 5px; font-size: clamp(26px, 3vw, 36px); font-weight: 650; }
 .ptm-founder-page-header p { margin: 0; color: var(--vidyut-muted); font-size: 14px; }
-.ptm-founder-page-header .v-button { min-height: 44px; }
+.ptm-root .ptm-header .ptm-install-chip {
+  margin-top: 0;
+  min-height: 40px;
+  border-color: #CBD5E1;
+  background: #F8FAFC;
+  color: #0B1320;
+}
+.ptm-root .ptm-header .ptm-install-chip:hover {
+  background: #EFF6FF;
+  border-color: #93C5FD;
+}
+.ptm-founder-page-header .v-button { min-height: 44px; white-space: nowrap; flex-shrink: 0; }
 .ptm-founder-dashboard,
 .ptm-founder-sections { display: grid; gap: 18px; }
 .ptm-founder-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
@@ -672,7 +683,7 @@
 .ptm-login-hero-copy { max-width: 360px; margin: auto 0 0; padding: 44px 0 0; }
 .ptm-login-hero-copy h1 { margin: 0 0 14px; font-size: 38px; line-height: 1.08; letter-spacing: -.045em; }
 .ptm-login-hero-copy p { max-width: 300px; font-size: 16px; line-height: 1.45; }
-.ptm-root .ptm-install-chip { min-height: 44px; margin-top: 20px; }
+.ptm-root .ptm-login-hero .ptm-install-chip { min-height: 44px; margin-top: 20px; }
 .ptm-root .ptm-login-box {
   display: flex;
   width: 100%;
@@ -1018,6 +1029,12 @@
 .ptm-root .v-tab-bar.ptm-student-tabbar .v-tab.is-active span {
   display: inline;
   white-space: nowrap;
+}
+
+@media (min-width: 1025px) {
+  .ptm-root .v-tab-bar.ptm-student-tabbar {
+    display: none;
+  }
 }
 
 /* ── Enrollment & Error Banners (clear of floating bottom nav) ── */

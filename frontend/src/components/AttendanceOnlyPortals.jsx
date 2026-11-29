@@ -15,7 +15,22 @@ import { Button, Icon, ProgressBar, StatusPill } from './ui/DesignSystem';
 import './AttendanceOnlyPortals.css';
 
 const ROOT = '/api/attendance-v2';
-const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 20000;
+const STATUS_POLL_TIMEOUT_MS = 20000;
+
+function isTransientRequestError(error) {
+  if (!error || error?.name === 'AbortError') return false;
+  if (typeof error?.status === 'number' && error.status >= 400 && error.status < 500) return false;
+  const message = String(error?.message || '').toLowerCase();
+  return (
+    error instanceof TypeError
+    || message.includes('timed out')
+    || message.includes('timeout')
+    || message.includes('network')
+    || message.includes('failed to fetch')
+    || (typeof error?.status === 'number' && error.status >= 500)
+  );
+}
 
 async function captureAlignedFaceImage(video, onStatus, signal) {
   onStatus('Loading the on-device face check…');
@@ -132,17 +147,37 @@ async function withRequestTimeout(
 }
 
 async function requestJson(apiUrl, path, options = {}) {
-  const { signal, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, ...requestOptions } = options;
-  return withRequestTimeout(async (requestSignal) => {
+  const {
+    signal,
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    retryOnTransient = false,
+    ...requestOptions
+  } = options;
+  const execute = () => withRequestTimeout(async (requestSignal) => {
     const headers = new Headers(requestOptions.headers || {});
     if (!(requestOptions.body instanceof FormData) && requestOptions.body !== undefined) headers.set('Content-Type', 'application/json');
     const response = await apiFetch(`${apiUrl}${ROOT}${path}`, {
       ...requestOptions, headers, signal: requestSignal
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(extractErrorMessage(data, `Request failed (${response.status}).`));
+    if (!response.ok) {
+      const error = new Error(extractErrorMessage(data, `Request failed (${response.status}).`));
+      error.status = response.status;
+      throw error;
+    }
     return data;
   }, signal, timeoutMs);
+
+  try {
+    return await execute();
+  } catch (firstError) {
+    if (!retryOnTransient || signal?.aborted || !isTransientRequestError(firstError)) {
+      throw firstError;
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 500));
+    if (signal?.aborted) throw firstError;
+    return await execute();
+  }
 }
 
 async function requestAttendanceApi(apiUrl, path, options = {}) {
@@ -799,23 +834,17 @@ export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
     let active = true;
     let inFlight = false;
     let activeController = null;
-    const fetchDeviceStatusWithRetry = async (signal) => {
-      try {
-        return await requestJson(apiUrl, '/device/status', { signal, timeoutMs: 25000 });
-      } catch (firstError) {
-        if (!active || signal?.aborted || firstError?.name === 'AbortError') throw firstError;
-        await new Promise((resolve) => window.setTimeout(resolve, 600));
-        if (!active || signal?.aborted) throw firstError;
-        return await requestJson(apiUrl, '/device/status', { signal, timeoutMs: 25000 });
-      }
-    };
     const refresh = async () => {
       if (inFlight || !active) return;
       inFlight = true;
       const controller = new AbortController();
       activeController = controller;
       try {
-        const status = await fetchDeviceStatusWithRetry(controller.signal);
+        const status = await requestJson(apiUrl, '/device/status', {
+          signal: controller.signal,
+          timeoutMs: STATUS_POLL_TIMEOUT_MS,
+          retryOnTransient: true
+        });
         if (!active || controller.signal.aborted) return;
         setError('');
         const deviceWasLocked = lastDeviceLockedRef.current;
@@ -828,7 +857,13 @@ export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
           setBannerDismissed(false);
           return;
         }
-        setUnboundInfo({ expiresAt: expiresAt || '', campaignId: campaignId || '' });
+        setUnboundInfo((current) => {
+          const next = { expiresAt: expiresAt || '', campaignId: campaignId || '' };
+          if (next.expiresAt && !current?.expiresAt) {
+            setBannerDismissed(false);
+          }
+          return next;
+        });
         if (!campaignId || !expiresAt) {
           setWindowInfo(null);
           return;
@@ -953,16 +988,17 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
     if (skipIfInFlight && refreshInFlightRef.current) return;
     refreshInFlightRef.current = true;
     try {
+      const reqOpts = { signal, timeoutMs: STATUS_POLL_TIMEOUT_MS, retryOnTransient: true };
       const requests = [];
-      if (modules?.class_attendance) requests.push(requestJson(apiUrl, '/student/class-summary', { signal }).then(setSummary));
+      if (modules?.class_attendance) requests.push(requestJson(apiUrl, '/student/class-summary', reqOpts).then(setSummary));
       if (modules?.hostel_attendance) {
-        requests.push(requestJson(apiUrl, '/student/hostel-history', { signal }).then(setHostel));
+        requests.push(requestJson(apiUrl, '/student/hostel-history', reqOpts).then(setHostel));
       }
       if (modules?.class_attendance || modules?.hostel_attendance) {
-        requests.push(requestJson(apiUrl, '/device/status', { signal }).then(setDeviceStatus));
+        requests.push(requestJson(apiUrl, '/device/status', reqOpts).then(setDeviceStatus));
       }
       if (modules?.class_attendance || modules?.hostel_attendance) {
-        requests.push(requestJson(apiUrl, '/student/open-sessions', { signal }).then(setOpenSessions));
+        requests.push(requestJson(apiUrl, '/student/open-sessions', reqOpts).then(setOpenSessions));
       }
       await Promise.all(requests);
       if (signal?.aborted) return;
@@ -1678,11 +1714,12 @@ function FacultyAttendance({ apiUrl }) {
     if (skipIfInFlight && reloadInFlightRef.current) return;
     reloadInFlightRef.current = true;
     try {
+      const reqOpts = { signal, timeoutMs: STATUS_POLL_TIMEOUT_MS, retryOnTransient: true };
       const [courseList, beaconList, liveSessions, groupList] = await Promise.all([
-        requestJson(apiUrl, '/courses', { signal }),
-        requestJson(apiUrl, '/beacons?scope=CLASS', { signal }),
-        requestJson(apiUrl, '/sessions?scope=CLASS', { signal }),
-        requestJson(apiUrl, '/directory/class-groups', { signal })
+        requestJson(apiUrl, '/courses', reqOpts),
+        requestJson(apiUrl, '/beacons?scope=CLASS', reqOpts),
+        requestJson(apiUrl, '/sessions?scope=CLASS', reqOpts),
+        requestJson(apiUrl, '/directory/class-groups', reqOpts)
       ]);
       if (signal?.aborted) return;
       setCourses(courseList);
@@ -2408,16 +2445,37 @@ export function WardenAttendance({ apiUrl, modules, user }) {
   const [duration, setDuration] = useState('3');
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
-  const reload = useCallback(async () => {
+  const reloadInFlightRef = useRef(false);
+  const reload = useCallback(async ({ signal, skipIfInFlight = false } = {}) => {
     if (!modules?.hostel_attendance) {
       setBeacons([]);
       setSessions([]);
       return;
     }
-    const [beaconList, liveSessions] = await Promise.all([requestJson(apiUrl, '/beacons?scope=HOSTEL'), requestJson(apiUrl, '/sessions?scope=HOSTEL')]);
-    setBeacons(beaconList); setSessions(liveSessions);
+    if (skipIfInFlight && reloadInFlightRef.current) return;
+    reloadInFlightRef.current = true;
+    try {
+      const reqOpts = { signal, timeoutMs: STATUS_POLL_TIMEOUT_MS, retryOnTransient: true };
+      const [beaconList, liveSessions] = await Promise.all([
+        requestJson(apiUrl, '/beacons?scope=HOSTEL', reqOpts),
+        requestJson(apiUrl, '/sessions?scope=HOSTEL', reqOpts)
+      ]);
+      if (signal?.aborted) return;
+      setBeacons(beaconList);
+      setSessions(liveSessions);
+    } finally {
+      reloadInFlightRef.current = false;
+    }
   }, [apiUrl, modules?.hostel_attendance]);
-  useEffect(() => { void reload().catch((loadError) => setError(extractErrorMessage(loadError))); }, [reload]);
+  useEffect(() => {
+    const controller = new AbortController();
+    void reload({ signal: controller.signal }).catch((loadError) => {
+      if (!controller.signal.aborted && loadError?.name !== 'AbortError') {
+        setError(extractErrorMessage(loadError));
+      }
+    });
+    return () => controller.abort();
+  }, [reload]);
   useEffect(() => {
     let active = true;
     apiFetch(`${apiUrl}/api/hostels/config`)
