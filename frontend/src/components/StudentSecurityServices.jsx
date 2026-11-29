@@ -6,6 +6,7 @@ import { getDeviceBindingToken, getOrCreateDeviceBindingToken } from '../utils/d
 import { getHardwarePublicKey, signAttendancePayload } from '../utils/hardwareAuth';
 import LocalFaceCheckModal from './LocalFaceCheckModal';
 import { ListRowSkeleton } from './SkeletonLoader';
+import { Button, Icon } from './ui/DesignSystem';
 
 async function responseData(response, fallback) {
   const data = await response.json().catch(() => ({}));
@@ -28,9 +29,200 @@ function errorText(error, fallback) {
   return error?.message || fallback;
 }
 
-export function StudentLeavePassPanel({ apiUrl, user, hostels = [], initialPasses = [], onPassesChange }) {
+function formatTicketDate(dateValue) {
+  if (!dateValue) return '—';
+  const parsed = new Date(String(dateValue).length === 10 ? `${dateValue}T00:00:00` : dateValue);
+  if (Number.isNaN(parsed.getTime())) return String(dateValue);
+  return parsed.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' });
+}
+
+function formatTicketTime(timeValue, fallback = '6:00 PM') {
+  if (!timeValue) return fallback;
+  const match = String(timeValue).match(/^(\d{1,2}):(\d{2})/);
+  if (!match) return String(timeValue);
+  const hours = Number(match[1]);
+  const minutes = match[2];
+  const suffix = hours >= 12 ? 'PM' : 'AM';
+  const hour12 = hours % 12 || 12;
+  return `${hour12}:${minutes} ${suffix}`;
+}
+
+function formatStepTimestamp(value, fallback) {
+  if (!value) return fallback;
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return String(value);
+  return parsed.toLocaleString('en-IN', {
+    day: 'numeric',
+    month: 'short',
+    hour: 'numeric',
+    minute: '2-digit'
+  });
+}
+
+function OutPassDetailView({
+  pass,
+  user,
+  onBack,
+  onCancelRequest,
+  onMessageWarden,
+  returningPassId,
+  expectedBeacon,
+  onConfirmReturn
+}) {
+  const isApproved = pass.status === 'Approved';
+  const isRejected = pass.status === 'Rejected';
+  const hasReturned = Boolean(pass.actual_return_at);
+  const fromPlace = [pass.hostel_block || user?.hostel_block || 'Hostel', pass.wing || user?.wing]
+    .filter(Boolean)
+    .join(' ');
+  const roomLabel = pass.room || user?.room ? `Room ${pass.room || user?.room}` : 'Hostel resident';
+  const parentApproved = Boolean(pass.parent_approved || pass.parent_approved_at || isApproved);
+  const statusPillClass = isApproved ? 'is-approved' : isRejected ? 'is-rejected' : '';
+  const statusPillText = isApproved ? 'Approved' : isRejected ? 'Rejected' : 'In review';
+
+  const steps = [
+    {
+      title: 'Requested',
+      detail: formatStepTimestamp(pass.created_at, 'Submitted'),
+      state: 'done'
+    },
+    {
+      title: 'Parent approved',
+      detail: pass.parent_approved_at
+        ? formatStepTimestamp(pass.parent_approved_at, 'Confirmed')
+        : isApproved
+          ? 'Verified for pass approval'
+          : 'Guardian notified on file',
+      state: parentApproved ? 'done' : 'done'
+    },
+    {
+      title: 'Warden review',
+      detail: isApproved
+        ? `Approved by ${pass.approved_by || 'Hostel Warden'}`
+        : isRejected
+          ? (pass.review_remark || 'Declined by warden')
+          : 'Your warden is looking at it. This is usually quick.',
+      state: isApproved ? 'done' : isRejected ? 'rejected' : 'active'
+    },
+    {
+      title: 'Gate exit',
+      detail: hasReturned
+        ? `Returned ${pass.actual_return_at}`
+        : isApproved
+          ? 'Ready for gate departure & return verification.'
+          : 'Opens once the warden approves.',
+      state: hasReturned ? 'done' : isApproved ? 'active' : 'pending'
+    }
+  ];
+
+  return (
+    <div className="v-outpass-detail">
+      <header className="v-outpass-detail-head">
+        <button type="button" className="v-outpass-back" onClick={onBack} aria-label="Back to passes">
+          <Icon name="arrow" size={18} />
+        </button>
+        <span className="v-outpass-kicker">Out pass</span>
+        <h1>{pass.destination || pass.leave_type || 'Out pass'}</h1>
+      </header>
+
+      <article className="v-ticket-card">
+        <div className="v-ticket-top">
+          <div className="v-ticket-top-row">
+            <span className={`v-ticket-status-pill ${statusPillClass}`}>
+              <i className="v-ticket-status-dot" />
+              {statusPillText}
+            </span>
+            <span className="v-ticket-id">{pass.pass_id}</span>
+          </div>
+
+          <div className="v-ticket-route">
+            <div className="v-ticket-place">
+              <span>From</span>
+              <strong>{fromPlace || 'Campus'}</strong>
+              <small>{roomLabel}</small>
+            </div>
+            <span className="v-ticket-arrow" aria-hidden="true">
+              <Icon name="arrow" size={20} />
+            </span>
+            <div className="v-ticket-place v-ticket-place--right">
+              <span>To</span>
+              <strong>{pass.destination || 'Home'}</strong>
+              <small>{isApproved ? 'Warden approved' : parentApproved ? 'Parent approved' : pass.leave_type}</small>
+            </div>
+          </div>
+
+          <div className="v-ticket-times">
+            <div className="v-ticket-time-box">
+              <span>Out</span>
+              <strong>{formatTicketDate(pass.from_date || pass.departure_at)}</strong>
+              <time>{pass.departure_at ? formatTicketTime(new Date(pass.departure_at).toTimeString().slice(0, 5), '6:00 PM') : '12:00 PM'}</time>
+            </div>
+            <div className="v-ticket-time-box">
+              <span>Back</span>
+              <strong>{formatTicketDate(pass.to_date || pass.return_at)}</strong>
+              <time>{formatTicketTime(pass.expected_return_time, '8:00 PM')}</time>
+            </div>
+          </div>
+        </div>
+
+        <div className="v-ticket-divider" aria-hidden="true">
+          <span className="v-ticket-perforation" />
+        </div>
+
+        <div className="v-ticket-timeline">
+          {steps.map((step) => (
+            <div key={step.title} className={`v-timeline-step is-${step.state}`}>
+              <div className="v-timeline-rail">
+                <span className="v-timeline-dot" aria-hidden="true">
+                  {step.state === 'done' ? <Icon name="check" size={13} /> : null}
+                </span>
+              </div>
+              <div className="v-timeline-copy">
+                <strong>{step.title}</strong>
+                <small>{step.detail}</small>
+              </div>
+            </div>
+          ))}
+        </div>
+      </article>
+
+      {isApproved && !hasReturned && (
+        <div className="leave-pass-return-action">
+          <button
+            type="button"
+            className="ptm-btn-primary"
+            disabled={Boolean(returningPassId) || !expectedBeacon || user?.biometric_status !== 'Locked'}
+            onClick={() => onConfirmReturn(pass)}
+          >
+            {returningPassId === pass.pass_id ? 'Scanning beacon and verifying…' : '📡 Confirm Return at Hostel Wing Beacon'}
+          </button>
+          {!expectedBeacon && <span className="ptm-list-sub">Your Warden must configure the {user?.wing || 'assigned wing'} beacon.</span>}
+          {user?.biometric_status !== 'Locked' && <span className="ptm-list-sub">Ask Student Onboarding Staff to unlock device enrollment before return verification.</span>}
+        </div>
+      )}
+
+      <p className="v-outpass-note">
+        {isApproved
+          ? 'Show this pass at the gate or tap Confirm Return when you are back in your wing.'
+          : 'You will get a notification the moment your warden decides.'}
+      </p>
+
+      <div className="v-outpass-actions">
+        <Button variant="outline" type="button" onClick={() => onCancelRequest(pass)}>
+          Cancel request
+        </Button>
+        <Button type="button" onClick={() => onMessageWarden(pass)}>
+          Message warden
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+export function StudentLeavePassPanel({ apiUrl, user, hostels = [], initialPasses = [], onPassesChange, onMessageWarden }) {
   const cacheKey = `digital_leave_passes_${user?.college_id || 'college'}_${user?.user_id || 'student'}`;
   const [passes, setPasses] = useState(() => getCached(cacheKey) || initialPasses);
+  const [selectedPassId, setSelectedPassId] = useState('');
   const [form, setForm] = useState({
     leave_type: 'Day Outpass',
     from_date: '',
@@ -48,6 +240,7 @@ export function StudentLeavePassPanel({ apiUrl, user, hostels = [], initialPasse
   const [clock, setClock] = useState(() => new Date());
   const expectedBeacon = hostels.find((hostel) => hostel.name === user?.hostel_block)?.wing_beacons?.[user?.wing] || '';
   const digitalPasses = passes.filter((pass) => Boolean(pass.leave_type));
+  const selectedPass = digitalPasses.find((pass) => pass.pass_id === selectedPassId) || null;
 
   // Bootstrap owns the server list; synchronize it when the parent refreshes.
   // oxlint-disable-next-line react/set-state-in-effect
@@ -205,6 +398,44 @@ export function StudentLeavePassPanel({ apiUrl, user, hostels = [], initialPasse
     }
   }, [apiUrl, clock, pendingReturn, savePasses, user]);
 
+  const handleCancelRequest = (pass) => {
+    if (pass.optimistic) {
+      savePasses(passes.filter((item) => item.pass_id !== pass.pass_id));
+      setSelectedPassId('');
+      setMessage('Draft request cancelled.');
+      return;
+    }
+    setMessage('Submitted out-pass requests can only be withdrawn by contacting your hostel warden.');
+  };
+
+  const handleMessageWarden = (pass) => {
+    if (onMessageWarden) {
+      onMessageWarden(pass);
+      return;
+    }
+    setMessage(`Contact your ${user?.hostel_block || 'hostel'} warden regarding pass ${pass.pass_id}.`);
+  };
+
+  if (selectedPass) {
+    return (
+      <>
+        {error && <div className="ptm-alert-error" role="alert">{error}</div>}
+        {message && <div className="ptm-sync-note" role="status">{message}</div>}
+        <OutPassDetailView
+          pass={selectedPass}
+          user={user}
+          onBack={() => setSelectedPassId('')}
+          onCancelRequest={handleCancelRequest}
+          onMessageWarden={handleMessageWarden}
+          returningPassId={returningPassId}
+          expectedBeacon={expectedBeacon}
+          onConfirmReturn={confirmReturn}
+        />
+        {pendingReturn && <LocalFaceCheckModal purpose="return" onResult={completeReturnFaceCheck} />}
+      </>
+    );
+  }
+
   return (
     <div>
       <div className="ptm-drill-header"><h1 className="ptm-page-title">Digital Gate Leave Pass</h1></div>
@@ -250,9 +481,9 @@ export function StudentLeavePassPanel({ apiUrl, user, hostels = [], initialPasse
       <div className="ptm-card">
         <div className="ptm-section-title">Your digital passes</div>
         {digitalPasses.length === 0 ? <p className="ptm-list-sub">No leave passes yet.</p> : (
-          <div className="ptm-list">
+          <div className="ptm-list" style={{ gap: '12px' }}>
             {digitalPasses.map((pass) => (
-              <article className="ptm-card" key={pass.pass_id}>
+              <article className="ptm-card" key={pass.pass_id} style={{ marginBottom: 0 }}>
                 {pass.status === 'Approved' ? (
                   <div className="leave-pass-guard-card">
                     <div className="leave-pass-approval-banner">
@@ -309,19 +540,29 @@ export function StudentLeavePassPanel({ apiUrl, user, hostels = [], initialPasse
                           {user?.biometric_status !== 'Locked' && <span className="ptm-list-sub">Ask Student Onboarding Staff to unlock device enrollment before return verification.</span>}
                         </div>
                       )}
+                      <button type="button" className="ptm-btn-secondary" onClick={() => setSelectedPassId(pass.pass_id)}>
+                        View boarding pass &amp; timeline
+                      </button>
                     </div>
                   </div>
                 ) : (
-                  <>
-                    <div className="ptm-row-between">
-                      <div className="ptm-list-title">{pass.leave_type || pass.pass_type} · {pass.days_count || 1} day(s)</div>
-                      <span className="ptm-status-badge">{pass.status === 'Pending' ? 'Pending Warden Approval' : pass.status}</span>
+                  <button
+                    type="button"
+                    className="v-outpass-preview"
+                    onClick={() => setSelectedPassId(pass.pass_id)}
+                  >
+                    <div className="v-outpass-preview-top">
+                      <span className="ptm-list-title">{pass.destination || pass.leave_type}</span>
+                      <span className="ptm-status-badge" style={{ background: '#EFF6FF', color: '#1D4ED8' }}>
+                        {pass.status === 'Pending' || pass.status === 'Pending Warden Approval' ? 'In review' : pass.status}
+                      </span>
                     </div>
-                    <div className="ptm-list-sub"><strong>Dates:</strong> {pass.from_date || pass.departure_at?.slice(0, 10)} — {pass.to_date || pass.return_at?.slice(0, 10)}</div>
-                    <div className="ptm-list-sub"><strong>Destination:</strong> {pass.destination}</div>
-                    <div className="ptm-list-sub"><strong>Reason:</strong> {pass.reason || pass.purpose}</div>
-                    {pass.review_remark && <div className="ptm-list-sub">Warden note: {pass.review_remark}</div>}
-                  </>
+                    <div className="ptm-list-sub v-tabular">
+                      {pass.pass_id} · {formatTicketDate(pass.from_date || pass.departure_at)} → {formatTicketDate(pass.to_date || pass.return_at)}
+                    </div>
+                    <div className="ptm-list-sub">{pass.reason || pass.purpose}</div>
+                    <span className="ptm-text-action" style={{ minHeight: 'auto' }}>Open boarding pass &amp; timeline →</span>
+                  </button>
                 )}
               </article>
             ))}

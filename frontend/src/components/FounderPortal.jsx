@@ -7,14 +7,14 @@ import { extractErrorMessage } from '../utils/errorParser.ts';
 import { Button, Icon, Sidebar, StatTile, StatusPill, TabBar, Toggle } from './ui/DesignSystem';
 
 const TENANT_MODULES = [
-  ['grievances', 'Grievances'],
-  ['mess_pulse', 'Mess Pulse (coming soon)', false],
-  ['event_radar', 'Events'],
-  ['gate_outpass', 'Gate outpass'],
-  ['attendance', 'Night attendance'],
   ['class_attendance', 'Class attendance'],
   ['hostel_attendance', 'Hostel attendance'],
-  ['parent_alerts', 'Parent alerts']
+  ['gate_outpass', 'Leave and out pass'],
+  ['event_radar', 'Clubs and events'],
+  ['grievances', 'Complaints'],
+  ['attendance', 'Night attendance'],
+  ['parent_alerts', 'Parent alerts'],
+  ['mess_pulse', 'Mess Pulse (coming soon)', false]
 ];
 
 function CollegeAdManager({ apiUrl, collegeId }) {
@@ -428,42 +428,58 @@ export default function FounderPortal({ apiUrl, onLogout, user, tenantName = 'Vi
     (total, tenant) => total + Object.values(tenant.modules || {}).filter(Boolean).length,
     0
   );
+  const onboardingCollegesCount = tenants.filter((tenant) => !tenant.enabled).length;
+  const totalStudentsCount = tenants.reduce((total, tenant) => total + Number(tenant.student_count || 0), 0);
+  const totalMainAccountsCount = tenants.reduce((total, tenant) => total + Number(tenant.main_account_count || 0), 0);
+  const attendanceEnabledColleges = tenants.filter(
+    (tenant) => Boolean(tenant.modules?.class_attendance || tenant.modules?.hostel_attendance)
+  ).length;
+  const attendancePercentages = tenants
+    .map((tenant) => Number(tenant.attendance_today_percent))
+    .filter((value) => Number.isFinite(value));
+  const attendanceTodayDisplay = attendancePercentages.length
+    ? `${Math.round(attendancePercentages.reduce((sum, v) => sum + v, 0) / attendancePercentages.length)}%`
+    : `${attendanceEnabledColleges}/${tenants.length || 0}`;
+  const openResetsFromTenants = tenants.reduce(
+    (total, tenant) => total + Number(tenant.open_password_resets || 0),
+    0
+  );
+  const hasResetCounts = tenants.some((tenant) => tenant.open_password_resets !== undefined);
+
   const founderNavItems = [
-    { id: 'home', label: 'Dashboard', icon: 'home' },
     { id: 'colleges', label: 'Colleges', icon: 'building', count: tenants.length },
-    { id: 'features', label: 'Feature access', icon: 'shield' },
+    { id: 'features', label: 'Features', icon: 'shield' },
     { id: 'banners', label: 'Banners', icon: 'file' },
     { id: 'accounts', label: 'Main accounts', icon: 'users' },
     { id: 'billing', label: 'Billing', icon: 'file' }
   ];
-  const founderMobileItems = founderNavItems.map((item) => ({
-    ...item,
-    label: item.id === 'features' ? 'Features' : item.id === 'accounts' ? 'Accounts' : item.id === 'banners' ? 'Banners' : item.id === 'billing' ? 'Billing' : item.id === 'colleges' ? 'Colleges' : 'Home'
-  }));
+  const founderMobileItems = founderNavItems;
   const pageTitles = {
-    home: 'Platform overview',
     colleges: 'Colleges',
-    features: 'Feature access',
-    accounts: 'Main account access',
-    banners: 'College-wide banners',
+    features: 'Features',
+    accounts: 'Main accounts',
+    banners: 'Banners',
     billing: 'Billing'
   };
   const activeTenant = tenants.find((tenant) => tenant.college_id === selectedCollegeId) || tenants[0] || null;
-  const renderTenantFeatures = (tenant) => (
-    <div className="ptm-feature-list">
-      {TENANT_MODULES.map(([moduleName, label, available = true]) => (
-        <div className="ptm-feature-row" key={moduleName}>
-          <span><strong>{label}</strong>{!available && <small>Coming soon</small>}</span>
-          <Toggle
-            label={`${label} for ${tenant.college_name}`}
-            checked={available && Boolean(tenant.modules?.[moduleName])}
-            disabled={!available || Boolean(moduleSaving[tenant.college_id])}
-            onChange={(enabled) => handleModuleChange(tenant, moduleName, enabled)}
-          />
-        </div>
-      ))}
-    </div>
-  );
+  const renderTenantFeatures = (tenant, compact = false) => {
+    const items = compact ? TENANT_MODULES.slice(0, 5) : TENANT_MODULES;
+    return (
+      <div className={`ptm-feature-list${compact ? ' is-single-col' : ''}`}>
+        {items.map(([moduleName, label, available = true]) => (
+          <div className="ptm-feature-row" key={moduleName}>
+            <span><strong>{label}</strong>{!available && <small>Coming soon</small>}</span>
+            <Toggle
+              label={`${label} for ${tenant.college_name}`}
+              checked={available && Boolean(tenant.modules?.[moduleName])}
+              disabled={!available || Boolean(moduleSaving[tenant.college_id])}
+              onChange={(enabled) => handleModuleChange(tenant, moduleName, enabled)}
+            />
+          </div>
+        ))}
+      </div>
+    );
+  };
   const renderTenantSection = (section) => (
     tenantLoading ? <ListRowSkeleton count={3} /> : tenants.length === 0 ? (
       <div className="ptm-empty-state">No colleges are configured yet. Add a college to get started.</div>
@@ -478,20 +494,7 @@ export default function FounderPortal({ apiUrl, onLogout, user, tenantName = 'Vi
                 <p>{tenant.primary_domain} · @{tenant.allowed_email_domain}</p>
               </div>
             </header>
-            {section === 'colleges' && (
-              <div className="ptm-tenant-actions">
-                <StatusPill tone="neutral">3 main account roles</StatusPill>
-                <Button
-                  variant="outline"
-                  type="button"
-                  disabled={Boolean(provisioningCollege)}
-                  onClick={() => provisionMissingAccounts(tenant)}
-                >
-                  {provisioningCollege === tenant.college_id ? 'Provisioning…' : 'Provision missing accounts'}
-                </Button>
-              </div>
-            )}
-            {section === 'features' && renderTenantFeatures(tenant)}
+            {section === 'features' && renderTenantFeatures(tenant, false)}
             {section === 'accounts' && <StaffAccountAccess apiUrl={apiUrl} user={user} collegeId={tenant.college_id} />}
             {section === 'banners' && <CollegeAdManager apiUrl={apiUrl} collegeId={tenant.college_id} />}
           </article>
@@ -503,12 +506,12 @@ export default function FounderPortal({ apiUrl, onLogout, user, tenantName = 'Vi
   return (
     <div className="ptm-founder-layout">
       <Sidebar
-        title="Platform admin"
-        brand={{ name: tenantName, initials: 'VO' }}
+        title="Founder console"
+        brand={{ name: tenantName === 'Vidyut OS' ? 'HMS Enterprise' : tenantName, initials: 'H' }}
         items={founderNavItems}
         active={page}
         onChange={setPage}
-        className="ptm-founder-sidebar"
+        className="ptm-founder-sidebar v-fn-sidebar"
       />
       <main className="ptm-founder-content">
         {msg && <div className="ptm-toast" onClick={() => setMsg(null)}>{msg}</div>}
@@ -535,10 +538,10 @@ export default function FounderPortal({ apiUrl, onLogout, user, tenantName = 'Vi
             {page !== 'colleges' && <span className="ptm-dashboard-kicker">FOUNDER CONSOLE</span>}
             <h1>{pageTitles[page]}</h1>
             <p>{page === 'colleges'
-              ? 'Create a college and provision its Dean, onboarding desk, and Beacon Manager.'
+              ? 'Create a college and it gets a Dean, an onboarding desk and a beacon manager.'
               : page === 'billing'
                 ? 'Review Razorpay subscription and invoice status for each college.'
-              : 'Provision colleges, control services, and manage primary accounts.'}</p>
+                : 'Provision colleges, control services, and manage primary accounts.'}</p>
           </div>
           <div className="ptm-founder-header-actions">
             {page === 'colleges' && <Button type="button" onClick={() => setShowCreateCollege(true)}><Icon name="building" /> Add college</Button>}
@@ -546,80 +549,75 @@ export default function FounderPortal({ apiUrl, onLogout, user, tenantName = 'Vi
           </div>
         </header>
 
-        {page === 'home' && (
-          <div className="ptm-founder-dashboard">
-            <div className="ptm-founder-stats">
-              <StatTile label="Configured colleges" value={tenants.length} detail="College portals" />
-              <StatTile label="Enabled services" value={enabledFeatures} detail="Across all colleges" />
-              <StatTile label="Main account roles" value="3" detail="Dean · Onboarding · Beacon manager" />
-            </div>
-            <section className="ptm-founder-hero">
-              <span className="ptm-dashboard-kicker">VIDYUT OS PLATFORM</span>
-              <h2>Manage every college from one console.</h2>
-              <p>Set up college portals, choose enabled services, and manage college-level access from a single place.</p>
-              <Button type="button" onClick={() => setPage('colleges')}><Icon name="building" /> Add or manage colleges</Button>
-            </section>
-            <section className="ptm-card">
-              <div className="ptm-row-between">
-                <div><div className="ptm-section-title">Configured colleges</div><p className="ptm-list-sub">Recent colleges on the platform.</p></div>
-                <button className="ptm-text-action" onClick={() => setPage('colleges')}>View all <Icon name="arrow" size={16} /></button>
-              </div>
-              {tenantLoading ? <ListRowSkeleton count={3} /> : tenants.slice(0, 4).map((tenant) => (
-                <div className="ptm-tenant-summary-row" key={tenant.college_id}>
-                  <span className="ptm-tenant-mark">{tenant.college_name?.split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase() || 'CL'}</span>
-                  <span><strong>{tenant.college_name}</strong><small>{tenant.primary_domain}</small></span>
-                  <StatusPill tone="success">{Object.values(tenant.modules || {}).filter(Boolean).length} services</StatusPill>
-                </div>
-              ))}
-              {!tenantLoading && !tenants.length && <p className="ptm-empty-state">No colleges are configured yet.</p>}
-            </section>
-          </div>
-        )}
-
         {page === 'colleges' && (
           <div className="ptm-founder-college-page">
             <div className="ptm-founder-stats ptm-founder-college-stats">
-              <StatTile label="Colleges" value={tenants.length} detail="Configured portals" />
-              <StatTile label="Students" value={tenants.reduce((total, tenant) => total + Number(tenant.student_count || 0), 0).toLocaleString('en-IN')} detail="Across all college portals" />
-              <StatTile label="Enabled services" value={enabledFeatures} detail="Across all colleges" />
-              <StatTile label="Main accounts" value={tenants.reduce((total, tenant) => total + Number(tenant.main_account_count || 0), 0)} detail="Dean · Onboarding · Beacon" />
+              <StatTile
+                label="Colleges"
+                value={<span className="v-tabular">{tenants.length}</span>}
+                detail={`${onboardingCollegesCount} onboarding`}
+              />
+              <StatTile
+                label="Students"
+                value={<span className="v-tabular">{totalStudentsCount.toLocaleString('en-IN')}</span>}
+                detail="Across all colleges"
+              />
+              <StatTile
+                label="Attendance today"
+                value={<span className="v-tabular">{attendanceTodayDisplay}</span>}
+                detail={attendancePercentages.length ? 'Across active colleges' : `${enabledFeatures} features enabled`}
+                tone="success"
+              />
+              <StatTile
+                label="Open password resets"
+                value={<span className="v-tabular">{hasResetCounts ? openResetsFromTenants : totalMainAccountsCount}</span>}
+                detail={hasResetCounts ? 'Main accounts only' : 'Main accounts'}
+                tone={hasResetCounts && openResetsFromTenants > 0 ? 'warning' : 'default'}
+              />
             </div>
             <div className="ptm-founder-college-layout">
               <section className="ptm-card ptm-founder-college-list">
-                <div className="ptm-row-between">
-                  <div><div className="ptm-section-title">Your colleges</div><p className="ptm-list-sub">Select a college to manage enabled services.</p></div>
+                <div className="ptm-row-between" style={{ marginBottom: 8 }}>
+                  <div><div className="ptm-section-title">Your colleges</div></div>
                 </div>
-                {tenantLoading ? <ListRowSkeleton count={3} /> : tenants.map((tenant) => (
-                  <div className={`ptm-founder-college-row${activeTenant?.college_id === tenant.college_id ? ' is-selected' : ''}`} key={tenant.college_id}>
-                    <button type="button" className="ptm-founder-college-select" onClick={() => setSelectedCollegeId(tenant.college_id)}>
-                      <span className="ptm-tenant-mark">{tenant.college_name?.split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase() || 'CL'}</span>
-                      <span><strong>{tenant.college_name}</strong><small>{Object.values(tenant.modules || {}).filter(Boolean).length} services enabled</small></span>
-                      <StatusPill tone={tenant.enabled ? 'success' : 'warning'}>{tenant.enabled ? 'Live' : 'Onboarding'}</StatusPill>
-                    </button>
-                    <div className="ptm-founder-college-row-actions">
-                      <Button variant="outline" type="button" onClick={() => setPage('accounts')}>Manage</Button>
-                      <Button
-                        variant="outline"
-                        type="button"
-                        disabled={Boolean(provisioningCollege)}
-                        onClick={() => provisionMissingAccounts(tenant)}
-                      >
-                        {provisioningCollege === tenant.college_id ? 'Provisioning…' : 'Provision'}
-                      </Button>
+                {tenantLoading ? <ListRowSkeleton count={3} /> : tenants.map((tenant) => {
+                  const featureNames = [
+                    tenant.modules?.class_attendance && 'Class',
+                    tenant.modules?.hostel_attendance && 'hostel attendance'
+                  ].filter(Boolean).join(' and ');
+                  const subtitle = `${Number(tenant.student_count || 0).toLocaleString('en-IN')} students · ${featureNames || `${Object.values(tenant.modules || {}).filter(Boolean).length} services enabled`}`;
+                  return (
+                    <div className={`ptm-founder-college-row${activeTenant?.college_id === tenant.college_id ? ' is-selected' : ''}`} key={tenant.college_id}>
+                      <button type="button" className="ptm-founder-college-select" onClick={() => setSelectedCollegeId(tenant.college_id)}>
+                        <span className="ptm-tenant-mark">{tenant.college_name?.split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase() || 'CL'}</span>
+                        <span><strong>{tenant.college_name}</strong><small className="v-tabular">{subtitle}</small></span>
+                        <StatusPill tone={tenant.enabled ? 'success' : 'warning'}>{tenant.enabled ? 'Live' : 'Onboarding'}</StatusPill>
+                      </button>
+                      <div className="ptm-founder-college-row-actions">
+                        <Button variant="outline" type="button" onClick={() => setPage('accounts')}>Manage</Button>
+                        <Button
+                          variant="outline"
+                          type="button"
+                          disabled={Boolean(provisioningCollege)}
+                          onClick={() => provisionMissingAccounts(tenant)}
+                        >
+                          {provisioningCollege === tenant.college_id ? 'Provisioning…' : 'Provision'}
+                        </Button>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
                 {!tenantLoading && !tenants.length && <p className="ptm-empty-state">No colleges are configured yet.</p>}
               </section>
               <aside className="ptm-founder-college-side">
                 <section className="ptm-card ptm-founder-feature-card">
-                  <div className="ptm-section-title">{activeTenant?.college_name || 'College'} features</div>
-                  <p className="ptm-list-sub">Features enabled for this college.</p>
-                  {activeTenant ? renderTenantFeatures(activeTenant) : <p className="ptm-empty-state">Add a college to configure services.</p>}
+                  <div className="ptm-section-title" style={{ marginBottom: 4 }}>{activeTenant?.college_name || 'College'}</div>
+                  <p className="ptm-list-sub" style={{ margin: 0 }}>Features enabled for this college</p>
+                  {activeTenant ? renderTenantFeatures(activeTenant, true) : <p className="ptm-empty-state">Add a college to configure services.</p>}
                 </section>
                 <section className="ptm-founder-banner-card">
                   <span className="ptm-dashboard-kicker">SPONSORED BANNER</span>
-                  <h2>Shown on every student’s home screen at this college.</h2>
+                  <h2>Shown on every student&rsquo;s home screen at this college</h2>
                   <Button variant="outline" type="button" disabled={!activeTenant} onClick={() => setPage('banners')}>Manage banner</Button>
                 </section>
               </aside>

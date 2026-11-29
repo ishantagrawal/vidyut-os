@@ -1207,6 +1207,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                   hostels={hostelConfig}
                   initialPasses={leavePasses}
                   onPassesChange={(next) => updateLeavePasses(next, true)}
+                  onMessageWarden={() => setPage(showGrievances ? 'new_complaint' : 'profile')}
                 />
               </Suspense>
             )}

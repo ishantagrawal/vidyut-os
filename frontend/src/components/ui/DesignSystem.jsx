@@ -125,6 +125,7 @@ export function TabBar({ items, active, onChange, className = '' }) {
           key={item.id}
           type="button"
           className={`v-tab${active === item.id ? ' is-active' : ''}`}
+          aria-label={item.label}
           aria-current={active === item.id ? 'page' : undefined}
           onClick={() => onChange(item.id)}
         >

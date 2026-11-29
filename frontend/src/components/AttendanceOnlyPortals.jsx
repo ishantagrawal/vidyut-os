@@ -392,48 +392,193 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
     }
   };
 
+  /* ── derive a smooth ring progress per phase ── */
+  const ringProgress = busy
+    ? 0.75                       // indeterminate pulse feel
+    : phase === 'passkey'
+      ? 1.0                      // face done → full ring
+      : cameraReady
+        ? 0.33                   // camera live → 1/3 filled
+        : 0.0;
+
+  /* SVG ring maths */
+  const R = 108;                 // radius inside the 240 px viewfinder
+  const C = 2 * Math.PI * R;    // circumference ≈ 678.6
+
   return (
     <div className="av-checkin-screen">
+      {/* ── top bar ── */}
       <header className="av-checkin-header">
         <button type="button" className="av-checkin-back" onClick={onClose} aria-label="Back to attendance">
-          <Icon name="arrow" />
+          <Icon name="arrow" size={20} />
         </button>
-        <div>
-          <p>{session.scope === 'CLASS' ? session.course_title || session.course_code : 'Hostel roll call'}</p>
-          <span>{session.beacon?.name || session.wing_name || session.class_group || 'Campus beacon'}</span>
-        </div>
+        <span className="av-checkin-title-bar">Mark attendance</span>
       </header>
-      <main className="av-checkin-stage">
-        <span className="av-live-badge"><i /> {session.course_code || session.wing_name} · {session.beacon?.name || 'Room beacon'}</span>
+
+      {/* ── session pill ── */}
+      <div className="av-live-badge">
+        <i className="av-live-dot" />
+        <span>
+          {session.course_code || session.wing_name}
+          {(session.beacon?.name || session.class_group) && ' · '}
+          {session.beacon?.name || session.class_group || ''}
+        </span>
+      </div>
+
+      {/* ── camera viewfinder with progress ring ── */}
+      <div className="av-viewfinder-wrap">
+        {/* SVG progress ring rendered on top of the circular camera crop */}
+        <svg
+          className="av-ring-svg"
+          viewBox="0 0 240 240"
+          aria-hidden="true"
+        >
+          {/* faint track */}
+          <circle
+            cx="120" cy="120" r={R}
+            fill="none"
+            stroke="rgba(255,255,255,0.12)"
+            strokeWidth="3"
+          />
+          {/* coloured progress arc */}
+          <circle
+            className={`av-ring-arc${busy ? ' is-spinning' : ''}`}
+            cx="120" cy="120" r={R}
+            fill="none"
+            stroke={phase === 'passkey' && !busy ? '#34d399' : '#6366f1'}
+            strokeWidth="3"
+            strokeLinecap="round"
+            strokeDasharray={C}
+            strokeDashoffset={C * (1 - ringProgress)}
+            style={{ transition: 'stroke-dashoffset 0.6s cubic-bezier(.4,0,.2,1), stroke 0.4s' }}
+          />
+        </svg>
+
+        {/* circular camera crop */}
         <div className={`av-checkin-camera${cameraReady ? ' is-ready' : ''}`}>
-          <video ref={videoRef} autoPlay playsInline muted />
-          <span className="av-face-guide" aria-hidden="true"><i /><i /></span>
+          <video ref={videoRef} autoPlay playsInline muted data-testid="av-camera-video" />
+          {/* oval face guide overlay */}
+          <div className="av-face-oval" aria-hidden="true">
+            <svg viewBox="0 0 160 200" fill="none">
+              <ellipse
+                cx="80" cy="100" rx="58" ry="76"
+                stroke="rgba(255,255,255,0.45)"
+                strokeWidth="1.5"
+                strokeDasharray="6 5"
+              />
+            </svg>
+          </div>
+          {/* subtle corner brackets */}
+          <span className="av-corner av-corner--tl" aria-hidden="true" />
+          <span className="av-corner av-corner--tr" aria-hidden="true" />
+          <span className="av-corner av-corner--bl" aria-hidden="true" />
+          <span className="av-corner av-corner--br" aria-hidden="true" />
         </div>
-        <h1 id="av-checkin-title">Verify your face</h1>
-        <p>Center your face in the oval and blink both eyes when prompted.</p>
-      </main>
-      <section className="av-checkin-panel" role="dialog" aria-modal="true" aria-labelledby="av-checkin-title" {...dismissProps}>
-        <div className="av-checkin-status">
-          <span className={`av-checkin-status-icon${cameraReady ? ' is-good' : ''}`}>{cameraReady ? <Icon name="check" size={16} /> : null}</span>
-          <div><strong>Device verification</strong><small>{cameraReady ? 'Camera is ready for secure verification' : 'Starting secure camera check'}</small></div>
+      </div>
+
+      {/* ── instruction text ── */}
+      <div className="av-checkin-hint">
+        <h1 id="av-checkin-title">
+          {busy
+            ? (phase === 'passkey' ? 'Confirm your passkey' : 'Scanning…')
+            : phase === 'passkey'
+              ? 'Face verified ✓'
+              : cameraReady
+                ? 'Blink once to verify'
+                : 'Starting camera…'}
+        </h1>
+        <p>
+          {busy
+            ? (faceStatus || 'Please wait…')
+            : phase === 'passkey'
+              ? 'Tap the button below to approve with your device passkey.'
+              : 'Hold your phone at eye level and keep your face in the oval.'}
+        </p>
+      </div>
+
+      {/* ── bottom verification card ── */}
+      <section
+        className="av-checkin-panel"
+        role="region"
+        aria-labelledby="av-checkin-title"
+        {...dismissProps}
+      >
+        {/* drag handle */}
+        <div className="av-panel-handle" aria-hidden="true" />
+
+        {/* step rows */}
+        <div className="av-step-row">
+          <span className={`av-step-icon${cameraReady ? ' is-done' : ''}`} aria-hidden="true">
+            {cameraReady ? <Icon name="check" size={14} /> : <span className="av-step-spinner" />}
+          </span>
+          <div>
+            <strong>Device verified</strong>
+            <small>{cameraReady ? 'This phone is linked to your account' : 'Starting secure camera check'}</small>
+          </div>
         </div>
-        <div className="av-checkin-status">
-          {isIos
-            ? <><span className="av-checkin-status-icon is-good"><Icon name="check" size={16} /></span><div><strong>Online iPhone check-in</strong><small>The server issues a short-lived token after passkey and face verification.</small></div></>
-            : <><span className="av-checkin-status-icon is-good"><Icon name="check" size={16} /></span><div><strong>Online Android check-in</strong><small>The server verifies your passkey and face before BLE proof broadcasting.</small></div></>}
+
+        <div className="av-step-row">
+          <span className="av-step-icon is-done" aria-hidden="true">
+            <Icon name="check" size={14} />
+          </span>
+          <div>
+            <strong>{isIos ? 'iPhone online check-in' : 'In ' + (session.beacon?.name || session.class_group || 'Class')}</strong>
+            <small>
+              {isIos
+                ? 'Token issued after passkey verification'
+                : 'Class beacon found nearby'}
+            </small>
+          </div>
+          <span className="av-beacon-bars" aria-hidden="true">
+            <span style={{ height: 8 }} />
+            <span style={{ height: 13 }} />
+            <span style={{ height: 18 }} />
+            <span style={{ height: 24, opacity: 0.4 }} />
+          </span>
         </div>
-        <div className="av-checkin-status">
-          <span className={`av-checkin-status-icon${busy ? ' is-checking' : ''}`} />
-          <div><strong>{phase === 'passkey' ? 'Passkey and attendance' : 'Face check'}</strong><small>{faceStatus || (cameraReady ? 'Ready to verify your presence' : 'Waiting for camera')}</small></div>
+
+        <div className="av-step-row">
+          <span className={`av-step-icon${phase === 'passkey' ? ' is-done' : busy ? ' is-active' : ''}`} aria-hidden="true">
+            {phase === 'passkey'
+              ? <Icon name="check" size={14} />
+              : busy
+                ? <span className="av-step-spinner" />
+                : null}
+          </span>
+          <div>
+            <strong>{phase === 'passkey' ? 'Face verified' : 'Face check'}</strong>
+            <small>{faceStatus || (phase === 'passkey' ? 'Blink confirmed' : 'Looking for a blink')}</small>
+          </div>
         </div>
-        {error && <p className="av-error">{error}</p>}
-        <p className="av-checkin-manual"><Icon name="file" size={17} /> Phone issue? Ask your faculty or Warden to mark you manually.</p>
+
+        {error && <p className="av-error" role="alert">{error}</p>}
+
+        {/* CTA button */}
         {phase === 'face'
-          ? <button className="av-primary" disabled={busy || !cameraReady} onClick={prepareCheckIn}>{busy ? 'Checking face…' : 'Check face and liveness'}</button>
-          : <button className="av-primary" disabled={busy} onClick={confirmPasskey}>{busy ? 'Confirming attendance…' : 'Confirm passkey and broadcast attendance'}</button>}
-        <p className="av-footnote">{isIos
-          ? 'The aligned live face crop is sent for server-side 1:1 verification; the server then issues a one-time BLE token.'
-          : 'The aligned live face crop is sent securely for 1:1 verification and discarded after processing.'}</p>
+          ? (
+            <button
+              className="av-checkin-cta"
+              disabled={busy || !cameraReady}
+              onClick={prepareCheckIn}
+              data-testid="av-checkin-face-btn"
+            >
+              {busy ? 'Scanning…' : 'Begin face check'}
+            </button>
+          ) : (
+            <button
+              className="av-checkin-cta is-passkey"
+              disabled={busy}
+              onClick={confirmPasskey}
+              data-testid="av-checkin-passkey-btn"
+            >
+              {busy ? 'Confirming…' : 'Confirm passkey'}
+            </button>
+          )}
+
+        <p className="av-checkin-manual">
+          <Icon name="file" size={15} />
+          Phone issue? Ask your faculty or Warden to mark you manually.
+        </p>
       </section>
     </div>
   );
@@ -682,12 +827,36 @@ export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
   );
 }
 
+function formatUpdatedAgo(updatedAtMs, nowMs) {
+  if (!updatedAtMs) return 'Updated just now';
+  const diffMinutes = Math.max(0, Math.floor((nowMs - updatedAtMs) / 60000));
+  if (diffMinutes < 1) return 'Updated just now';
+  if (diffMinutes === 1) return 'Updated 1 minute ago';
+  return `Updated ${diffMinutes} minutes ago`;
+}
+
+function subjectAllowance(present, total) {
+  const safeTotal = Number(total || 0);
+  const safePresent = Number(present || 0);
+  if (safeTotal <= 0) {
+    return { safe: true, pct: 100, label: 'No classes yet' };
+  }
+  const pct = Math.round((safePresent / safeTotal) * 100);
+  if (safePresent / safeTotal >= 0.75) {
+    const canMiss = Math.max(0, Math.floor(safePresent / 0.75 - safeTotal));
+    return { safe: true, pct, label: `Can miss ${canMiss}` };
+  }
+  const attendNext = Math.max(1, Math.ceil((0.75 * safeTotal - safePresent) / 0.25));
+  return { safe: false, pct, label: `Attend next ${attendNext}` };
+}
+
 export function StudentAttendance({ apiUrl, modules, user, onHome }) {
   const [tab, setTab] = useState(modules?.class_attendance ? 'class' : 'hostel');
   const [summary, setSummary] = useState([]);
   const [hostel, setHostel] = useState(null);
   const [openSessions, setOpenSessions] = useState([]);
   const [deviceStatus, setDeviceStatus] = useState(null);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState(() => Date.now());
   const [now, setNow] = useState(() => Date.now());
   const [selected, setSelected] = useState(null);
   const [checkIn, setCheckIn] = useState(null);
@@ -710,6 +879,7 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
         requests.push(requestJson(apiUrl, '/student/open-sessions').then(setOpenSessions));
       }
       await Promise.all(requests);
+      setLastUpdatedAt(Date.now());
       setError('');
     } catch (loadError) {
       setError(extractErrorMessage(loadError, 'Could not load attendance.'));
@@ -749,17 +919,49 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
     }
   };
 
+  const totalPresent = summary.reduce((sum, item) => sum + Number(item.present_count || 0), 0);
+  const totalHeld = summary.reduce((sum, item) => sum + Number(item.total_sessions || 0), 0);
+  const overallPct = totalHeld ? Math.round((totalPresent / totalHeld) * 100) : 0;
+  const subjectsWithSessions = summary.filter((item) => Number(item.total_sessions || 0) > 0);
+  const safeSubjectsCount = summary.filter((item) => subjectAllowance(item.present_count, item.total_sessions).safe).length;
+  const attentionCount = subjectsWithSessions.filter((item) => !subjectAllowance(item.present_count, item.total_sessions).safe).length;
+
+  const heroR = 46;
+  const heroC = 2 * Math.PI * heroR;
+  const heroDashOffset = heroC * (1 - Math.max(0, Math.min(100, overallPct)) / 100);
+
   return (
-    <AttendanceShell title="Your attendance" tabs={availableTabs} tab={tab} setTab={setTab} error={error} message={message} setMessage={setMessage} onHome={onHome}>
-      <section className="av-panel">
-        <div className="av-row-between">
-          <div><h2>Daily personal report</h2><p className="av-subtitle">Download only your own attendance for a selected day.</p></div>
-          <form className="av-inline-form" onSubmit={downloadPersonalReport}>
-            <label>Date<input type="date" required value={reportDate} onChange={(event) => setReportDate(event.target.value)} /></label>
-            <button className="av-secondary">Download PDF</button>
-          </form>
+    <div className="av-root av-student-overview">
+      <header className="av-st-header">
+        <div className="av-st-header-left">
+          {onHome && (
+            <button type="button" className="av-st-back-btn" onClick={onHome} aria-label="← Home">
+              ← Home
+            </button>
+          )}
+          <div>
+            <p className="av-st-kicker">
+              {user?.year ? `Year ${user.year}` : 'Semester'}
+              {user?.department ? ` · ${user.department}` : ''}
+            </p>
+            <h1 aria-label="Your attendance">Attendance</h1>
+          </div>
         </div>
-      </section>
+        <span className="av-min-pill">College minimum 75%</span>
+      </header>
+
+      {availableTabs.length > 1 && (
+        <nav className="av-tabs av-st-tabs" aria-label="Attendance sections">
+          {availableTabs.map((item) => (
+            <button key={item.id} className={tab === item.id ? 'is-active' : ''} onClick={() => setTab(item.id)}>
+              {item.label}
+            </button>
+          ))}
+        </nav>
+      )}
+      {error && <p className="av-error">{error}</p>}
+      {message && <button className="av-message" onClick={() => setMessage('')}>{message} ×</button>}
+
       {tab === 'class' ? (
         <>
           {deviceStatus && !deviceStatus.device_locked && (
@@ -771,23 +973,109 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
               {enrollmentSeconds > 0 && <button className="av-primary" onClick={() => setEnrolling(true)}>Enroll this device</button>}
             </div>
           )}
+
           {activeSessions.map((session) => (
             <div className="av-live-banner" key={session.id}>
               <span><i /> Live class · {session.course_code}{session.class_group ? ` · ${session.class_group}` : ''}{session.faculty_name ? ` · ${session.faculty_name}` : ''}</span>
               <button onClick={() => setCheckIn(session)}>Mark Present</button>
             </div>
           ))}
-          <div className="av-card-grid">
-            {summary.map((course) => (
-              <button className="av-course-card" key={course.summary_id || course.course_id} onClick={() => setSelected(course)}>
-                <span className="av-kicker">{course.course_code}</span>
-                <strong>{course.course_title}</strong>
-                <span className="av-subtitle">{course.faculty_name} · {course.department} · Year {course.year} · Division {course.division}</span>
-                <span className={`av-percent ${course.percentage < 75 ? 'is-low' : ''}`}>{course.percentage}%</span>
-                <span className="av-card-foot">{course.present_count} / {course.total_sessions} present <span>View history →</span></span>
-              </button>
-            ))}
-            {!summary.length && <p className="av-empty">Your profile-based class attendance will appear here once your division has an attendance session.</p>}
+
+          {/* Dark Navy Hero Ring Card */}
+          <section className="av-st-hero-card" aria-label="Overall class attendance">
+            <div className="av-st-ring-box">
+              <svg className="av-st-ring-svg" viewBox="0 0 120 120" aria-hidden="true">
+                <circle
+                  cx="60" cy="60" r={heroR}
+                  fill="none"
+                  stroke="#1E293B"
+                  strokeWidth="9"
+                />
+                <circle
+                  cx="60" cy="60" r={heroR}
+                  fill="none"
+                  stroke={overallPct >= 75 || !totalHeld ? '#34D399' : '#F59E0B'}
+                  strokeWidth="9"
+                  strokeLinecap="round"
+                  strokeDasharray={heroC}
+                  strokeDashoffset={heroDashOffset}
+                  transform="rotate(-90 60 60)"
+                />
+                {/* 75% threshold tick marker at 9 o'clock (270deg from top) */}
+                <line
+                  x1="6" y1="60" x2="22" y2="60"
+                  stroke="#FB923C"
+                  strokeWidth="2.5"
+                  strokeLinecap="round"
+                />
+              </svg>
+              <div className="av-st-ring-center">
+                <strong className="av-tabular">{totalHeld ? `${overallPct}%` : '—'}</strong>
+                <span>overall</span>
+              </div>
+            </div>
+            <div className="av-st-hero-copy">
+              <h2>
+                {summary.length
+                  ? `Safe in ${safeSubjectsCount} of ${summary.length} subject${summary.length === 1 ? '' : 's'}`
+                  : 'No attendance sessions yet'}
+              </h2>
+              {attentionCount > 0 && (
+                <span className="av-st-warn-pill">
+                  ⚠ {attentionCount} needs attention
+                </span>
+              )}
+              <p>{formatUpdatedAgo(lastUpdatedAt, now)}</p>
+            </div>
+          </section>
+
+          {/* By subject list */}
+          <div className="av-st-section-head">
+            <h2>By subject</h2>
+            <span>Classes attended / held</span>
+          </div>
+
+          <div className="av-st-subject-list">
+            {summary.map((course) => {
+              const info = subjectAllowance(course.present_count, course.total_sessions);
+              const miniR = 16;
+              const miniC = 2 * Math.PI * miniR;
+              const miniOffset = miniC * (1 - Math.max(0, Math.min(100, info.pct)) / 100);
+              return (
+                <button
+                  type="button"
+                  className={`av-st-subject-card${info.safe ? '' : ' is-alert'}`}
+                  key={course.summary_id || course.course_id}
+                  onClick={() => setSelected(course)}
+                >
+                  <svg className="av-st-mini-ring" viewBox="0 0 42 42" aria-hidden="true">
+                    <circle cx="21" cy="21" r={miniR} fill="none" stroke="#E2E8F0" strokeWidth="4" />
+                    <circle
+                      cx="21" cy="21" r={miniR}
+                      fill="none"
+                      stroke={info.safe ? '#047857' : '#B45309'}
+                      strokeWidth="4"
+                      strokeLinecap="round"
+                      strokeDasharray={miniC}
+                      strokeDashoffset={miniOffset}
+                      transform="rotate(-90 21 21)"
+                    />
+                  </svg>
+                  <div className="av-st-subject-copy">
+                    <strong>{course.course_title || course.course_code}</strong>
+                    <small className="av-tabular">
+                      {course.present_count} / {course.total_sessions}
+                    </small>
+                  </div>
+                  <span className={`av-st-allowance-pill${info.safe ? ' is-safe' : ' is-warn'}`}>
+                    {info.label}
+                  </span>
+                </button>
+              );
+            })}
+            {!summary.length && (
+              <p className="av-empty">Your profile-based class attendance will appear here once your division has an attendance session.</p>
+            )}
           </div>
         </>
       ) : (
@@ -815,6 +1103,17 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
           </section>
         </>
       )}
+
+      <section className="av-panel av-st-report-panel">
+        <div className="av-row-between">
+          <div><h2>Daily personal report</h2><p className="av-subtitle">Download only your own attendance for a selected day.</p></div>
+          <form className="av-inline-form" onSubmit={downloadPersonalReport}>
+            <label>Date<input type="date" required value={reportDate} onChange={(event) => setReportDate(event.target.value)} /></label>
+            <button className="av-secondary">Download PDF</button>
+          </form>
+        </div>
+      </section>
+
       {selected && (
         <AttendanceHistorySheet course={selected} onClose={() => setSelected(null)} />
       )}
@@ -826,7 +1125,7 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
         void refresh();
       }} />}
       {enrolling && <DeviceEnrollment apiUrl={apiUrl} onClose={() => setEnrolling(false)} onComplete={() => { setEnrolling(false); setMessage('This device is now approved.'); void refresh(); }} />}
-    </AttendanceShell>
+    </div>
   );
 }
 
@@ -1366,104 +1665,219 @@ function FacultyAttendance({ apiUrl }) {
         </form>
         <div className="av-list">{courses.map((course) => <div className="av-list-row" key={course.id}><strong>{course.code}</strong><span>{course.title}</span></div>)}</div>
       </section>}
-      {tab === 'session' && <section className={`av-panel${sessions.length ? ' av-live-container' : ''}`}>
-        {sessions.length ? (
-          <div className="av-live-session-stage">
-            <div className="av-row-between">
-              <div><h2>Attendance is live</h2><p className="av-subtitle">Monitor check-ins and record attendance manually when needed.</p></div>
-              <StatusPill tone="live"><span className="av-live-dot" /> LIVE</StatusPill>
+      {tab === 'session' && (
+        sessions.length ? (
+          <section className="av-live-container">
+            <div className="av-live-session-stage">
+              <p className="av-sr-live-hint">Attendance is live</p>
+              <SessionCards apiUrl={apiUrl} sessions={sessions} onClose={close} onOverride={override} />
             </div>
-            <SessionCards apiUrl={apiUrl} sessions={sessions} onClose={close} onOverride={override} />
-          </div>
+          </section>
         ) : (
-          <>
-        <h2>Start classroom attendance</h2>
-        <form className="av-form-grid" onSubmit={start}>
-          <label>Class or division
-            <input
-              type="search"
-              value={classSearch}
-              onChange={(event) => setClassSearch(event.target.value)}
-              placeholder="Search department, year, or division"
-              aria-label="Search classes by department, year, or division"
-            />
-            <select
-              required
-              aria-label="Class or division"
-              value={activeGroup}
-              onChange={(event) => setActiveGroup(event.target.value)}
-            >
-              <option value="">Choose a class or division</option>
-              {selectedClassIsHidden && (
-                <option value={activeGroup}>Selected: {classGroupLabel(selectedClassGroup)}</option>
-              )}
-              {matchingClassGroups.map((group) => {
-                const key = classGroupKey(group);
-                return <option key={key} value={key}>{classGroupLabel(group)}</option>;
-              })}
-            </select>
-            {classSearch && !matchingClassGroups.length && <small className="av-subtitle">No classes match this search.</small>}
-            {selectedClassGroup && <small className="av-subtitle">{selectedClassGroup.student_count} students in the selected class</small>}
-          </label>
-          <label>Subject label (optional)
-            <select value={activeCourse} onChange={(event) => setActiveCourse(event.target.value)}>
-              <option value="">No subject label</option>
-              {courses.map((course) => <option key={course.id} value={course.id}>{course.code} · {course.title}</option>)}
-            </select>
-          </label>
-          <fieldset className="av-choice-field av-beacon-choice">
-            <legend>Choose one or more classroom beacons</legend>
+          <form className="av-start-form" onSubmit={start} noValidate>
+            {/* ── Step 1 · Where is the class? ── */}
+            <div className="av-setup-step">
+              <span className="av-step-num">1</span>
+              <span className="av-step-label">Where is the class?</span>
+            </div>
             {activeBeacons.length ? (
-              <div className="av-beacon-grid">
-                {activeBeacons.map((beacon) => (
-                  <button
-                    type="button"
-                    key={beacon.id}
-                    className={`av-beacon-option${selectedBeaconIds.includes(beacon.id) ? ' is-selected' : ''}`}
-                    aria-pressed={selectedBeaconIds.includes(beacon.id)}
-                    onClick={() => setSelectedBeaconIds((current) => current.includes(beacon.id)
-                      ? current.filter((id) => id !== beacon.id)
-                      : [...current, beacon.id])}
-                  >
-                    <span className="av-beacon-icon"><Icon name="map" /></span>
-                    <span className="av-beacon-copy"><strong>{beacon.name}</strong><small>Classroom beacon</small></span>
-                    <StatusPill tone={selectedBeaconIds.includes(beacon.id) ? 'success' : 'neutral'}>
-                      {selectedBeaconIds.includes(beacon.id) ? 'Selected' : 'Available'}
-                    </StatusPill>
-                  </button>
-                ))}
+              <div className="av-room-list" role="group" aria-label="Choose one or more classroom beacons">
+                {activeBeacons.map((beacon) => {
+                  const sel = selectedBeaconIds.includes(beacon.id);
+                  return (
+                    <button
+                      type="button"
+                      key={beacon.id}
+                      className={`av-room-card${sel ? ' is-selected' : ''}`}
+                      aria-pressed={sel}
+                      onClick={() => setSelectedBeaconIds((current) => current.includes(beacon.id)
+                        ? current.filter((id) => id !== beacon.id)
+                        : [...current, beacon.id])}
+                    >
+                      <span className="av-room-radio" aria-hidden="true">
+                        <span className="av-room-radio-icon"><Icon name="attendance" size={15} /></span>
+                      </span>
+                      <span className="av-room-info">
+                        <strong>{beacon.name}</strong>
+                        <small>Classroom beacon · provisioned</small>
+                      </span>
+                      {sel && (
+                        <span className="av-room-check" aria-hidden="true">
+                          <Icon name="check" size={14} />
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             ) : (
-              <p className="av-empty">
+              <p className="av-empty av-room-empty">
                 {beacons.length
-                  ? 'Classroom beacons are registered, but none are both active and provisioned. Ask a Dean or Beacon Manager to activate and provision one.'
-                  : 'No classroom beacons are registered for this college. A Dean or Beacon Manager needs to add and provision one.'}
+                  ? 'Beacons are registered but none are active and provisioned yet.'
+                  : 'No classroom beacons registered. A Dean or Beacon Manager needs to add one.'}
               </p>
             )}
-          </fieldset>
-          <label>Attendance window
-            <select value={duration} onChange={(event) => setDuration(event.target.value)}>
-              <option value="2">2 minutes</option><option value="3">3 minutes</option><option value="5">5 minutes</option><option value="manual">Stop manually</option>
-            </select>
-          </label>
-          <Button className="av-start-button" type="submit" disabled={!activeGroup || !selectedBeaconIds.length}>
-            <Icon name="attendance" /> Start attendance
-          </Button>
-        </form>
-        {!classGroups.length && <p className="av-empty">Assign department, academic year, and division to student profiles in Student Onboarding before starting attendance.</p>}
-          </>
-        )}
-      </section>}
+
+            {/* ── Step 2 · Which students? ── */}
+            <div className="av-setup-step">
+              <span className="av-step-num">2</span>
+              <span className="av-step-label">Which students?</span>
+            </div>
+
+            {/* search input */}
+            <div className="av-division-search-wrap">
+              <Icon name="search" size={16} className="av-division-search-icon" />
+              <input
+                className="av-division-search"
+                type="search"
+                value={classSearch}
+                onChange={(event) => setClassSearch(event.target.value)}
+                placeholder="Search department, year, or division…"
+                aria-label="Search classes by department, year, or division"
+              />
+            </div>
+
+            {/* chip grid */}
+            {matchingClassGroups.length > 0 ? (
+              <div className="av-division-chips" role="group" aria-label="Quick division selector">
+                {selectedClassIsHidden && (
+                  <button
+                    type="button"
+                    aria-pressed
+                    className="av-division-chip is-active"
+                    onClick={() => {/* keep selected */}}
+                  >
+                    {classGroupLabel(selectedClassGroup)}
+                  </button>
+                )}
+                {matchingClassGroups.map((group) => {
+                  const key = classGroupKey(group);
+                  const active = activeGroup === key;
+                  return (
+                    <button
+                      type="button"
+                      key={key}
+                      aria-pressed={active}
+                      className={`av-division-chip${active ? ' is-active' : ''}`}
+                      onClick={() => setActiveGroup(key)}
+                    >
+                      {group.department}-{group.division}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : classSearch ? (
+              <p className="av-empty" style={{ marginTop: 8 }}>No classes match &ldquo;{classSearch}&rdquo;.</p>
+            ) : null}
+
+            {/* visible styled native select preserved for accessibility & Playwright */}
+            <label className="av-meta-label av-division-select-wrap">
+              <span>Class or division</span>
+              <select
+                required
+                aria-label="Class or division"
+                value={activeGroup}
+                onChange={(event) => setActiveGroup(event.target.value)}
+                className="av-division-select"
+              >
+                <option value="">Choose a class or division</option>
+                {selectedClassIsHidden && (
+                  <option value={activeGroup}>Selected: {classGroupLabel(selectedClassGroup)}</option>
+                )}
+                {matchingClassGroups.map((group) => {
+                  const key = classGroupKey(group);
+                  return <option key={key} value={key}>{classGroupLabel(group)}</option>;
+                })}
+              </select>
+            </label>
+
+            {/* roster summary pill */}
+            {selectedClassGroup && (
+              <div className="av-roster-summary">
+                <span className="av-roster-count av-tabular">{selectedClassGroup.student_count}</span>
+                <span>
+                  students in <strong>{selectedClassGroup.department}-{selectedClassGroup.division}</strong>
+                  {selectedBeaconIds.length > 0 && (
+                    <> · <span className="av-roster-ready">Room ready</span></>
+                  )}
+                </span>
+              </div>
+            )}
+
+            {!classGroups.length && (
+              <p className="av-empty" style={{ marginTop: 8 }}>
+                Assign department, year, and division to student profiles in Student Onboarding before starting attendance.
+              </p>
+            )}
+
+            {/* subject & window in a compact row */}
+            <div className="av-start-meta-row">
+              <label className="av-meta-label">
+                <span>Subject</span>
+                <select value={activeCourse} onChange={(event) => setActiveCourse(event.target.value)}>
+                  <option value="">None</option>
+                  {courses.map((course) => <option key={course.id} value={course.id}>{course.code} · {course.title}</option>)}
+                </select>
+              </label>
+              <label className="av-meta-label">
+                <span>Window</span>
+                <select value={duration} onChange={(event) => setDuration(event.target.value)}>
+                  <option value="2">2 min</option>
+                  <option value="3">3 min</option>
+                  <option value="5">5 min</option>
+                  <option value="manual">Manual stop</option>
+                </select>
+              </label>
+            </div>
+
+            {/* ── Bottom action dock ── */}
+            <div className="av-start-dock">
+              <Button
+                className="av-start-button"
+                type="submit"
+                disabled={!activeGroup || !selectedBeaconIds.length}
+              >
+                <Icon name="attendance" size={18} /> Start attendance
+              </Button>
+              <p className="av-start-hint">Students nearby will be able to mark themselves present.</p>
+            </div>
+          </form>
+        )
+      )}
       {tab === 'reports' && <DailyReportsPanel apiUrl={apiUrl} scope="CLASS" />}
     </AttendanceShell>
   );
 }
 
+function formatElapsedTimer(createdAt, nowMs) {
+  const startedMs = createdAt ? Date.parse(createdAt) : NaN;
+  const elapsedSeconds = Number.isFinite(startedMs) ? Math.max(0, Math.floor((nowMs - startedMs) / 1000)) : 0;
+  const mins = String(Math.floor(elapsedSeconds / 60)).padStart(2, '0');
+  const secs = String(elapsedSeconds % 60).padStart(2, '0');
+  return `${mins}:${secs}`;
+}
+
+function shortRollTileLabel(rollNo, fallbackIndex) {
+  const raw = String(rollNo || '').trim();
+  if (!raw) return String(fallbackIndex + 1).padStart(2, '0');
+  const trailingDigits = raw.match(/(\d{2,3})$/);
+  if (trailingDigits) return trailingDigits[1].slice(-2);
+  return raw.slice(-3);
+}
+
 function SessionCards({ apiUrl, sessions, onClose, onOverride }) {
+  const [viewMode, setViewMode] = useState('list');
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [auditRows, setAuditRows] = useState({});
   const [auditOpen, setAuditOpen] = useState({});
   const [auditLoading, setAuditLoading] = useState({});
   const [auditErrors, setAuditErrors] = useState({});
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
   const loadAudit = async (session) => {
     if (auditOpen[session.id]) {
       setAuditOpen((current) => ({ ...current, [session.id]: false }));
@@ -1483,64 +1897,175 @@ function SessionCards({ apiUrl, sessions, onClose, onOverride }) {
       setAuditLoading((current) => ({ ...current, [session.id]: false }));
     }
   };
-  return <div className="av-list">{sessions.map((session) => {
-    const students = session.students || [];
-    const presentCount = session.present_count ?? students.filter((student) => student.status === 'PRESENT').length;
-    const absentStudents = students.filter((student) => student.status !== 'PRESENT');
-    const progress = students.length ? Math.round((presentCount / students.length) * 100) : 0;
-    return (
-      <article className="av-panel av-session-card av-live-session" key={session.id}>
-        <div className="av-live-session-head">
-          <div>
-            <StatusPill tone="live"><span className="av-live-dot" /> LIVE NOW</StatusPill>
-            <p className="av-kicker">{session.scope} · {session.course_code || session.wing_name}{session.class_group ? ` · ${session.class_group}` : ''}{session.faculty_name ? ` · ${session.faculty_name}` : ''}</p>
-            <h3>{session.course_title || session.course_code || 'Class attendance'}</h3>
-          </div>
-          <div className="av-live-count"><strong>{presentCount}</strong><span> / {students.length} present</span></div>
-        </div>
-        <ProgressBar value={progress} label={`Attendance ${progress}%`} className="av-live-progress" />
-        <div className="av-live-session-meta">
-          <span><Icon name="users" size={16} /> {session.class_group || 'Selected class'}</span>
-          <span><Icon name="clock" size={16} /> Live attendance session</span>
-        </div>
-        <div className="av-roster-section">
-          <div className="av-row-between"><div><h4>Manual attendance</h4><p className="av-subtitle">For phone or battery issues, mark the student present and enter a reason. Every change is audited.</p></div><StatusPill tone="warning">{absentStudents.length} absent</StatusPill></div>
-          <div className="av-roster">
-            {absentStudents.map((item) => (
-              <div className="av-roster-row" key={`${session.id}-${item.roll_no}`}>
-                <span className="av-tabular">{item.roll_no}</span>
-                <span>{item.student_name || item.student_id || 'Not linked'}</span>
-                <StatusPill tone="warning">Absent</StatusPill>
-                {item.student_id && <button className="av-text-button" onClick={() => onOverride(session, item)}>Manual mark present</button>}
-              </div>
-            ))}
-            {!absentStudents.length && <p className="av-empty">All students are marked present.</p>}
-          </div>
-          <button type="button" className="av-secondary" onClick={() => void loadAudit(session)}>
-            {auditLoading[session.id] ? 'Loading audit…' : auditOpen[session.id] ? 'Hide audit trail' : 'View audit trail'}
-          </button>
-          {auditErrors[session.id] && <p className="av-error" role="alert">{auditErrors[session.id]}</p>}
-          {auditOpen[session.id] && (
-            <div className="av-history-list" aria-live="polite">
-              {(auditRows[session.id] || []).map((entry) => (
-                <div className="av-history-row" key={entry.id}>
-                  <span><strong>{entry.roll_no || entry.student_id}</strong> · {entry.previous_status || 'Unmarked'} → {entry.new_status}</span>
-                  <span>{entry.actor_name || entry.actor_id}</span>
-                  <small>{entry.reason} · {new Date(entry.created_at).toLocaleString()}</small>
+
+  return (
+    <div className="av-live-cards-wrap">
+      {sessions.map((session) => {
+        const students = session.students || [];
+        const presentCount = session.present_count ?? students.filter((student) => student.status === 'PRESENT').length;
+        const absentStudents = students.filter((student) => student.status !== 'PRESENT');
+        const manualCount = students.filter((student) => student.status === 'PRESENT' && student.method === 'MANUAL_OVERRIDE').length;
+        const progress = students.length ? Math.round((presentCount / students.length) * 100) : 0;
+        const timerText = formatElapsedTimer(session.created_at, nowMs);
+        const contextLabel = [
+          session.class_group || session.wing_name || session.course_code,
+          session.beacon?.name || session.course_title
+        ].filter(Boolean).join(' · ');
+
+        return (
+          <article className="av-live-session-shell" key={session.id}>
+            {viewMode === 'list' ? (
+              <>
+                <header className="av-live-navy-header">
+                  <div className="av-live-navy-top">
+                    <button
+                      type="button"
+                      className="av-live-view-switch"
+                      onClick={() => setViewMode('grid')}
+                      aria-label="Switch to roll-number grid view"
+                    >
+                      Roll grid
+                    </button>
+                    <span className="av-live-timer-pill">
+                      <i className="av-live-timer-dot" />
+                      Live · <span className="av-tabular">{timerText}</span>
+                    </span>
+                  </div>
+                  <p className="av-live-context-label">{contextLabel || 'Live session'}</p>
+                  <div className="av-live-big-counter">
+                    <strong className="av-tabular">{presentCount}</strong>
+                    <span>/ {students.length} present</span>
+                  </div>
+                  <div className="av-live-bar-track" role="progressbar" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
+                    <span style={{ width: `${progress}%` }} />
+                  </div>
+                </header>
+
+                <div className="av-live-body">
+                  <div className="av-live-section-row">
+                    <h3>Absent so far · <span className="av-tabular">{absentStudents.length}</span></h3>
+                    <span>Tap to mark manually</span>
+                  </div>
+
+                  <div className="av-live-absent-card">
+                    {absentStudents.map((item) => (
+                      <div className="av-live-absent-row" key={`${session.id}-${item.roll_no}`}>
+                        <span className="av-live-roll av-tabular">{item.roll_no}</span>
+                        <span className="av-live-name">{item.student_name || item.student_id || 'Not linked'}</span>
+                        {item.student_id && (
+                          <button
+                            type="button"
+                            className="av-mark-present-btn"
+                            aria-label={`Manual mark present ${item.roll_no}`}
+                            onClick={() => onOverride(session, item)}
+                          >
+                            Mark present
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                    {!absentStudents.length && (
+                      <p className="av-empty" style={{ padding: '16px' }}>All students are marked present.</p>
+                    )}
+                  </div>
                 </div>
-              ))}
-              {auditRows[session.id]?.length === 0 && <p className="av-empty">No manual attendance changes have been recorded.</p>}
+              </>
+            ) : (
+              <div className="av-live-grid-view">
+                <div className="av-live-grid-top">
+                  <button
+                    type="button"
+                    className="av-live-grid-back"
+                    onClick={() => setViewMode('list')}
+                    aria-label="Switch to absent list view"
+                  >
+                    <Icon name="arrow" size={18} />
+                  </button>
+                  <span className="av-live-timer-pill is-dark">
+                    <i className="av-live-timer-dot" />
+                    Live <span className="av-tabular">{timerText}</span>
+                  </span>
+                </div>
+
+                <p className="av-live-grid-context">{contextLabel || 'Live session'}</p>
+                <div className="av-live-grid-stats">
+                  <div className="av-live-grid-count">
+                    <strong className="av-tabular">{presentCount}</strong>
+                    <span>of {students.length} present</span>
+                  </div>
+                  <div className="av-live-grid-pills">
+                    <span className="av-pill-absent av-tabular">{absentStudents.length} absent</span>
+                    <span className="av-pill-manual av-tabular">{manualCount} marked by you</span>
+                  </div>
+                </div>
+
+                <div className="av-live-grid-legend">
+                  <span><i className="is-present" /> Present</span>
+                  <span><i className="is-absent" /> Absent</span>
+                  <span><i className="is-manual" /> Manual</span>
+                  <small>Tap to change</small>
+                </div>
+
+                <div className="av-roll-matrix" role="grid" aria-label="Roll-number attendance matrix">
+                  {students.map((item, idx) => {
+                    const isPresent = item.status === 'PRESENT';
+                    const isManual = isPresent && item.method === 'MANUAL_OVERRIDE';
+                    const stateClass = isManual ? 'is-manual' : isPresent ? 'is-present' : 'is-absent';
+                    return (
+                      <button
+                        type="button"
+                        key={`${session.id}-${item.roll_no}-${idx}`}
+                        className={`av-roll-tile av-tabular ${stateClass}`}
+                        title={`${item.roll_no} · ${item.student_name || ''}`}
+                        aria-label={isPresent
+                          ? `Mark ${item.roll_no} absent`
+                          : `Manual mark present ${item.roll_no}`}
+                        disabled={!item.student_id}
+                        onClick={() => item.student_id && onOverride(session, item)}
+                      >
+                        {shortRollTileLabel(item.roll_no, idx)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="av-live-audit-wrap">
+              <button type="button" className="av-secondary av-audit-btn" onClick={() => void loadAudit(session)}>
+                {auditLoading[session.id] ? 'Loading audit…' : auditOpen[session.id] ? 'Hide audit trail' : 'View audit trail'}
+              </button>
+              {auditErrors[session.id] && <p className="av-error" role="alert">{auditErrors[session.id]}</p>}
+              {auditOpen[session.id] && (
+                <div className="av-history-list" aria-live="polite">
+                  {(auditRows[session.id] || []).map((entry) => (
+                    <div className="av-history-row" key={entry.id}>
+                      <span><strong>{entry.roll_no || entry.student_id}</strong> · {entry.previous_status || 'Unmarked'} → {entry.new_status}</span>
+                      <span>{entry.actor_name || entry.actor_id}</span>
+                      <small>{entry.reason} · {new Date(entry.created_at).toLocaleString()}</small>
+                    </div>
+                  ))}
+                  {auditRows[session.id]?.length === 0 && <p className="av-empty">No manual attendance changes have been recorded.</p>}
+                </div>
+              )}
             </div>
-          )}
-        </div>
-        <div className="av-live-session-actions">
-          <Button variant="outline" type="button" onClick={() => onClose(session)}>
-            <Icon name="file" /> End session & download PDF
-          </Button>
-        </div>
-      </article>
-    );
-  })}{!sessions.length && <p className="av-empty">No active session.</p>}</div>;
+
+            <div className="av-live-end-dock">
+              <button
+                type="button"
+                className="av-end-pdf-btn"
+                onClick={() => onClose(session)}
+              >
+                <Icon name="file" size={18} />
+                End and get PDF
+              </button>
+            </div>
+          </article>
+        );
+      })}
+      {!sessions.length && <p className="av-empty">No active session.</p>}
+    </div>
+  );
 }
 
 function ReportEmailSettings({ apiUrl }) {
@@ -1878,7 +2403,7 @@ function DeanAttendance({ apiUrl, user }) {
 }
 
 export default function AttendanceOnlyPortals({ apiUrl, user, modules = {} }) {
-  if (user?.role === 'Student') return <StudentAttendance apiUrl={apiUrl} modules={modules} />;
+  if (user?.role === 'Student') return <StudentAttendance apiUrl={apiUrl} modules={modules} user={user} />;
   if (user?.role === 'Faculty') return <FacultyAttendance apiUrl={apiUrl} />;
   if (user?.role === 'Warden') return <WardenAttendance apiUrl={apiUrl} modules={modules} user={user} />;
   if (user?.role === 'Dean') return <DeanAttendance apiUrl={apiUrl} user={user} />;

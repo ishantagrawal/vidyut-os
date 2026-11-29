@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '../api';
 import { extractErrorMessage } from '../utils/errorParser.ts';
-import { Button, Chip, Icon, Sidebar, StatTile, StatusPill, TabBar } from './ui/DesignSystem';
+import { Button, Icon, Sidebar, StatTile, StatusPill, TabBar } from './ui/DesignSystem';
 
 const emptyForm = {
   roll_no: '',
@@ -31,7 +31,11 @@ export default function StudentOnboardingPortal({ apiUrl, user, modules = {}, co
   const [hostels, setHostels] = useState([]);
   const [academicConfig, setAcademicConfig] = useState({ departments: [], years: [], divisions: [] });
   const [selectedStudentId, setSelectedStudentId] = useState('');
-  const [directoryFilter, setDirectoryFilter] = useState('all');
+  const [yearFilter, setYearFilter] = useState('all');
+  const [classFilter, setClassFilter] = useState('all');
+  const [hostelFilter, setHostelFilter] = useState('all');
+  const [wingFilter, setWingFilter] = useState('all');
+  const [unlockOpenIds, setUnlockOpenIds] = useState([]);
   const [resetRequests, setResetRequests] = useState([]);
   const [form, setForm] = useState(emptyForm);
   const [query, setQuery] = useState('');
@@ -307,6 +311,9 @@ export default function StudentOnboardingPortal({ apiUrl, user, modules = {}, co
           : {})
       });
       const result = await readJson(response, 'Could not update the student device lock.');
+      if (action === 'open') {
+        setUnlockOpenIds((current) => (current.includes(studentId) ? current : [...current, studentId]));
+      }
       setMessage(action === 'open'
         ? `Two-minute device enrollment opened for ${studentId}.`
         : result.enrollment_window_reopened
@@ -429,67 +436,96 @@ export default function StudentOnboardingPortal({ apiUrl, user, modules = {}, co
     setPage('add');
   };
 
-  const groupFilters = [...new Set(students.map((student) => (
-    student.department && student.division
-      ? `${student.department}|${student.year || ''}|${student.division}`
-      : ''
-  )).filter(Boolean))].slice(0, 6);
-  const filterOptions = [
-    { id: 'all', label: 'All students' },
-    { id: 'hostellers', label: 'Hostellers' },
-    { id: 'day-scholars', label: 'Day scholars' },
-    ...groupFilters.map((key) => {
-      const [department, year, division] = key.split('|');
-      return { id: `group:${key}`, key, label: `${department} · ${division}${year ? ` · Y${year}` : ''}` };
-    })
-  ];
+  const yearOptions = [...new Set(students.map((s) => String(s.year || '').trim()).filter(Boolean))];
+  const classOptions = [...new Set(students.map((s) => (
+    s.department && s.division ? `${s.department}-${s.division}` : s.department || ''
+  )).filter(Boolean))];
+  const hostelOptions = [...new Set(students.map((s) => String(s.hostel_block || '').trim()).filter(Boolean))];
+  const wingOptions = [...new Set(students.map((s) => String(s.wing || '').trim()).filter(Boolean))];
+
   const visibleStudents = students.filter((student) => {
-    if (directoryFilter === 'hostellers') return Boolean(student.hostel_block) && student.hostel_block !== 'Day Scholar';
-    if (directoryFilter === 'day-scholars') return student.hostel_block === 'Day Scholar';
-    if (directoryFilter.startsWith('group:')) {
-      return `${student.department}|${student.year || ''}|${student.division}` === directoryFilter.slice(6);
-    }
+    if (yearFilter !== 'all' && String(student.year || '').trim() !== yearFilter) return false;
+    const studentClass = student.department && student.division
+      ? `${student.department}-${student.division}`
+      : student.department || '';
+    if (classFilter !== 'all' && studentClass !== classFilter) return false;
+    if (hostelFilter !== 'all' && String(student.hostel_block || '').trim() !== hostelFilter) return false;
+    if (wingFilter !== 'all' && String(student.wing || '').trim() !== wingFilter) return false;
     return true;
   });
+
+  const hostellerCount = students.filter((s) => Boolean(s.hostel_block) && s.hostel_block !== 'Day Scholar').length;
+  const dayScholarCount = students.filter((s) => s.hostel_block === 'Day Scholar').length;
+  const deviceUnlockCount = unlockOpenIds.length + students.filter((s) => s.biometric_status === 'Enrollment Unlocked').length;
+  const getDeviceState = (student) => {
+    if (unlockOpenIds.includes(student.user_id) || student.biometric_status === 'Enrollment Unlocked') {
+      return { key: 'open', label: 'Unlock open' };
+    }
+    if (student.device_locked === true || student.biometric_status === 'Locked') {
+      return { key: 'locked', label: 'Locked' };
+    }
+    return { key: 'unset', label: 'Not set' };
+  };
+
   const collegeInitials = collegeName.split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join('').toUpperCase();
   const onboardingNavItems = [
-    { id: 'students', label: 'Student directory', icon: 'users', count: students.length },
-    { id: 'add', label: 'Add or import students', icon: 'arrow' },
-    { id: 'year_rollover', label: 'Year rollover', icon: 'calendar' },
+    { id: 'students', label: 'Students', icon: 'users' },
+    ...((modules.class_attendance || modules.hostel_attendance)
+      ? [{ id: 'devices', label: 'Device locks', icon: 'shield', count: deviceUnlockCount }]
+      : []),
     { id: 'requests', label: 'Password requests', icon: 'lock', count: resetRequests.length },
-    ...((modules.class_attendance || modules.hostel_attendance) ? [{ id: 'devices', label: 'Device access', icon: 'shield' }] : [])
+    { id: 'year_rollover', label: 'Year rollover', icon: 'calendar' },
+    { id: 'credentials', label: 'Credential sheets', icon: 'file', count: credentials.length }
   ];
 
+  const pageHeading = page === 'students'
+    ? 'Students'
+    : page === 'add'
+      ? 'Add or import students'
+      : page === 'requests'
+        ? 'Password requests'
+        : page === 'year_rollover'
+          ? 'Year rollover'
+          : page === 'credentials'
+            ? 'Credential sheets'
+            : 'Device locks';
+
   return (
-    <div className="av-onboarding-layout">
+    <div className="v-ob-shell">
       <Sidebar
         title="Onboarding desk"
         brand={{ name: collegeName, initials: collegeInitials }}
         items={onboardingNavItems}
-        active={page}
+        active={page === 'add' ? 'students' : page}
         onChange={setPage}
-        className="av-onboarding-sidebar"
+        className="v-ob-sidebar"
       />
       <main className="av-root av-onboarding-content">
-        <header className="av-onboarding-header">
+        <header className="v-ob-header">
           <div>
-            <p className="av-kicker">STUDENT ONBOARDING</p>
-            <h1>{page === 'students' ? 'Student directory' : page === 'add' ? 'Add students' : page === 'requests' ? 'Password requests' : page === 'year_rollover' ? 'Year rollover' : 'Device access'}</h1>
-            <p>Signed in as {user.full_name}. Student passwords are never displayed after creation; one-time temporary passwords can be shared securely.</p>
+            <h1>{pageHeading}</h1>
+            <p className="v-tabular">
+              {page === 'students'
+                ? `${students.length} students · ${hostellerCount} in hostel · ${dayScholarCount} day scholars`
+                : `Signed in as ${user.full_name}. Passwords cannot be viewed after creation; temporary passwords expire on first sign-in.`}
+            </p>
           </div>
-          {page === 'students' && <Button type="button" onClick={() => { setForm(emptyForm); setPage('add'); }}><Icon name="arrow" /> Add student</Button>}
+          {(page === 'students' || page === 'credentials') && (
+            <div className="v-ob-header-actions">
+              <Button variant="outline" type="button" onClick={() => setPage('add')}>
+                Import from Excel
+              </Button>
+              <Button type="button" onClick={() => { setForm(emptyForm); setPage('add'); }}>
+                Add student
+              </Button>
+            </div>
+          )}
         </header>
-
-        <div className="av-onboarding-stats">
-          <StatTile label="Students on this page" value={students.length} detail="Directory results" />
-          <StatTile label="Password requests" value={resetRequests.length} detail="Waiting for action" tone={resetRequests.length ? 'warning' : 'default'} />
-          <StatTile label="One-time credentials" value={credentials.length} detail="Available to hand off now" />
-        </div>
 
         {error && <div className="av-error" role="alert">{error}</div>}
         {message && <div className="av-message" role="status">{message}</div>}
 
-        {credentials.length > 0 && (
+        {credentials.length > 0 && page !== 'credentials' && (
           <section className="av-panel av-credentials-panel" aria-live="polite">
             <div className="av-row-between">
               <div><h2>One-time credentials</h2><p>These temporary passwords are shown only now. Share them securely; first sign-in requires a password change.</p></div>
@@ -508,87 +544,226 @@ export default function StudentOnboardingPortal({ apiUrl, user, modules = {}, co
         )}
 
         {page === 'students' && (
-          <div className="av-directory-layout">
-            <section className="av-panel av-directory-panel">
-              <div className="av-row-between av-directory-tools">
-                <div><h2>Students</h2><p className="av-subtitle">Search and filter the college directory.</p></div>
-                <form className="av-inline-form" onSubmit={search}>
-                  <input aria-label="Search students" placeholder="Search roll no., name, class, hostel…" value={query} onChange={(event) => setQuery(event.target.value)} />
-                  <button className="av-secondary"><Icon name="search" size={16} /> Search</button>
-                </form>
-              </div>
-              <div className="av-filter-list" aria-label="Filter student directory">
-                {filterOptions.map((option) => (
-                  <Chip key={option.id} type="button" active={directoryFilter === option.id} onClick={() => setDirectoryFilter(option.id)}>
-                    {option.label}
-                  </Chip>
-                ))}
-              </div>
-              <div className="av-student-table-wrap">
-                <table className="av-student-table">
-                  <thead><tr><th>Student</th><th>Class</th><th>Residence</th><th>Account</th></tr></thead>
-                  <tbody>
-                    {visibleStudents.map((student) => (
-                      <tr
-                        key={student.user_id}
-                        className={selectedStudent?.user_id === student.user_id ? 'is-selected' : ''}
-                      >
-                        <td>
-                          <button className="av-student-select" type="button" onClick={() => setSelectedStudentId(student.user_id)}>
-                            <strong>{student.full_name}</strong><small>{student.user_id}</small>
-                          </button>
-                        </td>
-                        <td>{student.department || '—'} · Y{student.year || '—'} · {student.division || '—'}</td>
-                        <td>{student.hostel_block === 'Day Scholar' ? 'Day scholar' : `${student.hostel_block || 'Not set'}${student.wing ? ` · ${student.wing}` : ''}`}</td>
-                        <td><StatusPill tone={!student.has_password || student.password_reset_required ? 'warning' : 'success'}>{!student.has_password ? 'Password needed' : student.password_reset_required ? 'Must change' : 'Active'}</StatusPill></td>
-                      </tr>
-                    ))}
-                    {!visibleStudents.length && <tr><td colSpan="4"><p className="av-empty">{loading ? 'Loading student accounts…' : 'No matching student accounts.'}</p></td></tr>}
-                  </tbody>
-                </table>
-              </div>
-              <div className="av-row-between av-pagination">
-                <button type="button" className="av-secondary" disabled={offset === 0 || loading} onClick={() => loadStudents(query, Math.max(0, offset - 100)).catch((loadError) => setError(extractErrorMessage(loadError)))}>Previous 100</button>
-                <span className="av-subtitle">Showing {students.length ? offset + 1 : 0}–{offset + students.length}</span>
-                <button type="button" className="av-secondary" disabled={!hasMoreStudents || loading} onClick={() => loadStudents(query, offset + 100).catch((loadError) => setError(extractErrorMessage(loadError)))}>Next 100</button>
-              </div>
-            </section>
+          <>
+            <div className="v-ob-toolbar">
+              <form className="v-ob-search-box" onSubmit={search}>
+                <Icon name="search" size={16} />
+                <input
+                  aria-label="Search students"
+                  placeholder="Search name or roll number"
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                />
+              </form>
 
-            <aside className="av-panel av-student-detail">
-              {selectedStudent ? (
-                <>
-                  <div className="av-student-detail-top">
-                    <span className="av-student-avatar">{selectedStudent.full_name?.split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase() || 'ST'}</span>
-                    <StatusPill tone={!selectedStudent.has_password || selectedStudent.password_reset_required ? 'warning' : 'success'}>{!selectedStudent.has_password ? 'Password needed' : selectedStudent.password_reset_required ? 'Must change password' : 'Account active'}</StatusPill>
-                  </div>
-                  <h2>{selectedStudent.full_name}</h2>
-                  <p className="av-student-id">{selectedStudent.user_id}</p>
-                  <div className="av-student-details">
-                    <div><span>Department</span><strong>{selectedStudent.department || 'Not assigned'}</strong></div>
-                    <div><span>Year / division</span><strong>Year {selectedStudent.year || '—'} · {selectedStudent.division || '—'}</strong></div>
-                    <div><span>Hostel</span><strong>{selectedStudent.hostel_block || 'Not assigned'}</strong></div>
-                    <div><span>Wing / room</span><strong>{selectedStudent.wing || '—'} · {selectedStudent.room || '—'}</strong></div>
-                    <div><span>Phone</span><strong>{selectedStudent.phone || 'Not added'}</strong></div>
-                  </div>
-                  <div className="av-student-detail-actions">
-                    <Button variant="outline" type="button" onClick={editSelectedStudent}>Edit student details</Button>
-                    <Button type="button" onClick={() => resetPassword(selectedStudent)}><Icon name="lock" /> Issue temporary password</Button>
-                    {(modules.class_attendance || modules.hostel_attendance) && (
-                      <>
-                        <Button variant="outline" type="button" disabled={Boolean(deviceAction)} onClick={() => manageDevice(selectedStudent, 'open')}>
-                          {deviceAction === `${selectedStudent.user_id}:open` ? 'Opening 2-minute window…' : 'Open 2-minute device enrollment'}
-                        </Button>
-                        <Button variant="outline" type="button" disabled={Boolean(deviceAction)} onClick={() => manageDevice(selectedStudent, 'reset')}>
-                          {deviceAction === `${selectedStudent.user_id}:reset` ? 'Resetting device…' : 'Reset device lock'}
-                        </Button>
-                      </>
+              <label className={`v-ob-filter-pill${yearFilter !== 'all' ? ' is-active' : ''}`}>
+                <span>Year:</span>
+                <select aria-label="Filter by year" value={yearFilter} onChange={(event) => setYearFilter(event.target.value)}>
+                  <option value="all">All</option>
+                  {yearOptions.map((y) => <option key={y} value={y}>{y}</option>)}
+                </select>
+              </label>
+
+              <label className={`v-ob-filter-pill${classFilter !== 'all' ? ' is-active' : ''}`}>
+                <span>Class:</span>
+                <select aria-label="Filter by class" value={classFilter} onChange={(event) => setClassFilter(event.target.value)}>
+                  <option value="all">All</option>
+                  {classOptions.map((c) => <option key={c} value={c}>{c}</option>)}
+                </select>
+              </label>
+
+              <label className={`v-ob-filter-pill${hostelFilter !== 'all' ? ' is-active' : ''}`}>
+                <span>Hostel:</span>
+                <select aria-label="Filter by hostel" value={hostelFilter} onChange={(event) => setHostelFilter(event.target.value)}>
+                  <option value="all">All</option>
+                  {hostelOptions.map((h) => <option key={h} value={h}>{h}</option>)}
+                </select>
+              </label>
+
+              <label className={`v-ob-filter-pill${wingFilter !== 'all' ? ' is-active' : ''}`}>
+                <span>Wing:</span>
+                <select aria-label="Filter by wing" value={wingFilter} onChange={(event) => setWingFilter(event.target.value)}>
+                  <option value="all">All</option>
+                  {wingOptions.map((w) => <option key={w} value={w}>{w}</option>)}
+                </select>
+              </label>
+            </div>
+
+            <div className="v-ob-grid">
+              <section className="v-ob-table-card">
+                <div className="av-student-table-wrap">
+                  <table className="v-ob-table">
+                    <thead>
+                      <tr>
+                        <th>Roll no.</th>
+                        <th>Name</th>
+                        <th>Class</th>
+                        <th>Hostel</th>
+                        <th>Account</th>
+                        <th>Device</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {visibleStudents.map((student) => {
+                        const deviceState = getDeviceState(student);
+                        const isSelected = selectedStudent?.user_id === student.user_id;
+                        return (
+                          <tr
+                            key={student.user_id}
+                            className={isSelected ? 'is-selected' : ''}
+                            onClick={() => setSelectedStudentId(student.user_id)}
+                          >
+                            <td className="v-tabular">{student.user_id}</td>
+                            <td>
+                              <button
+                                className="av-student-select"
+                                type="button"
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  setSelectedStudentId(student.user_id);
+                                }}
+                              >
+                                <strong>{student.full_name}</strong>
+                              </button>
+                            </td>
+                            <td>{student.department && student.division ? `${student.department}-${student.division}` : student.department || '—'}</td>
+                            <td>{student.hostel_block === 'Day Scholar' ? 'Day scholar' : `${student.hostel_block || 'Not set'}${student.wing ? ` · ${student.wing}` : ''}`}</td>
+                            <td>
+                              <StatusPill tone={!student.has_password || student.password_reset_required ? 'warning' : 'success'}>
+                                {!student.has_password ? 'Needed' : student.password_reset_required ? 'One-time' : 'Active'}
+                              </StatusPill>
+                            </td>
+                            <td>
+                              <span className={`v-ob-device-dot is-${deviceState.key}`}>
+                                <i aria-hidden="true" />
+                                {deviceState.label}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      {!visibleStudents.length && (
+                        <tr>
+                          <td colSpan="6">
+                            <p className="av-empty">{loading ? 'Loading student accounts…' : 'No matching student accounts.'}</p>
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="av-row-between av-pagination" style={{ padding: '12px 16px' }}>
+                  <button type="button" className="av-secondary" disabled={offset === 0 || loading} onClick={() => loadStudents(query, Math.max(0, offset - 100)).catch((loadError) => setError(extractErrorMessage(loadError)))}>Previous 100</button>
+                  <span className="av-subtitle v-tabular">Showing {students.length ? offset + 1 : 0}–{offset + students.length}</span>
+                  <button type="button" className="av-secondary" disabled={!hasMoreStudents || loading} onClick={() => loadStudents(query, offset + 100).catch((loadError) => setError(extractErrorMessage(loadError)))}>Next 100</button>
+                </div>
+              </section>
+
+              <aside className="v-ob-inspector">
+                <section className="v-ob-inspector-card">
+                  {selectedStudent ? (
+                    <>
+                      <div className="v-ob-inspector-head">
+                        <span className="v-ob-avatar">
+                          {selectedStudent.full_name?.split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase() || 'ST'}
+                        </span>
+                        <div>
+                          <strong>{selectedStudent.full_name}</strong>
+                          <small>
+                            {selectedStudent.user_id}
+                            {selectedStudent.department ? ` · ${selectedStudent.department}${selectedStudent.division ? `-${selectedStudent.division}` : ''}` : ''}
+                            {selectedStudent.hostel_block ? ` · ${selectedStudent.hostel_block}${selectedStudent.wing ? `, ${selectedStudent.wing}` : ''}` : ''}
+                          </small>
+                        </div>
+                      </div>
+
+                      {(modules.class_attendance || modules.hostel_attendance) && (
+                        <>
+                          <div className="v-ob-lock-box">
+                            <strong>Device lock</strong>
+                            <p>Student switched phones. Open a 2-minute window so they can register face and device on the new phone.</p>
+                          </div>
+                          <button
+                            type="button"
+                            className="v-ob-btn-dark"
+                            disabled={Boolean(deviceAction)}
+                            onClick={() => manageDevice(selectedStudent, 'open')}
+                          >
+                            {deviceAction === `${selectedStudent.user_id}:open` ? 'Opening 2-minute window…' : 'Allow 2-min re-lock'}
+                          </button>
+                          <Button variant="outline" type="button" disabled={Boolean(deviceAction)} onClick={() => manageDevice(selectedStudent, 'reset')}>
+                            {deviceAction === `${selectedStudent.user_id}:reset` ? 'Resetting device…' : 'Reset device lock'}
+                          </Button>
+                        </>
+                      )}
+
+                      <Button variant="outline" type="button" onClick={editSelectedStudent}>
+                        Change class or wing
+                      </Button>
+                      <Button variant="outline" type="button" onClick={() => resetPassword(selectedStudent)}>
+                        <Icon name="lock" size={16} /> Issue temporary password
+                      </Button>
+                    </>
+                  ) : <p className="av-empty">Select a student to view their details.</p>}
+                </section>
+
+                <section className="v-ob-inspector-card">
+                  <div className="av-row-between">
+                    <strong style={{ fontSize: 15, color: '#0B1320' }}>Password requests</strong>
+                    {resetRequests.length > 0 && (
+                      <StatusPill tone="warning">{resetRequests.length}</StatusPill>
                     )}
                   </div>
-                  <p className="av-footnote">Passwords changed by students cannot be viewed. A reset creates a new one-time password.</p>
-                </>
-              ) : <p className="av-empty">Select a student to view their details.</p>}
-            </aside>
-          </div>
+                  {resetRequests.length > 0 ? (
+                    <div>
+                      {resetRequests.slice(0, 5).map((item) => (
+                        <div className="v-ob-quick-reset-row" key={item.request_id}>
+                          <div>
+                            <strong>{item.full_name || 'Student'}</strong>
+                            <small>{item.student_id} · {new Date(item.created_at).toLocaleDateString()}</small>
+                          </div>
+                          <button type="button" className="av-secondary" style={{ minHeight: 34, padding: '0 12px' }} onClick={() => issueRequestedPassword(item)}>
+                            Reset
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="av-subtitle" style={{ margin: 0 }}>No pending password reset requests.</p>
+                  )}
+                </section>
+              </aside>
+            </div>
+          </>
+        )}
+
+        {page === 'credentials' && (
+          <section className="av-panel">
+            <div className="av-row-between">
+              <div>
+                <h2>Credential sheets</h2>
+                <p className="av-subtitle">Download one-time temporary passwords issued during this session before handing them to students.</p>
+              </div>
+              {credentials.length > 0 && (
+                <button type="button" className="av-primary" onClick={downloadCredentials}>
+                  Download credentials CSV
+                </button>
+              )}
+            </div>
+            {credentials.length > 0 ? (
+              <div className="av-list">
+                {credentials.map((item) => (
+                  <div className="av-list-row" key={item.user_id}>
+                    <strong className="av-tabular">{item.user_id}</strong>
+                    <span>{item.full_name}</span>
+                    <code>{item.temporary_password}</code>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="av-empty">No one-time credentials generated in this session yet. Add a student, import CSV, or reset a password to generate a sheet.</p>
+            )}
+          </section>
         )}
 
         {page === 'requests' && (
