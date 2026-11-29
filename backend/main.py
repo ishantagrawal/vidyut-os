@@ -21,6 +21,7 @@ from io import BytesIO
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from html import escape as html_escape
+from pathlib import Path
 from datetime import datetime, time as datetime_time, timedelta, timezone
 from typing import Optional, List, Dict
 from urllib.parse import urlencode, urlparse
@@ -5535,20 +5536,43 @@ def _beacon_signing_cipher():
     return Fernet(base64.urlsafe_b64encode(key_material))
 
 
+def _resolve_face_embedding_model_path() -> Path:
+    env_path = str(os.getenv("FACE_EMBEDDING_MODEL_PATH") or "").strip()
+    if env_path:
+        return Path(env_path).expanduser().resolve()
+    base_dir = Path(__file__).resolve().parent
+    candidates = [
+        base_dir / "models" / "mobilefacenet.onnx",
+        base_dir / "frontend" / "public" / "models" / "mobilefacenet.onnx",
+        base_dir.parent / "frontend" / "public" / "models" / "mobilefacenet.onnx",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    logger.error(
+        "The shared MobileFaceNet model is unavailable; none of the candidate paths exist: %s",
+        [str(path) for path in candidates],
+    )
+    return candidates[0]
+
+
 @lru_cache(maxsize=1)
 def _face_embedding_session():
     try:
         import onnxruntime as ort
     except ImportError as error:
+        logger.exception("Could not import onnxruntime for the shared MobileFaceNet model.")
         raise HTTPException(status_code=503, detail="The shared face embedding runtime is unavailable.") from error
-    model_path = os.path.abspath(os.getenv(
-        "FACE_EMBEDDING_MODEL_PATH",
-        os.path.join(os.path.dirname(__file__), "..", "frontend", "public", "models", "mobilefacenet.onnx"),
-    ))
-    if not os.path.isfile(model_path):
+    model_path = _resolve_face_embedding_model_path()
+    if not model_path.is_file():
+        logger.error("The shared MobileFaceNet model file is missing at %s", model_path)
+        raise HTTPException(status_code=503, detail="The shared MobileFaceNet model is unavailable.")
+    weights_path = model_path.parent / "mobile_facenet.data"
+    if not weights_path.is_file():
+        logger.error("The shared MobileFaceNet external weights file is missing at %s", weights_path)
         raise HTTPException(status_code=503, detail="The shared MobileFaceNet model is unavailable.")
     try:
-        session = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+        session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
     except Exception as error:
         logger.exception("Could not load the shared MobileFaceNet model at %s", model_path)
         raise HTTPException(status_code=503, detail="The shared MobileFaceNet model could not be loaded.") from error
@@ -5560,6 +5584,12 @@ def _face_embedding_session():
         or len(outputs) != 1
         or tuple(outputs[0].shape) != (2, 128)
     ):
+        logger.error(
+            "Unsupported MobileFaceNet model format at %s (inputs=%s, outputs=%s)",
+            model_path,
+            [(meta.name, meta.shape) for meta in inputs],
+            [(meta.name, meta.shape) for meta in outputs],
+        )
         raise HTTPException(status_code=503, detail="The shared MobileFaceNet model has an unsupported format.")
     return session
 

@@ -35,9 +35,10 @@ jobs:
       # By default, when you enable GitHub CI/CD integration through the Azure portal, the platform automatically sets the SCM_DO_BUILD_DURING_DEPLOYMENT application setting to true. This triggers the use of Oryx, a build engine that handles application compilation and dependency installation (e.g., pip install) directly on the platform during deployment. Hence, we exclude the antenv virtual environment directory from the deployment artifact to reduce the payload size. 
       - name: Package backend for Azure
         run: |
-          mkdir -p package/frontend/public/models
+          mkdir -p package/models package/frontend/public/models
           tar -C backend --exclude='.env' --exclude='.venv' --exclude='venv' --exclude='__pycache__' --exclude='*.pyc' -cf - . | tar -C package -xf -
-          cp frontend/public/models/mobilefacenet.onnx package/frontend/public/models/
+          cp frontend/public/models/mobilefacenet.onnx frontend/public/models/mobile_facenet.data package/models/
+          cp frontend/public/models/mobilefacenet.onnx frontend/public/models/mobile_facenet.data package/frontend/public/models/
           (cd package && zip -qr "$GITHUB_WORKSPACE/backend.zip" .)
 
       - name: Upload artifact for deployment jobs

@@ -7,6 +7,7 @@ webauthn==2.8.0
 tzdata==2026.6
 cryptography==50.0.2
 deepface==0.0.103
+numpy==2.4.6
 onnxruntime==1.32.0
 opencv-contrib-python-headless==5.0.0.93
 werkzeug==3.1.6
