@@ -2273,6 +2273,69 @@ class TenantSafetyTests(unittest.TestCase):
         connection.close()
         self.assertEqual(events, ["rollback", "putconn"])
 
+    def test_pooled_connection_discards_expired_connection(self):
+        events = []
+        raw_conn = FakeConnection(events)
+        connection = main.PooledConnection(raw_conn, FakePool(events))
+        with main._PG_POOL_LOCK:
+            main._PG_CONN_CREATED_AT[id(raw_conn)] -= main.PG_POOL_RECYCLE_SECONDS + 5
+        connection.close()
+        self.assertEqual(events, ["putconn-close"])
+
+    def test_get_conn_pre_ping_discards_stale_pooled_connection(self):
+        events = []
+
+        class PrePingCursor:
+            def __init__(self, fail_ping=False):
+                self.fail_ping = fail_ping
+                self.queries = []
+
+            def execute(self, sql, params=None):
+                self.queries.append(sql)
+                if self.fail_ping and sql.strip() == "SELECT 1":
+                    raise RuntimeError("server closed the connection unexpectedly")
+
+            def close(self):
+                events.append("cursor-close")
+
+        class PrePingConn:
+            def __init__(self, label, fail_ping=False):
+                self.label = label
+                self.closed = 0
+                self.cursor_obj = PrePingCursor(fail_ping=fail_ping)
+
+            def cursor(self):
+                return self.cursor_obj
+
+            def rollback(self):
+                events.append(f"rollback:{self.label}")
+
+            def close(self):
+                events.append(f"close:{self.label}")
+
+        stale_conn = PrePingConn("stale", fail_ping=True)
+        healthy_conn = PrePingConn("healthy", fail_ping=False)
+
+        class MultiPool:
+            def __init__(self):
+                self.conns = [stale_conn, healthy_conn]
+
+            def getconn(self):
+                return self.conns.pop(0)
+
+            def putconn(self, conn, close=False):
+                events.append(f"{'putconn-close' if close else 'putconn'}:{conn.label}")
+
+        pool = MultiPool()
+        with patch.object(main, "USE_POSTGRES", True), patch.object(main, "pg_pool", pool):
+            conn = main.get_conn()
+            self.assertIsInstance(conn, main.PooledConnection)
+            self.assertIs(conn._conn, healthy_conn)
+            conn.close()
+        self.assertIn("putconn-close:stale", events)
+        self.assertIn("putconn:healthy", events)
+        self.assertEqual(healthy_conn.cursor_obj.queries[0], "SELECT 1")
+
     def test_rotating_pass_and_attendance_codes_expire_after_30_seconds(self):
         now = datetime(2030, 1, 1, 12, 0, 5, tzinfo=timezone.utc)
         pass_row = {"pass_id": "OP-123", "qr_secret": "pass-secret"}

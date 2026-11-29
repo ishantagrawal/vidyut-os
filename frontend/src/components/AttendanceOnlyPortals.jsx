@@ -780,22 +780,25 @@ export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
     if (!attendanceEnabled) return undefined;
     let active = true;
     let inFlight = false;
-    const fetchDeviceStatusWithRetry = async () => {
+    let activeController = null;
+    const fetchDeviceStatusWithRetry = async (signal) => {
       try {
-        return await requestJson(apiUrl, '/device/status', { timeoutMs: 25000 });
+        return await requestJson(apiUrl, '/device/status', { signal, timeoutMs: 25000 });
       } catch (firstError) {
-        if (!active || firstError?.name === 'AbortError') throw firstError;
+        if (!active || signal?.aborted || firstError?.name === 'AbortError') throw firstError;
         await new Promise((resolve) => window.setTimeout(resolve, 600));
-        if (!active) throw firstError;
-        return await requestJson(apiUrl, '/device/status', { timeoutMs: 25000 });
+        if (!active || signal?.aborted) throw firstError;
+        return await requestJson(apiUrl, '/device/status', { signal, timeoutMs: 25000 });
       }
     };
     const refresh = async () => {
-      if (inFlight) return;
+      if (inFlight || !active) return;
       inFlight = true;
+      const controller = new AbortController();
+      activeController = controller;
       try {
-        const status = await fetchDeviceStatusWithRetry();
-        if (!active) return;
+        const status = await fetchDeviceStatusWithRetry(controller.signal);
+        if (!active || controller.signal.aborted) return;
         setError('');
         const deviceWasLocked = lastDeviceLockedRef.current;
         lastDeviceLockedRef.current = Boolean(status.device_locked);
@@ -818,8 +821,10 @@ export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
           setWindowInfo({ campaignId, expiresAt });
         }
       } catch (statusError) {
-        if (active) setError(extractErrorMessage(statusError, 'Could not check the device enrollment window.'));
+        if (!active || controller.signal.aborted || statusError?.name === 'AbortError') return;
+        setError(extractErrorMessage(statusError, 'Could not check the device enrollment window.'));
       } finally {
+        if (activeController === controller) activeController = null;
         inFlight = false;
       }
     };
@@ -828,6 +833,7 @@ export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
     return () => {
       active = false;
       window.clearInterval(timer);
+      activeController?.abort();
     };
   }, [apiUrl, attendanceEnabled, retry]);
 
@@ -924,31 +930,52 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
   const [error, setError] = useState('');
   const [reportDate, setReportDate] = useState(localDateString);
 
-  const refresh = useCallback(async () => {
+  const refreshInFlightRef = useRef(false);
+  const refresh = useCallback(async ({ signal, skipIfInFlight = false } = {}) => {
+    if (skipIfInFlight && refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
     try {
       const requests = [];
-      if (modules?.class_attendance) requests.push(requestJson(apiUrl, '/student/class-summary').then(setSummary));
+      if (modules?.class_attendance) requests.push(requestJson(apiUrl, '/student/class-summary', { signal }).then(setSummary));
       if (modules?.hostel_attendance) {
-        requests.push(requestJson(apiUrl, '/student/hostel-history').then(setHostel));
+        requests.push(requestJson(apiUrl, '/student/hostel-history', { signal }).then(setHostel));
       }
       if (modules?.class_attendance || modules?.hostel_attendance) {
-        requests.push(requestJson(apiUrl, '/device/status').then(setDeviceStatus));
+        requests.push(requestJson(apiUrl, '/device/status', { signal }).then(setDeviceStatus));
       }
       if (modules?.class_attendance || modules?.hostel_attendance) {
-        requests.push(requestJson(apiUrl, '/student/open-sessions').then(setOpenSessions));
+        requests.push(requestJson(apiUrl, '/student/open-sessions', { signal }).then(setOpenSessions));
       }
       await Promise.all(requests);
+      if (signal?.aborted) return;
       setLastUpdatedAt(Date.now());
       setError('');
     } catch (loadError) {
+      if (loadError?.name === 'AbortError' || signal?.aborted) return;
       setError(extractErrorMessage(loadError, 'Could not load attendance.'));
+    } finally {
+      refreshInFlightRef.current = false;
     }
   }, [apiUrl, modules?.class_attendance, modules?.hostel_attendance]);
 
-  useEffect(() => { void refresh(); }, [refresh]);
   useEffect(() => {
-    const timer = window.setInterval(() => { void refresh(); }, 10000);
-    return () => window.clearInterval(timer);
+    let active = true;
+    let activeController = null;
+    const poll = (skipIfInFlight) => {
+      if (!active || (skipIfInFlight && refreshInFlightRef.current)) return;
+      const controller = new AbortController();
+      activeController = controller;
+      void refresh({ signal: controller.signal, skipIfInFlight }).finally(() => {
+        if (activeController === controller) activeController = null;
+      });
+    };
+    poll(false);
+    const timer = window.setInterval(() => { poll(true); }, 10000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      activeController?.abort();
+    };
   }, [refresh]);
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
@@ -1628,31 +1655,58 @@ function FacultyAttendance({ apiUrl }) {
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
 
-  const reload = useCallback(async () => {
-    const [courseList, beaconList, liveSessions, groupList] = await Promise.all([
-      requestJson(apiUrl, '/courses'),
-      requestJson(apiUrl, '/beacons?scope=CLASS'),
-      requestJson(apiUrl, '/sessions?scope=CLASS'),
-      requestJson(apiUrl, '/directory/class-groups')
-    ]);
-    setCourses(courseList);
-    setBeacons(beaconList);
-    setSessions(liveSessions);
-    setClassGroups(groupList);
-    setActiveCourse((current) => current && courseList.some((course) => course.id === current) ? current : '');
-    setActiveGroup((current) => current && groupList.some((group) => classGroupKey(group) === current)
-      ? current
-      : groupList[0] ? classGroupKey(groupList[0]) : '');
-    setSelectedBeaconIds((current) => {
-      const activeIds = beaconList.filter((beacon) => beacon.is_active && beacon.is_provisioned).map((beacon) => beacon.id);
-      const retained = current.filter((id) => activeIds.includes(id));
-      return retained.length ? retained : activeIds.slice(0, 1);
-    });
+  const reloadInFlightRef = useRef(false);
+  const reload = useCallback(async ({ signal, skipIfInFlight = false } = {}) => {
+    if (skipIfInFlight && reloadInFlightRef.current) return;
+    reloadInFlightRef.current = true;
+    try {
+      const [courseList, beaconList, liveSessions, groupList] = await Promise.all([
+        requestJson(apiUrl, '/courses', { signal }),
+        requestJson(apiUrl, '/beacons?scope=CLASS', { signal }),
+        requestJson(apiUrl, '/sessions?scope=CLASS', { signal }),
+        requestJson(apiUrl, '/directory/class-groups', { signal })
+      ]);
+      if (signal?.aborted) return;
+      setCourses(courseList);
+      setBeacons(beaconList);
+      setSessions(liveSessions);
+      setClassGroups(groupList);
+      setActiveCourse((current) => current && courseList.some((course) => course.id === current) ? current : '');
+      setActiveGroup((current) => current && groupList.some((group) => classGroupKey(group) === current)
+        ? current
+        : groupList[0] ? classGroupKey(groupList[0]) : '');
+      setSelectedBeaconIds((current) => {
+        const activeIds = beaconList.filter((beacon) => beacon.is_active && beacon.is_provisioned).map((beacon) => beacon.id);
+        const retained = current.filter((id) => activeIds.includes(id));
+        return retained.length ? retained : activeIds.slice(0, 1);
+      });
+    } finally {
+      reloadInFlightRef.current = false;
+    }
   }, [apiUrl]);
-  useEffect(() => { void reload().catch((loadError) => setError(extractErrorMessage(loadError))); }, [reload]);
   useEffect(() => {
-    const timer = window.setInterval(() => { void reload().catch((loadError) => setError(extractErrorMessage(loadError))); }, 5000);
-    return () => window.clearInterval(timer);
+    let active = true;
+    let activeController = null;
+    const poll = (skipIfInFlight) => {
+      if (!active || (skipIfInFlight && reloadInFlightRef.current)) return;
+      const controller = new AbortController();
+      activeController = controller;
+      void reload({ signal: controller.signal, skipIfInFlight })
+        .catch((loadError) => {
+          if (!active || controller.signal.aborted || loadError?.name === 'AbortError') return;
+          setError(extractErrorMessage(loadError));
+        })
+        .finally(() => {
+          if (activeController === controller) activeController = null;
+        });
+    };
+    poll(false);
+    const timer = window.setInterval(() => { poll(true); }, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      activeController?.abort();
+    };
   }, [reload]);
   const run = async (action, success) => {
     setError('');

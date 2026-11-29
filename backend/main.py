@@ -244,7 +244,56 @@ USE_POSTGRES = bool(DATABASE_URL and psycopg2 is not None)
 # =====================================================================
 # PERSISTENT POSTGRESQL CONNECTION POOL & DROP-IN WRAPPER
 # =====================================================================
+PG_POOL_SIZE = 5
+PG_POOL_MAX_OVERFLOW = 10
+PG_POOL_RECYCLE_SECONDS = 240
+PG_CONNECT_TIMEOUT_SECONDS = 10
+_PG_CONN_CREATED_AT: Dict[int, float] = {}
+_PG_POOL_LOCK = threading.Lock()
 pg_pool = None
+
+
+def _mark_pg_conn_created(raw_conn) -> None:
+    if raw_conn is None:
+        return
+    with _PG_POOL_LOCK:
+        _PG_CONN_CREATED_AT.setdefault(id(raw_conn), time.monotonic())
+
+
+def _is_pg_conn_expired(raw_conn) -> bool:
+    if raw_conn is None:
+        return True
+    now = time.monotonic()
+    with _PG_POOL_LOCK:
+        created_at = _PG_CONN_CREATED_AT.get(id(raw_conn))
+        if created_at is None:
+            _PG_CONN_CREATED_AT[id(raw_conn)] = now
+            return False
+        return (now - created_at) >= PG_POOL_RECYCLE_SECONDS
+
+
+def _forget_pg_conn(raw_conn) -> None:
+    if raw_conn is None:
+        return
+    with _PG_POOL_LOCK:
+        _PG_CONN_CREATED_AT.pop(id(raw_conn), None)
+
+
+def _discard_pg_conn(connection_pool, raw_conn) -> None:
+    if raw_conn is None:
+        return
+    _forget_pg_conn(raw_conn)
+    if connection_pool is not None:
+        try:
+            connection_pool.putconn(raw_conn, close=True)
+            return
+        except Exception:
+            pass
+    try:
+        raw_conn.close()
+    except Exception:
+        pass
+
 
 if USE_POSTGRES:
     _db_url = DATABASE_URL
@@ -252,16 +301,17 @@ if USE_POSTGRES:
         _db_url = _db_url.replace("postgres://", "postgresql://", 1)
     try:
         pg_pool = psycopg2.pool.ThreadedConnectionPool(
-            minconn=3,
-            maxconn=20,
+            minconn=PG_POOL_SIZE,
+            maxconn=PG_POOL_SIZE + PG_POOL_MAX_OVERFLOW,
             dsn=_db_url,
             cursor_factory=RealDictCursor,
+            connect_timeout=PG_CONNECT_TIMEOUT_SECONDS,
             keepalives=1,
-            keepalives_idle=30,
-            keepalives_interval=10,
-            keepalives_count=5,
+            keepalives_idle=15,
+            keepalives_interval=5,
+            keepalives_count=3,
         )
-        print("✅ PostgreSQL ThreadedConnectionPool Initialized (3-20 warm connections)")
+        print("✅ PostgreSQL ThreadedConnectionPool Initialized (5-15 warm connections, pre-ping + 240s recycle)")
     except Exception as e:
         print(f"⚠️ Connection pool init fallback: {e}")
         pg_pool = None
@@ -276,6 +326,7 @@ class PooledConnection:
         self._conn = raw_conn
         self._pool = connection_pool
         self._closed = False
+        _mark_pg_conn_created(raw_conn)
 
     def cursor(self, *args, **kwargs):
         return self._conn.cursor(*args, **kwargs)
@@ -289,14 +340,14 @@ class PooledConnection:
     def close(self):
         if not self._closed and self._conn is not None:
             self._closed = True
+            if getattr(self._conn, "closed", 0) != 0 or _is_pg_conn_expired(self._conn):
+                _discard_pg_conn(self._pool, self._conn)
+                return
             try:
                 self._conn.rollback()
                 self._pool.putconn(self._conn)
             except Exception:
-                try:
-                    self._pool.putconn(self._conn, close=True)
-                except Exception:
-                    self._conn.close()
+                _discard_pg_conn(self._pool, self._conn)
 
     def __enter__(self):
         return self
@@ -313,30 +364,37 @@ class PooledConnection:
 def get_conn():
     if USE_POSTGRES:
         if pg_pool is not None:
-            raw_conn = None
-            try:
-                raw_conn = pg_pool.getconn()
-                if raw_conn.closed != 0:
-                    pg_pool.putconn(raw_conn, close=True)
+            for _attempt in range(3):
+                raw_conn = None
+                try:
                     raw_conn = pg_pool.getconn()
-                cursor = raw_conn.cursor()
-                cursor.execute(
-                    "SELECT set_config('app.college_id', %s, true)",
-                    (ACTIVE_COLLEGE_ID.get(),),
-                )
-                cursor.close()
-                return PooledConnection(raw_conn, pg_pool)
-            except Exception as e:
-                if raw_conn is not None:
-                    try:
-                        pg_pool.putconn(raw_conn, close=True)
-                    except Exception:
-                        raw_conn.close()
-                logger.warning("Pooled database connection unavailable; using a direct connection: %s", e)
+                    if getattr(raw_conn, "closed", 0) != 0 or _is_pg_conn_expired(raw_conn):
+                        _discard_pg_conn(pg_pool, raw_conn)
+                        raw_conn = None
+                        continue
+                    cursor = raw_conn.cursor()
+                    cursor.execute("SELECT 1")
+                    cursor.execute(
+                        "SELECT set_config('app.college_id', %s, true)",
+                        (ACTIVE_COLLEGE_ID.get(),),
+                    )
+                    cursor.close()
+                    return PooledConnection(raw_conn, pg_pool)
+                except Exception as e:
+                    _discard_pg_conn(pg_pool, raw_conn)
+                    logger.warning("Pooled database pre-ping failed; replacing connection: %s", e)
         url = DATABASE_URL
         if url.startswith("postgres://"):
             url = url.replace("postgres://", "postgresql://", 1)
-        raw_conn = psycopg2.connect(url, cursor_factory=RealDictCursor)
+        raw_conn = psycopg2.connect(
+            url,
+            cursor_factory=RealDictCursor,
+            connect_timeout=PG_CONNECT_TIMEOUT_SECONDS,
+            keepalives=1,
+            keepalives_idle=15,
+            keepalives_interval=5,
+            keepalives_count=3,
+        )
         cursor = raw_conn.cursor()
         cursor.execute(
             "SELECT set_config('app.college_id', %s, true)",

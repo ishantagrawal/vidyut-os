@@ -126,27 +126,32 @@ export default function StudentOnboardingPortal({ apiUrl, user, modules = {}, co
     if (page !== 'devices') return undefined;
     let active = true;
     let loadingDeviceAccess = false;
+    let activeController = null;
     const refresh = async () => {
-      if (loadingDeviceAccess) return;
+      if (loadingDeviceAccess || !active) return;
       loadingDeviceAccess = true;
+      const controller = new AbortController();
+      activeController = controller;
       try {
         const [groupsResponse, campaignResponse] = await Promise.all([
-          apiFetch(`${apiUrl}/api/attendance-v2/device/enrollment/groups`),
-          apiFetch(`${apiUrl}/api/attendance-v2/device/enrollment/campaigns/active?limit=100&offset=${deviceCampaignOffset}`)
+          apiFetch(`${apiUrl}/api/attendance-v2/device/enrollment/groups`, { signal: controller.signal }),
+          apiFetch(`${apiUrl}/api/attendance-v2/device/enrollment/campaigns/active?limit=100&offset=${deviceCampaignOffset}`, { signal: controller.signal })
         ]);
         const [groupsData, campaignData] = await Promise.all([
           readJson(groupsResponse, 'Could not load class/division groups.'),
           readJson(campaignResponse, 'Could not load the active device enrollment window.')
         ]);
-        if (active) {
+        if (active && !controller.signal.aborted) {
           setDeviceGroups(groupsData.groups);
           setAllStudentsCount(groupsData.all_students_count);
           setDeviceCampaign(campaignData.campaign);
           setError('');
         }
       } catch (loadError) {
-        if (active) setError(extractErrorMessage(loadError, 'Could not refresh device enrollment status.'));
+        if (!active || controller.signal.aborted || loadError?.name === 'AbortError') return;
+        setError(extractErrorMessage(loadError, 'Could not refresh device enrollment status.'));
       } finally {
+        if (activeController === controller) activeController = null;
         loadingDeviceAccess = false;
       }
     };
@@ -155,6 +160,7 @@ export default function StudentOnboardingPortal({ apiUrl, user, modules = {}, co
     return () => {
       active = false;
       window.clearInterval(timer);
+      activeController?.abort();
     };
   }, [apiUrl, deviceCampaignOffset, page]);
 

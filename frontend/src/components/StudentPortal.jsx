@@ -150,10 +150,16 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
     const enabled = modules?.class_attendance || modules?.hostel_attendance;
     if (!enabled) return undefined;
     let active = true;
+    let inFlight = false;
+    let activeController = null;
     const loadHomeAttendance = async () => {
+      if (inFlight || !active) return;
+      inFlight = true;
+      const controller = new AbortController();
+      activeController = controller;
       try {
         const fetchData = async (path) => {
-          const response = await apiFetch(`${apiUrl}/api/attendance-v2${path}`);
+          const response = await apiFetch(`${apiUrl}/api/attendance-v2${path}`, { signal: controller.signal });
           const data = await response.json().catch(() => ({}));
           if (!response.ok) throw new Error(data.detail || `Attendance request failed (${response.status}).`);
           return data;
@@ -168,16 +174,19 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
           requests.push(fetchData('/student/hostel-history').then((data) => ['hostel', data]));
         }
         const results = await Promise.all(requests);
-        if (!active) return;
+        if (!active || controller.signal.aborted) return;
         results.forEach(([kind, data]) => {
           if (kind === 'sessions') setHomeOpenSessions(data);
           if (kind === 'class') setHomeClassSummary(data);
           if (kind === 'hostel') setHomeHostelHistory(data);
         });
       } catch (error) {
-        if (!active) return;
+        if (!active || controller.signal.aborted || error?.name === 'AbortError') return;
         console.error('Student home attendance sync error:', error);
         setSyncError('Could not refresh attendance status. Open Attendance to retry.');
+      } finally {
+        if (activeController === controller) activeController = null;
+        inFlight = false;
       }
     };
     void loadHomeAttendance();
@@ -185,6 +194,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
     return () => {
       active = false;
       window.clearInterval(timer);
+      activeController?.abort();
     };
   }, [apiUrl, modules?.class_attendance, modules?.hostel_attendance]);
   const profileWings = profileHostelOptions.find(
