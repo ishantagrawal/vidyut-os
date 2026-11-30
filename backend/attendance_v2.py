@@ -11,6 +11,7 @@ import re
 import secrets
 import smtplib
 import uuid
+import zlib
 from datetime import date as Date, datetime, time as DateTimeTime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import formataddr
@@ -324,6 +325,30 @@ def _hmac_digest(key, message):
 def _esp32_session_poll_signature(secret, beacon_id, timestamp):
     message = f"{beacon_id}|{timestamp}".encode("ascii")
     return _hmac_digest(secret, message).hex()
+
+
+def _compute_ble_roll_id(roll_number: object = "", explicit_ble_roll_id: object = None) -> int:
+    """
+    Resolve a deterministic non-zero unsigned 32-bit BLE roll ID (1 .. 0xFFFFFFFF).
+    - Keeps explicit numeric ble_roll_id or pure-digit roll_number within 1 .. 0xFFFFFFFF.
+    - Otherwise computes `(zlib.crc32(normalized.encode("utf-8")) & 0xFFFFFFFF) or 1`
+      matching the frontend JS helper.
+    """
+    if explicit_ble_roll_id is not None and not isinstance(explicit_ble_roll_id, bool):
+        raw_explicit = str(explicit_ble_roll_id).strip()
+        if raw_explicit.isascii() and raw_explicit.isdigit():
+            val = int(raw_explicit, 10)
+            if 1 <= val <= 0xFFFFFFFF:
+                return val
+
+    normalized = str(roll_number or "").strip().upper()
+    if not normalized:
+        raise HTTPException(status_code=422, detail="This student does not have a roll number for BLE attendance.")
+    if normalized.isascii() and normalized.isdigit():
+        val = int(normalized, 10)
+        if 1 <= val <= 0xFFFFFFFF:
+            return val
+    return (zlib.crc32(normalized.encode("utf-8")) & 0xFFFFFFFF) or 1
 
 
 # ── ECDSA P-256 device-key helpers ───────────────────────────────────────────
@@ -1722,12 +1747,13 @@ def _issue_reverse_ble_token(session_id, body, request, ios):
         )
         if not roster_entry:
             raise HTTPException(status_code=403, detail="You are not enrolled in this attendance session.")
-        try:
-            roll_id = int(str(roster_entry["roll_no"]), 10)
-        except (KeyError, TypeError, ValueError) as error:
-            raise HTTPException(status_code=422, detail="This student does not have a numeric BLE roll ID.") from error
-        if not 0 <= roll_id <= 0xffffffff:
-            raise HTTPException(status_code=422, detail="This student does not have a numeric BLE roll ID.")
+        roll_id = _compute_ble_roll_id(
+            roster_entry.get("roll_no")
+            or roster_entry.get("roll_number")
+            or student.get("roll_number")
+            or student.get("user_id"),
+            explicit_ble_roll_id=roster_entry.get("ble_roll_id") or student.get("ble_roll_id"),
+        )
 
         ble_nonce = bytes.fromhex(session["ble_nonce"])
         ble_nonce_expiry = _parse_time(session["ble_nonce_expires_at"])
@@ -1823,6 +1849,7 @@ def _issue_reverse_ble_token(session_id, body, request, ios):
             "success": True,
             "session_nonce": ble_nonce.hex(),
             "expires_at": int(expires_at.timestamp()),
+            "roll_id": roll_id,
         }
         if token:
             response["attendance_token"] = token.hex()
@@ -1894,12 +1921,15 @@ def _process_reverse_ble_batch(body, request):
         roster = _session_roster(conn, backend, session)
         by_roll = {}
         for item in roster:
-            try:
-                numeric_roll = int(str(item["roll_no"]), 10)
-            except (TypeError, ValueError):
+            roll_raw = item.get("roll_no") or item.get("roll_number") or item.get("student_id")
+            explicit_raw = item.get("ble_roll_id")
+            if not roll_raw and explicit_raw is None:
                 continue
-            if 0 <= numeric_roll <= 0xffffffff:
-                by_roll[numeric_roll] = item
+            try:
+                numeric_roll = _compute_ble_roll_id(roll_raw, explicit_ble_roll_id=explicit_raw)
+            except HTTPException:
+                continue
+            by_roll[numeric_roll] = item
 
         accepted = []
         rejected = []

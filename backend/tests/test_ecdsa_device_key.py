@@ -1,16 +1,20 @@
 import base64
 import hashlib
 import hmac
+import json
 import os
 import sqlite3
 import sys
 import unittest
+import zlib
 from datetime import timedelta
 from types import SimpleNamespace
 
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from fastapi import FastAPI, HTTPException
 from starlette.requests import Request
 
@@ -275,3 +279,170 @@ class EcdsaDeviceKeyFlowTests(unittest.TestCase):
                 self._make_request("/api/attendance-v2/check-in"),
             )
         self.assertEqual(ctx.exception.status_code, 403)
+
+    def test_alphanumeric_roll_number_issues_reverse_ble_token_and_completes_checkin(self):
+        roll_number = "U26CE011"
+        expected_roll_id = zlib.crc32(roll_number.encode("utf-8")) & 0xFFFFFFFF
+        self.assertEqual(expected_roll_id, 2504661646)
+
+        # Update enrolled student row to use alphanumeric roll_number
+        self.raw_conn.execute(
+            "UPDATE attendance_v2_course_enrollments SET roll_no = ? WHERE id = 'ENR-1'",
+            (roll_number,),
+        )
+        self.raw_conn.commit()
+
+        # Enroll ECDSA device key + ECDH BLE key agreement public key
+        private_key = ec.generate_private_key(ec.SECP256R1())
+        spki_der = private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        spki_b64url = _b64url_nopad(spki_der)
+        key_id = hashlib.sha256(spki_der).hexdigest()[:32]
+
+        ble_client_key = ec.generate_private_key(ec.SECP256R1())
+        ble_pub_b64 = base64.b64encode(
+            ble_client_key.public_key().public_bytes(
+                encoding=serialization.Encoding.DER,
+                format=serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+        ).decode("ascii")
+
+        enrollment_nonce = base64.b64encode(f"enroll:{key_id}".encode("utf-8")).decode("ascii")
+        enroll_sig = _b64url_nopad(
+            private_key.sign(enrollment_nonce.encode("utf-8"), ec.ECDSA(hashes.SHA256()))
+        )
+        enroll_resp = attendance_v2.complete_device_enrollment(
+            attendance_v2.RegistrationInput(
+                challenge_id=key_id,
+                credential={
+                    "id": "vidyut-enroll-alpha",
+                    "key_id": key_id,
+                    "public_key_spki_b64": spki_b64url,
+                    "signature": enroll_sig,
+                    "enrollment_nonce": enrollment_nonce,
+                    "type": "ecdsa-device-key",
+                },
+                reference_image_base64="A" * 128,
+                ble_public_key=ble_pub_b64,
+            ),
+            self._make_request("/api/attendance-v2/device/enrollment/complete"),
+        )
+        self.assertTrue(enroll_resp.get("success"))
+        self.assertTrue(enroll_resp.get("reverse_ble_enabled"))
+
+        # Recover wrapped BLE HMAC secret as Android HardwareAuthPlugin does
+        ephemeral_pub = serialization.load_der_public_key(
+            base64.b64decode(enroll_resp["ble_key_ephemeral_public_key"])
+        )
+        shared = ble_client_key.exchange(ec.ECDH(), ephemeral_pub)
+        wrapping_key = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=base64.b64decode(enroll_resp["ble_key_salt"]),
+            info=b"vidyut-attendance-ble-key-v1",
+        ).derive(shared)
+        ble_secret = AESGCM(wrapping_key).decrypt(
+            base64.b64decode(enroll_resp["ble_key_nonce"]),
+            base64.b64decode(enroll_resp["ble_key_ciphertext"]),
+            b"vidyut-attendance-ble-key-v1",
+        )
+
+        # 1. Issue Android Reverse-BLE nonce for alphanumeric roll_number="U26CE011"
+        checkin_sig = _b64url_nopad(
+            private_key.sign(self.session_nonce.encode("utf-8"), ec.ECDSA(hashes.SHA256()))
+        )
+        android_token = attendance_v2.issue_android_ble_nonce(
+            "SES-1",
+            attendance_v2.ReverseBleCheckInInput(
+                session_nonce=self.session_nonce,
+                credential={
+                    "id": "vidyut-enroll-alpha",
+                    "key_id": key_id,
+                    "signature": checkin_sig,
+                    "type": "ecdsa-device-key",
+                },
+                live_image_base64="A" * 128,
+            ),
+            self._make_request("/api/attendance/sessions/SES-1/android-ble-nonce"),
+        )
+        self.assertTrue(android_token.get("success"))
+        self.assertEqual(android_token.get("roll_id"), expected_roll_id)
+
+        # 2. Issue iOS Reverse-BLE token and verify stored roll_id
+        ios_token = attendance_v2.issue_ios_ble_token(
+            "SES-1",
+            attendance_v2.ReverseBleCheckInInput(
+                session_nonce=self.session_nonce,
+                credential={
+                    "id": "vidyut-enroll-alpha",
+                    "key_id": key_id,
+                    "signature": checkin_sig,
+                    "type": "ecdsa-device-key",
+                },
+                live_image_base64="A" * 128,
+            ),
+            self._make_request("/api/attendance/sessions/SES-1/ios-ble-token"),
+        )
+        self.assertTrue(ios_token.get("success"))
+        self.assertEqual(ios_token.get("roll_id"), expected_roll_id)
+        self.assertTrue(ios_token.get("attendance_token"))
+
+        # 3. Verify ESP32 Reverse-BLE batch matches deterministic roll_id
+        nonce_bytes = bytes.fromhex(android_token["session_nonce"])
+        proof = hmac.new(
+            ble_secret,
+            nonce_bytes + expected_roll_id.to_bytes(4, "big"),
+            hashlib.sha256,
+        ).digest()[:8]
+        raw_records_json = json.dumps([
+            {
+                "student_roll_id": expected_roll_id,
+                "rssi": -62,
+                "session_nonce": android_token["session_nonce"],
+                "proof": proof.hex(),
+            }
+        ])
+        batch_sig = hmac.new(
+            self.beacon_secret,
+            raw_records_json.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        batch_req = self._make_request("/api/attendance/esp32-batch")
+        batch_req.state.user = {"user_id": "FAC1", "role": "Faculty", "full_name": "Faculty"}
+        batch_resp = attendance_v2._process_reverse_ble_batch(
+            attendance_v2.ReverseBleBatchInput(
+                batch_id="BATCH-" + ("a" * 16),
+                session_id="SES-1",
+                beacon_id="BEA-1",
+                raw_records_json=raw_records_json,
+                esp32_batch_signature=batch_sig,
+            ),
+            batch_req,
+        )
+        self.assertTrue(batch_resp.get("success"))
+        self.assertEqual(batch_resp.get("accepted"), 1)
+        self.assertEqual(batch_resp.get("rejected"), [])
+
+        # 4. Complete /check-in for alphanumeric roll_number="U26CE011"
+        checkin_resp = attendance_v2.check_in(
+            attendance_v2.CheckInInput(
+                session_id="SES-1",
+                session_nonce=self.session_nonce,
+                credential={
+                    "id": "vidyut-enroll-alpha",
+                    "key_id": key_id,
+                    "signature": checkin_sig,
+                    "type": "ecdsa-device-key",
+                },
+                uuid=self._rotating_beacon_uuid(),
+                major=1,
+                minor=1,
+                rssi=-60,
+                live_image_base64="A" * 128,
+            ),
+            self._make_request("/api/attendance-v2/check-in"),
+        )
+        self.assertTrue(checkin_resp.get("success"))
+        self.assertEqual(checkin_resp.get("status"), "PRESENT")

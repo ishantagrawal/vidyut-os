@@ -15,6 +15,7 @@ import {
   installBleHmacKey
 } from '../utils/hardwareAuth.js';
 import { enrollDeviceKey, getActiveDeviceKey, signChallenge as signDeviceChallenge } from '../utils/deviceKey.js';
+import { computeBleRollId } from '../utils/bleRollId.js';
 import DeanStaffManager from './DeanStaffManager';
 import StaffAccountAccess from './StaffAccountAccess';
 import { impactSuccess } from '../utils/nativeFeedback';
@@ -347,9 +348,12 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
       }))
         .find((item) => item.id === session.id);
       if (!currentSession) throw new Error('This attendance session is no longer open.');
-      const rollId = Number(user?.user_id);
-      if (!Number.isInteger(rollId) || rollId < 0 || rollId > 0xffffffff) {
-        throw new Error('This student account does not have a numeric 32-bit roll ID for BLE attendance.');
+      const rollId = computeBleRollId(
+        user?.roll_number ?? user?.roll_no ?? user?.user_id,
+        user?.ble_roll_id
+      );
+      if (!Number.isInteger(rollId) || rollId < 1 || rollId > 0xffffffff) {
+        throw new Error('This student account does not have a valid roll number for BLE attendance.');
       }
       currentSessionRef.current = currentSession;
       rollIdRef.current = rollId;
@@ -403,14 +407,15 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
         }
       );
       setFaceStatus('Face matched. Broadcasting the attendance proof…');
+      const effectiveRollId = Number.isInteger(token.roll_id) ? token.roll_id : rollIdRef.current;
       if (isIos) {
         await broadcastIosAttendanceForFiveSeconds(
           token.session_nonce,
-          rollIdRef.current,
+          effectiveRollId,
           token.attendance_token
         );
       } else {
-        await broadcastAttendanceForFiveSeconds(token.session_nonce, rollIdRef.current);
+        await broadcastAttendanceForFiveSeconds(token.session_nonce, effectiveRollId);
       }
       await impactSuccess().catch((hapticError) => console.error('Could not trigger check-in haptic feedback:', hapticError));
       liveImageRef.current = '';
