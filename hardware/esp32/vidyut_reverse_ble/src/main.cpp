@@ -17,9 +17,9 @@
 #define VIDYUT_NODE_ID ""
 #define VIDYUT_BEACON_ID ""
 #define VIDYUT_TENANT_DOMAIN ""
-#define VIDYUT_API_BASE_URL ""
-#define VIDYUT_WIFI_SSID ""
-#define VIDYUT_WIFI_PASSWORD ""
+#define VIDYUT_API_BASE_URL "https://vidyut-api-f4fwggave3epbgan.indiasouthcentral-01.azurewebsites.net"
+#define VIDYUT_WIFI_SSID "vivo V20 2021"
+#define VIDYUT_WIFI_PASSWORD "11111111"
 #define VIDYUT_SIGNING_SECRET_HEX ""
 #define VIDYUT_API_ROOT_CA ""
 #endif
@@ -40,6 +40,50 @@ constexpr int8_t kDefaultRssiThreshold = -78;
 constexpr size_t kMaxProvisioningPayload = 8192;
 constexpr size_t kMaxRootCaPemLength = 6144;
 constexpr char kDefaultRootCaPem[] = R"PEM(-----BEGIN CERTIFICATE-----
+MIIDjjCCAnagAwIBAgIQAzrx5qcRqaC7KGSxHQn65TANBgkqhkiG9w0BAQsFADBh
+MQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3
+d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBH
+MjAeFw0xMzA4MDExMjAwMDBaFw0zODAxMTUxMjAwMDBaMGExCzAJBgNVBAYTAlVT
+MRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5j
+b20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IEcyMIIBIjANBgkqhkiG
+9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuzfNNNx7a8myaJCtSnX/RrohCgiN9RlUyfuI
+2/Ou8jqJkTx65qsGGmvPrC3oXgkkRLpimn7Wo6h+4FR1IAWsULecYxpsMNzaHxmx
+1x7e/dfgy5SDN67sH0NO3Xss0r0upS/kqbitOtSZpLYl6ZtrAGCSYP9PIUkY92eQ
+q2EGnI/yuum06ZIya7XzV+hdG82MHauVBJVJ8zUtluNJbd134/tJS7SsVQepj5Wz
+tCO7TG1F8PapspUwtP1MVYwnSlcUfIKdzXOS0xZKBgyMUNGPHgm+F6HmIcr9g+UQ
+vIOlCsRnKPZzFBQ9RnbDhxSJITRNrw9FDKZJobq7nMWxM4MphQIDAQABo0IwQDAP
+BgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQUTiJUIBiV
+5uNu5g/6+rkS7QYXjzkwDQYJKoZIhvcNAQELBQADggEBAGBnKJRvDkhj6zHd6mcY
+1Yl9PMWLSn/pvtsrF9+wX3N3KjITOYFnQoQj8kVnNeyIv/iPsGEMNKSuIEyExtv4
+NeF22d+mQrvHRAiGfzZ0JFrabA0UWTW98kndth/Jsw1HKj2ZL7tcu7XUIOGZX1NG
+Fdtom/DzMNU+MeKNhJ7jitralj41E6Vf8PlwUHBHQRFXGU7Aj64GxJUTFy8bJZ91
+8rGOmaFvE7FBcf6IKshPECBV1/MUReXgRPTqh5Uykw7+U0b6LJ3/iyK5S9kJRaTe
+pLiaWN0bfVKfjllDiIGknibVb63dDcY3fe0Dkhvld1927jyNxF1WW6LZZm6zNTfl
+MrY=
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIDrzCCApegAwIBAgIQCDvgVpBCRrGhdWrJWZHHSjANBgkqhkiG9w0BAQUFADBh
+MQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3
+d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBD
+QTAeFw0wNjExMTAwMDAwMDBaFw0zMTExMTAwMDAwMDBaMGExCzAJBgNVBAYTAlVT
+MRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5j
+b20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IENBMIIBIjANBgkqhkiG
+9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4jvhEXLeqKTTo1eqUKKPC3eQyaKl7hLOllsB
+CSDMAZOnTjC3U/dDxGkAV53ijSLdhwZAAIEJzs4bg7/fzTtxRuLWZscFs3YnFo97
+nh6Vfe63SKMI2tavegw5BmV/Sl0fvBf4q77uKNd0f3p4mVmFaG5cIzJLv07A6Fp
+t43C/dxC//AH2hdmoRBBYMql1GNXRor5H4idq9Joz+EkIYIvUX7Q6hL+hqkpMfT7
+PT19sdl6gSzeRntwi5m3OFBqOasv+zbMUZBfHWymeMr/y7vrTC0LUq7dBMtoM1O/
+4gdW7jVg/tRvoSSiicNoxBN33shbyTApOB6jtSj1etX+jkMOvJwIDAQABo2MwYTAO
+BgNVHQ8BAf8EBAMCAYYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUA95QNVbR
+TLtm8KPiGxvDl7I90VUwHwYDVR0jBBgwFoAUA95QNVbRTLtm8KPiGxvDl7I90VUw
+DQYJKoZIhvcNAQEFBQADggEBAMucN6pIExIK+t1EnE9SsPTfrgT1eXkIoyQY/Esr
+hMAtudXH/vTBH1jLuG2cenTnmCmrEbXjcKChzUyImZOMkXDiqw8cvpOp/2PV5Adg
+06O/nVsJ8dWO41P0jmP6P6fbtGbfYmbW0W5BjfIttep3Sp+dWOIrWcBAI+0tKIJ
+FPnlUkiaY4IBIqDfv8NZ5YBberOgOzW6sRBc4L0na4UU+Krk2U886UAb3LujEV0l
+sYSEY1QSteDwsOoBrp+uvFRTp2InBuThs4pFsiv9kuXclVzDAGySj4dzp30d8tbQ
+kCAUw7C29C79Fv1C5qfPrmAESrciIxpg0X40KPMbp1ZWVbd4=
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
 MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw
 TzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2Vh
 cmNoIEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDEwHhcNMTUwNjA0MTEwNDM4
@@ -159,6 +203,7 @@ struct ActiveSession {
 
 ActiveSession session;
 std::map<uint32_t, AttendanceRecord> records;
+std::map<std::string, unsigned long> lastBleLogAt;
 NimBLEScan *scanner = nullptr;
 unsigned long lastPollAt = 0;
 unsigned long lastUploadAt = 0;
@@ -393,6 +438,7 @@ String serializeRecords(const std::map<uint32_t, AttendanceRecord> &snapshot) {
 void clearRecords() {
   if (recordsMutex) xSemaphoreTake(recordsMutex, portMAX_DELAY);
   records.clear();
+  lastBleLogAt.clear();
   if (recordsMutex) xSemaphoreGive(recordsMutex);
 }
 
@@ -447,16 +493,18 @@ String encodeQueryValue(const String &value) {
 bool syncClock() {
   lastTimeSyncAt = millis();
   configTime(0, 0, "pool.ntp.org", "time.google.com");
-  const unsigned long deadline = millis() + 10000;
-  while (time(nullptr) <= 1700000000 && millis() < deadline) {
+  const unsigned long deadline = millis() + 15000;
+  while (time(nullptr) < 1700000000 && millis() < deadline) {
     processSerialProvisioning();
-    delay(10);
+    delay(250);
   }
-  if (time(nullptr) <= 1700000000) {
-    Serial.println("NTP time sync is unavailable; authenticated session polling is paused.");
+  const time_t currentEpoch = time(nullptr);
+  if (currentEpoch < 1700000000) {
+    Serial.println("[NTP] Time sync timed out; authenticated session polling is paused.");
     return false;
   }
   lastTimeSyncAt = millis();
+  Serial.printf("[NTP] Time synced (epoch=%ld)\n", static_cast<long>(currentEpoch));
   return true;
 }
 
@@ -475,29 +523,69 @@ void startScanner() {
 }
 
 class AttendanceScanCallbacks final : public NimBLEScanCallbacks {
-  void onResult(const NimBLEAdvertisedDevice *device) override {
-    if (!session.active || device == nullptr || !device->haveServiceUUID()) return;
-    const String compact = compactUuid(String(device->getServiceUUID().toString().c_str()));
-    if (compact.length() != 32 || compact.substring(0, 4) != "564f") return;
-    uint8_t bytes[16];
-    if (!decodeHex(compact, bytes, sizeof(bytes))) return;
-    if (bytes[2] != session.nonceBytes[0] || bytes[3] != session.nonceBytes[1]) return;
+  bool shouldLogSender(const std::string &addr) {
+    const unsigned long now = millis();
+    if (lastBleLogAt.size() >= 64 && lastBleLogAt.find(addr) == lastBleLogAt.end()) {
+      lastBleLogAt.clear();
+    }
+    const auto it = lastBleLogAt.find(addr);
+    if (it != lastBleLogAt.end() && (now - it->second) < 1000) {
+      return false;
+    }
+    lastBleLogAt[addr] = now;
+    return true;
+  }
+
+  void logBlePacket(const std::string &addr, int rssi, size_t payloadLen,
+                    const String &seenNonce, const char *statusText) {
+    if (!shouldLogSender(addr)) return;
+    Serial.printf("[BLE] Seen 0x564F addr=%s rssi=%d len=%u nonce=%s status=%s\n",
+        addr.c_str(), rssi, static_cast<unsigned>(payloadLen), seenNonce.c_str(), statusText);
+  }
+
+  void processCandidateBytes(const NimBLEAdvertisedDevice *device, const uint8_t *bytes,
+                             size_t payloadLen) {
+    const std::string addr = device->getAddress().toString();
+    const int rssi = device->getRSSI();
+    if (payloadLen != 16 || bytes[0] != 0x56 || bytes[1] != 0x4f) {
+      logBlePacket(addr, rssi, payloadLen, "--", "bad_len");
+      return;
+    }
+
+    const String seenNonce = toHex(bytes + 2, 2);
+    if (bytes[2] != session.nonceBytes[0] || bytes[3] != session.nonceBytes[1]) {
+      char reason[48];
+      snprintf(reason, sizeof(reason), "nonce_mismatch(exp=%02x%02x)",
+          session.nonceBytes[0], session.nonceBytes[1]);
+      logBlePacket(addr, rssi, payloadLen, seenNonce, reason);
+      return;
+    }
 
     const uint32_t rollId = (static_cast<uint32_t>(bytes[4]) << 24)
         | (static_cast<uint32_t>(bytes[5]) << 16)
         | (static_cast<uint32_t>(bytes[6]) << 8)
         | static_cast<uint32_t>(bytes[7]);
-    const int rssi = device->getRSSI();
-    if (!rollId || rssi < session.minRssi) return;
+    if (!rollId) {
+      logBlePacket(addr, rssi, payloadLen, seenNonce, "zero_roll_id");
+      return;
+    }
+    if (rssi < session.minRssi) {
+      char reason[48];
+      snprintf(reason, sizeof(reason), "rssi_below_min(min=%d)", static_cast<int>(session.minRssi));
+      logBlePacket(addr, rssi, payloadLen, seenNonce, reason);
+      return;
+    }
 
     if (recordsMutex) xSemaphoreTake(recordsMutex, portMAX_DELAY);
     if (records.size() >= kMaxStudents && records.find(rollId) == records.end()) {
       if (recordsMutex) xSemaphoreGive(recordsMutex);
+      logBlePacket(addr, rssi, payloadLen, seenNonce, "queue_full");
       return;
     }
     const auto found = records.find(rollId);
     if (found != records.end() && found->second.rssi >= rssi) {
       if (recordsMutex) xSemaphoreGive(recordsMutex);
+      logBlePacket(addr, rssi, payloadLen, seenNonce, "duplicate_weaker_rssi");
       return;
     }
 
@@ -508,6 +596,55 @@ class AttendanceScanCallbacks final : public NimBLEScanCallbacks {
     record.nonce = session.nonce;
     records[rollId] = record;
     if (recordsMutex) xSemaphoreGive(recordsMutex);
+
+    char queuedText[40];
+    snprintf(queuedText, sizeof(queuedText), "queued_roll=%lu", static_cast<unsigned long>(rollId));
+    logBlePacket(addr, rssi, payloadLen, seenNonce, queuedText);
+  }
+
+  void onResult(const NimBLEAdvertisedDevice *device) override {
+    if (!session.active || device == nullptr) return;
+
+    // 1. Check all 128-bit Service UUIDs starting with 0x564F.
+    const uint8_t uuidCount = device->getServiceUUIDCount();
+    for (uint8_t i = 0; i < uuidCount; ++i) {
+      const String compact = compactUuid(String(device->getServiceUUID(i).toString().c_str()));
+      if (compact.substring(0, 4) != "564f") continue;
+      if (compact.length() != 32) {
+        logBlePacket(device->getAddress().toString(), device->getRSSI(),
+            compact.length() / 2, "--", "bad_len");
+        continue;
+      }
+      uint8_t bytes[16];
+      if (!decodeHex(compact, bytes, sizeof(bytes))) {
+        logBlePacket(device->getAddress().toString(), device->getRSSI(), 16, "--", "bad_hex");
+        continue;
+      }
+      processCandidateBytes(device, bytes, sizeof(bytes));
+      return;
+    }
+
+    // 2. Fallback: check 16-bit Service Data under UUID 0x564F (14-byte or 16-byte payload).
+    const NimBLEUUID vidyutSvcUuid(static_cast<uint16_t>(0x564F));
+    const uint8_t svcDataCount = device->getServiceDataCount();
+    for (uint8_t i = 0; i < svcDataCount; ++i) {
+      if (device->getServiceDataUUID(i) != vidyutSvcUuid) continue;
+      const std::string data = device->getServiceData(i);
+      if (data.size() == 16) {
+        processCandidateBytes(device, reinterpret_cast<const uint8_t *>(data.data()), 16);
+        return;
+      }
+      if (data.size() == 14) {
+        uint8_t bytes[16];
+        bytes[0] = 0x56;
+        bytes[1] = 0x4f;
+        memcpy(bytes + 2, data.data(), 14);
+        processCandidateBytes(device, bytes, 16);
+        return;
+      }
+      logBlePacket(device->getAddress().toString(), device->getRSSI(), data.size(), "--", "bad_len");
+      return;
+    }
   }
 };
 
@@ -518,7 +655,9 @@ void configureTlsTrust(WiFiClientSecure &client, String &caBundle) {
     client.setCACert(kDefaultRootCaPem);
     return;
   }
-  caBundle = config.rootCaPem + kDefaultRootCaPem;
+  caBundle = config.rootCaPem;
+  if (!caBundle.endsWith("\n")) caBundle += '\n';
+  caBundle += kDefaultRootCaPem;
   client.setCACert(caBundle.c_str());
 }
 
@@ -529,7 +668,7 @@ bool isTransientHttpStatus(int status) {
 bool refreshActiveSession() {
   if (WiFi.status() != WL_CONNECTED) return false;
   const time_t now = time(nullptr);
-  if (now <= 1700000000) return false;
+  if (now < 1700000000) return false;
 
   uint8_t key[32], digest[32];
   if (!signingKey(key)) {
@@ -566,6 +705,9 @@ bool refreshActiveSession() {
   memset(digest, 0, sizeof(digest));
 
   const int status = http.GET();
+  if (status >= 0) {
+    Serial.printf("[HTTP] GET /api/attendance/esp32-active-session -> HTTP %d\n", status);
+  }
   if (status != HTTP_CODE_OK) {
     if (status < 0) {
       char errBuf[256] = {};
@@ -678,6 +820,10 @@ bool uploadBatch() {
   http.addHeader("X-Campus-Domain", config.tenantDomain);
   const int status = http.POST(body);
   const bool uploaded = status >= 200 && status < 300;
+  if (status >= 0) {
+    Serial.printf("[HTTP] POST /api/attendance/esp32-batch -> HTTP %d (%u records)\n",
+        status, static_cast<unsigned>(snapshot.size()));
+  }
   if (status < 0) {
     char errBuf[256] = {};
     const int lastError = client.lastError(errBuf, sizeof(errBuf));
@@ -736,6 +882,7 @@ void setup() {
   if (!loadConfig()) {
     Serial.println("Could not read ESP32 NVS configuration.");
   }
+  Serial.printf("[Config] wifi_ssid=%s\n", config.wifiSsid.c_str());
   Serial.printf("[Config] api_base_url=%s\n", config.apiBaseUrl.c_str());
   Serial.printf("[Config] tenant_domain=%s\n", config.tenantDomain.c_str());
   Serial.printf("[Config] beacon_id=%s\n", config.beaconId.c_str());
@@ -751,6 +898,10 @@ void setup() {
   WiFi.setAutoReconnect(false);
   WiFi.setSleep(false);
   WiFi.setTxPower(WIFI_POWER_15dBm);
+  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t) {
+    Serial.printf("[WiFi] Connected to %s; IP=%s RSSI=%d dBm.\n",
+        config.wifiSsid.c_str(), WiFi.localIP().toString().c_str(), static_cast<int>(WiFi.RSSI()));
+  }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
   WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
     const uint8_t reason = info.wifi_sta_disconnected.reason;
     Serial.printf("[WiFi] Disconnected, reason=%u", reason);
@@ -787,7 +938,7 @@ void loop() {
     return;
   }
 
-  const bool clockValid = time(nullptr) > 1700000000;
+  const bool clockValid = time(nullptr) >= 1700000000;
   const bool syncDue = clockValid
       ? now - lastTimeSyncAt >= kNtpSyncIntervalMs
       : lastTimeSyncAt == 0 || now - lastTimeSyncAt >= kNtpRetryIntervalMs;
@@ -795,7 +946,7 @@ void loop() {
     processSerialProvisioning();
     syncClock();
   }
-  if (time(nullptr) <= 1700000000) {
+  if (time(nullptr) < 1700000000) {
     resetSession();
     delay(250);
     return;

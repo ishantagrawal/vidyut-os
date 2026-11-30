@@ -12,7 +12,8 @@ import {
   broadcastIosAttendanceForFiveSeconds,
   broadcastAttendanceForFiveSeconds,
   getBleKeyAgreementPublicKey,
-  installBleHmacKey
+  installBleHmacKey,
+  stopBleAdvertising
 } from '../utils/hardwareAuth.js';
 import { enrollDeviceKey, getActiveDeviceKey, signChallenge as signDeviceChallenge } from '../utils/deviceKey.js';
 import { computeBleRollId } from '../utils/bleRollId.js';
@@ -283,6 +284,7 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
   const videoRef = useRef(null);
   const streamRef = useRef(null);
   const checkInAbortRef = useRef(null);
+  const bleTimeoutRef = useRef(null);
   const currentSessionRef = useRef(null);
   const liveImageRef = useRef('');
   const rollIdRef = useRef(null);
@@ -290,6 +292,7 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
   const [busy, setBusy] = useState(false);
   const [phase, setPhase] = useState('face');
   const [faceStatus, setFaceStatus] = useState('Center your face and blink both eyes once.');
+  const [bleStatus, setBleStatus] = useState(null);
   const [error, setError] = useState('');
   const dismissProps = useDismissSheet(onClose);
   const isIos = Capacitor.getPlatform() === 'ios';
@@ -320,7 +323,12 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
     void openCamera();
     return () => {
       active = false;
+      if (bleTimeoutRef.current !== null) {
+        window.clearTimeout(bleTimeoutRef.current);
+        bleTimeoutRef.current = null;
+      }
       checkInAbortRef.current?.abort();
+      void stopBleAdvertising().catch(() => {});
       stopMediaStream(streamRef.current);
       streamRef.current = null;
       stopVideoElementStream(videoEl);
@@ -335,10 +343,16 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
       setError('Wait for the camera preview before checking in.');
       return;
     }
+    if (bleTimeoutRef.current !== null) {
+      window.clearTimeout(bleTimeoutRef.current);
+      bleTimeoutRef.current = null;
+    }
     const controller = new AbortController();
     checkInAbortRef.current = controller;
     setBusy(true);
     setError('');
+    setBleStatus(null);
+    let timedOut = false;
     try {
       liveImageRef.current = await captureAlignedFaceImage(videoRef.current, setFaceStatus, controller.signal);
       setFaceStatus('Blink confirmed. Checking the attendance session…');
@@ -359,16 +373,47 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
       rollIdRef.current = rollId;
       setPhase('signing');
       setFaceStatus('Face check passed. Signing attendance challenge…');
+      setBleStatus({
+        stage: 'signing',
+        rollId,
+        sessionNonce: currentSession.ble_nonce || '',
+        started: false,
+        pollStatus: 'Signing challenge',
+        error: '',
+        timedOut: false
+      });
+      bleTimeoutRef.current = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        void stopBleAdvertising().catch(() => {});
+        setBleStatus((prev) => ({
+          ...(prev || {}),
+          stage: 'timeout',
+          started: false,
+          timedOut: true,
+          pollStatus: 'Timed out (30s)',
+          error: 'Reverse-BLE check-in timed out after 30 seconds.'
+        }));
+        setError('Reverse-BLE check-in timed out after 30 seconds. Check Bluetooth and tap Retry.');
+        setPhase('face');
+        setBusy(false);
+      }, 30000);
       // ── Silent ECDSA device-key sign (no passkey prompt) ──
       await confirmDeviceSign(controller);
     } catch (checkInError) {
       liveImageRef.current = '';
       currentSessionRef.current = null;
-      if (!controller.signal.aborted) {
-        setError(extractErrorMessage(checkInError, 'Could not verify this check-in.'));
+      if (!timedOut && !controller.signal.aborted) {
+        const msg = extractErrorMessage(checkInError, 'Could not verify this check-in.');
+        setError(msg);
+        setBleStatus((prev) => (prev ? { ...prev, stage: 'error', started: false, pollStatus: 'Failed', error: msg } : null));
       }
       setPhase('face');
     } finally {
+      if (bleTimeoutRef.current !== null) {
+        window.clearTimeout(bleTimeoutRef.current);
+        bleTimeoutRef.current = null;
+      }
       if (checkInAbortRef.current === controller) checkInAbortRef.current = null;
       setBusy(false);
     }
@@ -387,13 +432,18 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
       const alias = activeKey.alias || `vidyut-checkin-${user?.user_id || 'student'}`;
       const signature = await signDeviceChallenge(alias, currentSession.current_nonce);
       setFaceStatus('Device key confirmed. Matching your face with the enrolled reference…');
+      setBleStatus((prev) => ({
+        ...(prev || {}),
+        stage: 'token_request',
+        pollStatus: 'Requesting BLE token'
+      }));
       const token = await requestAttendanceApi(
         apiUrl,
         `/sessions/${encodeURIComponent(session.id)}/${isIos ? 'ios-ble-token' : 'android-ble-nonce'}`,
         {
           method: 'POST',
           signal: controller.signal,
-          timeoutMs: 45000,
+          timeoutMs: 25000,
           body: JSON.stringify({
             session_nonce: currentSession.current_nonce,
             credential: {
@@ -408,14 +458,34 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
       );
       setFaceStatus('Face matched. Broadcasting the attendance proof…');
       const effectiveRollId = Number.isInteger(token.roll_id) ? token.roll_id : rollIdRef.current;
+      const updateBleStatus = (next) => {
+        const pollLabel = next.stage === 'advertising'
+          ? 'Advertising 0x564F live'
+          : next.stage === 'completed'
+            ? 'Broadcast complete'
+            : next.stage === 'error'
+              ? 'Advertising failed'
+              : 'Starting BLE advertiser';
+        setBleStatus((prev) => ({
+          ...(prev || {}),
+          ...next,
+          rollId: effectiveRollId,
+          sessionNonce: token.session_nonce,
+          pollStatus: pollLabel,
+          error: next.error || ''
+        }));
+      };
+      updateBleStatus({ stage: 'token_issued', started: false });
+      const broadcastOpts = { signal: controller.signal, onStatus: updateBleStatus };
       if (isIos) {
         await broadcastIosAttendanceForFiveSeconds(
           token.session_nonce,
           effectiveRollId,
-          token.attendance_token
+          token.attendance_token,
+          broadcastOpts
         );
       } else {
-        await broadcastAttendanceForFiveSeconds(token.session_nonce, effectiveRollId);
+        await broadcastAttendanceForFiveSeconds(token.session_nonce, effectiveRollId, broadcastOpts);
       }
       await impactSuccess().catch((hapticError) => console.error('Could not trigger check-in haptic feedback:', hapticError));
       liveImageRef.current = '';
@@ -592,6 +662,26 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
           </div>
         </div>
 
+        {bleStatus && (
+          <div className="av-ble-diag" role="status" aria-live="polite" data-testid="av-ble-diag">
+            <div><span>Roll ID</span><strong className="av-tabular">{bleStatus.rollId ?? '--'}</strong></div>
+            <div><span>Nonce</span><strong className="av-tabular">{bleStatus.sessionNonce || '--'}</strong></div>
+            <div>
+              <span>BLE Advertiser</span>
+              <strong>
+                {bleStatus.error
+                  ? `Failed: ${bleStatus.error}`
+                  : bleStatus.started
+                    ? 'Started ✓'
+                    : bleStatus.stage === 'starting_advertising'
+                      ? 'Starting…'
+                      : 'Pending'}
+              </strong>
+            </div>
+            <div><span>Status</span><strong>{bleStatus.pollStatus || bleStatus.stage}</strong></div>
+          </div>
+        )}
+
         {error && <p className="av-error" role="alert">{error}</p>}
 
         {/* CTA button – single step now that signing is automatic */}
@@ -601,7 +691,7 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
           onClick={prepareCheckIn}
           data-testid="av-checkin-face-btn"
         >
-          {busy ? 'Scanning…' : 'Begin face check'}
+          {busy ? (phase === 'signing' ? 'Broadcasting BLE…' : 'Scanning…') : error ? 'Retry' : 'Begin face check'}
         </button>
 
         <p className="av-checkin-manual">

@@ -9,6 +9,7 @@ import android.bluetooth.le.AdvertiseSettings;
 import android.bluetooth.le.BluetoothLeAdvertiser;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.ParcelUuid;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProtection;
@@ -39,6 +40,7 @@ import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
 import java.security.spec.ECGenParameterSpec;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyAgreement;
@@ -46,10 +48,19 @@ import javax.crypto.Mac;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
-@CapacitorPlugin(name = "HardwareAuth")
-@Permission(alias = "bleAdvertise", strings = {
-        Manifest.permission.BLUETOOTH_ADVERTISE
-})
+@CapacitorPlugin(
+    name = "HardwareAuth",
+    permissions = {
+        @Permission(
+            alias = "bleAdvertise",
+            strings = {
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT
+            }
+        )
+    }
+)
 public class HardwareAuthPlugin extends Plugin {
     private static final String KEY_ALIAS = "hms-attendance-signing-key-v1";
     private static final String BLE_AGREEMENT_ALIAS = "vidyut-attendance-ble-agreement-v1";
@@ -234,9 +245,39 @@ public class HardwareAuthPlugin extends Plugin {
         }
     }
 
+    private boolean hasAllBlePermissions() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            return true;
+        }
+        Context context = getContext();
+        return ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_ADVERTISE)
+                == PackageManager.PERMISSION_GRANTED
+                && ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN)
+                == PackageManager.PERMISSION_GRANTED
+                && ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private static String describeAdvertiseError(int errorCode) {
+        switch (errorCode) {
+            case AdvertiseCallback.ADVERTISE_FAILED_DATA_TOO_LARGE:
+                return "ADVERTISE_FAILED_DATA_TOO_LARGE (payload > 31 bytes)";
+            case AdvertiseCallback.ADVERTISE_FAILED_TOO_MANY_ADVERTISERS:
+                return "ADVERTISE_FAILED_TOO_MANY_ADVERTISERS";
+            case AdvertiseCallback.ADVERTISE_FAILED_ALREADY_STARTED:
+                return "ADVERTISE_FAILED_ALREADY_STARTED";
+            case AdvertiseCallback.ADVERTISE_FAILED_INTERNAL_ERROR:
+                return "ADVERTISE_FAILED_INTERNAL_ERROR";
+            case AdvertiseCallback.ADVERTISE_FAILED_FEATURE_UNSUPPORTED:
+                return "ADVERTISE_FAILED_FEATURE_UNSUPPORTED";
+            default:
+                return "UNKNOWN_ERROR_CODE_" + errorCode;
+        }
+    }
+
     @PluginMethod
     public void startBleAdvertising(PluginCall call) {
-        if (getPermissionState("bleAdvertise") != PermissionState.GRANTED) {
+        if (!hasAllBlePermissions()) {
             requestPermissionForAlias("bleAdvertise", call, "bleAdvertisePermissionCallback");
             return;
         }
@@ -245,8 +286,8 @@ public class HardwareAuthPlugin extends Plugin {
 
     @PermissionCallback
     private void bleAdvertisePermissionCallback(PluginCall call) {
-        if (getPermissionState("bleAdvertise") != PermissionState.GRANTED) {
-            call.reject("Bluetooth advertising permission was not granted.");
+        if (!hasAllBlePermissions()) {
+            call.reject("Bluetooth permissions (Nearby devices: advertise, scan, connect) were not granted.");
             return;
         }
         startBleAdvertisingNow(call);
@@ -254,52 +295,71 @@ public class HardwareAuthPlugin extends Plugin {
 
     private void startBleAdvertisingNow(PluginCall call) {
         try {
+            if (!hasAllBlePermissions()) {
+                call.reject("Bluetooth permissions (BLUETOOTH_ADVERTISE/SCAN/CONNECT) are required.");
+                return;
+            }
             String value = call.getString("uuid", "");
             java.util.UUID uuid = java.util.UUID.fromString(value);
             BluetoothManager manager = (BluetoothManager) getContext()
                     .getSystemService(Context.BLUETOOTH_SERVICE);
             BluetoothAdapter adapter = manager == null ? null : manager.getAdapter();
-            if (adapter == null || !adapter.isEnabled() || !adapter.isMultipleAdvertisementSupported()) {
-                call.reject("This Android device cannot advertise BLE service UUIDs.");
+            if (adapter == null) {
+                call.reject("Bluetooth adapter is unavailable on this Android device.");
+                return;
+            }
+            if (!adapter.isEnabled()) {
+                call.reject("Bluetooth is turned off. Enable Bluetooth and try again.");
                 return;
             }
             bleAdvertiser = adapter.getBluetoothLeAdvertiser();
             if (bleAdvertiser == null) {
-                call.reject("BLE advertising is unavailable on this device.");
-                return;
-            }
-            if (ContextCompat.checkSelfPermission(getContext(), Manifest.permission.BLUETOOTH_ADVERTISE)
-                    != PackageManager.PERMISSION_GRANTED) {
-                call.reject("Bluetooth advertising permission is required.");
+                call.reject("BLE advertising is unavailable on this device (multipleAdvertisementSupported="
+                        + adapter.isMultipleAdvertisementSupported() + ").");
                 return;
             }
             stopBleAdvertisingNow();
             AdvertiseSettings settings = new AdvertiseSettings.Builder()
                     .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
                     .setConnectable(false)
-                    .setTimeout(5000)
+                    .setTimeout(0)
                     .build();
+            // Flags (3 bytes) + 128-bit Service UUID (18 bytes) = 21 bytes (<= 31-byte legacy BLE limit).
             AdvertiseData data = new AdvertiseData.Builder()
                     .setIncludeDeviceName(false)
+                    .setIncludeTxPowerLevel(false)
                     .addServiceUuid(new ParcelUuid(uuid))
                     .build();
+            final AtomicBoolean settled = new AtomicBoolean(false);
             advertiseCallback = new AdvertiseCallback() {
                 @Override
                 public void onStartFailure(int errorCode) {
-                    call.reject("BLE advertising could not start (code " + errorCode + ").");
+                    String reason = describeAdvertiseError(errorCode);
+                    android.util.Log.e("HardwareAuthPlugin", "BLE startAdvertising failed: " + reason);
+                    if (settled.compareAndSet(false, true)) {
+                        call.reject("BLE advertising failed to start: " + reason + " (code " + errorCode + ").");
+                    }
                 }
 
                 @Override
                 public void onStartSuccess(AdvertiseSettings appliedSettings) {
-                    JSObject result = new JSObject();
-                    result.put("started", true);
-                    call.resolve(result);
+                    android.util.Log.i("HardwareAuthPlugin", "BLE startAdvertising succeeded for UUID " + value);
+                    if (settled.compareAndSet(false, true)) {
+                        JSObject result = new JSObject();
+                        result.put("started", true);
+                        result.put("uuid", value);
+                        call.resolve(result);
+                    }
                 }
             };
             bleAdvertiser.startAdvertising(settings, data, advertiseCallback);
+        } catch (SecurityException secError) {
+            android.util.Log.e("HardwareAuthPlugin", "SecurityException starting BLE advertising", secError);
+            call.reject("Bluetooth permission denied while starting BLE advertising: " + secError.getMessage(), secError);
         } catch (Exception error) {
-            call.reject("The attendance BLE advertisement could not start.", error);
+            android.util.Log.e("HardwareAuthPlugin", "Exception starting BLE advertising", error);
+            call.reject("The attendance BLE advertisement could not start: " + error.getMessage(), error);
         }
     }
 
@@ -315,8 +375,13 @@ public class HardwareAuthPlugin extends Plugin {
 
     private void stopBleAdvertisingNow() {
         if (bleAdvertiser != null && advertiseCallback != null) {
-            bleAdvertiser.stopAdvertising(advertiseCallback);
-            advertiseCallback = null;
+            try {
+                bleAdvertiser.stopAdvertising(advertiseCallback);
+            } catch (Exception ignored) {
+                // Ignore if Bluetooth was turned off or callback was already stopped.
+            } finally {
+                advertiseCallback = null;
+            }
         }
     }
 
