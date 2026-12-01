@@ -36,7 +36,7 @@ jobs:
       - name: Package backend and Linux dependencies for Azure
         run: |
           mkdir -p package/.python_packages/lib/site-packages package/models package/frontend/public/models
-          tar -C backend --exclude='.env' --exclude='.venv' --exclude='venv' --exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' -cf - . | tar -C package -xf -
+          tar -C backend --exclude='.env' --exclude='.venv' --exclude='venv' --exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' --exclude='tests' -cf - . | tar -C package -xf -
           cp backend/models/mobilefacenet.onnx package/models/mobilefacenet.onnx
           cp backend/models/mobilefacenet.onnx package/frontend/public/models/mobilefacenet.onnx
           test -f package/models/mobilefacenet.onnx

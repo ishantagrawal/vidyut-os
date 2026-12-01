@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../api';
+import { getCached, setCached } from '../cache';
 import { Capacitor } from '@capacitor/core';
 import { extractErrorMessage } from '../utils/errorParser.ts';
 import {
@@ -288,14 +289,60 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
   const currentSessionRef = useRef(null);
   const liveImageRef = useRef('');
   const rollIdRef = useRef(null);
+  const isIos = Capacitor.getPlatform() === 'ios';
   const [cameraReady, setCameraReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [phase, setPhase] = useState('face');
   const [faceStatus, setFaceStatus] = useState('Center your face and blink both eyes once.');
+  const [beaconStatus, setBeaconStatus] = useState(() => ({
+    state: isIos ? 'verified' : 'verifying',
+    beaconName: session.beacon?.name || session.class_group || 'Class'
+  }));
   const [bleStatus, setBleStatus] = useState(null);
+  const [showBleDiag, setShowBleDiag] = useState(false);
   const [error, setError] = useState('');
   const dismissProps = useDismissSheet(onClose);
-  const isIos = Capacitor.getPlatform() === 'ios';
+
+  useEffect(() => {
+    if (isIos) return undefined;
+    let active = true;
+    const verifyController = new AbortController();
+    const verifyBeacon = async () => {
+      try {
+        const sessions = await requestJson(apiUrl, '/student/open-sessions', {
+          signal: verifyController.signal,
+          timeoutMs: STATUS_POLL_TIMEOUT_MS,
+          retryOnTransient: true
+        });
+        if (!active || verifyController.signal.aborted) return;
+        const matched = Array.isArray(sessions)
+          ? sessions.find((item) => item.id === session.id)
+          : null;
+        const hasBeacon = Boolean(
+          matched && (
+            matched.beacon?.id
+            || matched.beacon?.name
+            || (Array.isArray(matched.beacons) && matched.beacons.length > 0)
+          )
+        );
+        setBeaconStatus({
+          state: hasBeacon ? 'verified' : 'unverified',
+          beaconName: matched?.beacon?.name || session.beacon?.name || session.class_group || 'Class'
+        });
+      } catch (verifyError) {
+        if (!active || verifyController.signal.aborted || verifyError?.name === 'AbortError') return;
+        setBeaconStatus((prev) => (prev.state === 'verified' ? prev : {
+          ...prev,
+          state: 'unverified'
+        }));
+      }
+    };
+    void verifyBeacon();
+    return () => {
+      active = false;
+      verifyController.abort();
+    };
+  }, [apiUrl, isIos, session.beacon?.name, session.class_group, session.id]);
 
   useEffect(() => {
     let active = true;
@@ -361,10 +408,22 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
         timeoutMs: 20000
       }))
         .find((item) => item.id === session.id);
-      if (!currentSession) throw new Error('This attendance session is no longer open.');
+      if (!currentSession) {
+        setBeaconStatus((prev) => ({ ...prev, state: 'unverified' }));
+        throw new Error('This attendance session is no longer open.');
+      }
+      setBeaconStatus({
+        state: (
+          isIos
+          || currentSession.beacon?.id
+          || currentSession.beacon?.name
+          || (Array.isArray(currentSession.beacons) && currentSession.beacons.length > 0)
+        ) ? 'verified' : 'unverified',
+        beaconName: currentSession.beacon?.name || currentSession.class_group || 'Class'
+      });
       const rollId = computeBleRollId(
         user?.roll_number ?? user?.roll_no ?? user?.user_id,
-        user?.ble_roll_id
+        user?.ble_roll_id ?? user?.roll_id
       );
       if (!Number.isInteger(rollId) || rollId < 1 || rollId > 0xffffffff) {
         throw new Error('This student account does not have a valid roll number for BLE attendance.');
@@ -629,23 +688,48 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
         </div>
 
         <div className="av-step-row">
-          <span className="av-step-icon is-done" aria-hidden="true">
-            <Icon name="check" size={14} />
+          <span
+            className={`av-step-icon${
+              beaconStatus.state === 'verified'
+                ? ' is-done'
+                : beaconStatus.state === 'verifying'
+                  ? ' is-active'
+                  : ''
+            }`}
+            aria-hidden="true"
+          >
+            {beaconStatus.state === 'verified'
+              ? <Icon name="check" size={14} />
+              : beaconStatus.state === 'verifying'
+                ? <span className="av-step-spinner" />
+                : <Icon name="bell" size={14} />}
           </span>
           <div>
-            <strong>{isIos ? 'iPhone online check-in' : 'In ' + (session.beacon?.name || session.class_group || 'Class')}</strong>
+            <strong>
+              {isIos
+                ? 'iPhone online check-in'
+                : beaconStatus.state === 'verified'
+                  ? `In ${beaconStatus.beaconName}`
+                  : `Checking ${beaconStatus.beaconName}`}
+            </strong>
             <small>
               {isIos
                 ? 'Token issued after device-key verification'
-                : 'Class beacon found nearby'}
+                : beaconStatus.state === 'verified'
+                  ? 'Class beacon found nearby'
+                  : beaconStatus.state === 'verifying'
+                    ? 'Verifying active session & room beacon…'
+                    : 'Waiting for session beacon confirmation'}
             </small>
           </div>
-          <span className="av-beacon-bars" aria-hidden="true">
-            <span style={{ height: 8 }} />
-            <span style={{ height: 13 }} />
-            <span style={{ height: 18 }} />
-            <span style={{ height: 24, opacity: 0.4 }} />
-          </span>
+          {beaconStatus.state === 'verified' && (
+            <span className="av-beacon-bars" aria-hidden="true">
+              <span style={{ height: 8 }} />
+              <span style={{ height: 13 }} />
+              <span style={{ height: 18 }} />
+              <span style={{ height: 24, opacity: 0.4 }} />
+            </span>
+          )}
         </div>
 
         <div className="av-step-row">
@@ -663,22 +747,35 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
         </div>
 
         {bleStatus && (
-          <div className="av-ble-diag" role="status" aria-live="polite" data-testid="av-ble-diag">
-            <div><span>Roll ID</span><strong className="av-tabular">{bleStatus.rollId ?? '--'}</strong></div>
-            <div><span>Nonce</span><strong className="av-tabular">{bleStatus.sessionNonce || '--'}</strong></div>
-            <div>
-              <span>BLE Advertiser</span>
-              <strong>
-                {bleStatus.error
-                  ? `Failed: ${bleStatus.error}`
-                  : bleStatus.started
-                    ? 'Started ✓'
-                    : bleStatus.stage === 'starting_advertising'
-                      ? 'Starting…'
-                      : 'Pending'}
-              </strong>
-            </div>
-            <div><span>Status</span><strong>{bleStatus.pollStatus || bleStatus.stage}</strong></div>
+          <div className="av-ble-diag-wrap">
+            <button
+              type="button"
+              className="av-ble-diag-toggle"
+              aria-expanded={showBleDiag}
+              onClick={() => setShowBleDiag((open) => !open)}
+            >
+              <span>BLE diagnostics ({bleStatus.pollStatus || bleStatus.stage})</span>
+              <span>{showBleDiag ? 'Hide' : 'Details'}</span>
+            </button>
+            {showBleDiag && (
+              <div className="av-ble-diag" role="status" aria-live="polite" data-testid="av-ble-diag">
+                <div><span>Roll ID</span><strong className="av-tabular">{bleStatus.rollId ?? '--'}</strong></div>
+                <div><span>Nonce</span><strong className="av-tabular">{bleStatus.sessionNonce || '--'}</strong></div>
+                <div>
+                  <span>BLE Advertiser</span>
+                  <strong>
+                    {bleStatus.error
+                      ? `Failed: ${bleStatus.error}`
+                      : bleStatus.started
+                        ? 'Started'
+                        : bleStatus.stage === 'starting_advertising'
+                          ? 'Starting…'
+                          : 'Pending'}
+                  </strong>
+                </div>
+                <div><span>Status</span><strong>{bleStatus.pollStatus || bleStatus.stage}</strong></div>
+              </div>
+            )}
           </div>
         )}
 
@@ -1006,7 +1103,9 @@ export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
       }
     };
     void refresh();
-    const timer = window.setInterval(() => { void refresh(); }, 5000);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void refresh();
+    }, 5000);
     return () => {
       active = false;
       window.clearInterval(timer);
@@ -1113,11 +1212,16 @@ function subjectAllowance(present, total) {
 }
 
 export function StudentAttendance({ apiUrl, modules, user, onHome }) {
+  const uid = user?.user_id || 'me';
+  const summaryKey = `att_v2_summary_${uid}`;
+  const hostelKey = `att_v2_hostel_${uid}`;
+  const sessionsKey = `att_v2_open_sessions_${uid}`;
+  const deviceKey = `att_v2_device_status_${uid}`;
   const [tab, setTab] = useState(modules?.class_attendance ? 'class' : 'hostel');
-  const [summary, setSummary] = useState([]);
-  const [hostel, setHostel] = useState(null);
-  const [openSessions, setOpenSessions] = useState([]);
-  const [deviceStatus, setDeviceStatus] = useState(null);
+  const [summary, setSummary] = useState(() => getCached(summaryKey) || []);
+  const [hostel, setHostel] = useState(() => getCached(hostelKey) || null);
+  const [openSessions, setOpenSessions] = useState(() => getCached(sessionsKey) || []);
+  const [deviceStatus, setDeviceStatus] = useState(() => getCached(deviceKey) || null);
   const [lastUpdatedAt, setLastUpdatedAt] = useState(() => Date.now());
   const [now, setNow] = useState(() => Date.now());
   const [selected, setSelected] = useState(null);
@@ -1134,15 +1238,29 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
     try {
       const reqOpts = { signal, timeoutMs: STATUS_POLL_TIMEOUT_MS, retryOnTransient: true };
       const requests = [];
-      if (modules?.class_attendance) requests.push(requestJson(apiUrl, '/student/class-summary', reqOpts).then(setSummary));
+      if (modules?.class_attendance) {
+        requests.push(requestJson(apiUrl, '/student/class-summary', reqOpts).then((data) => {
+          setSummary(data);
+          setCached(summaryKey, data);
+        }));
+      }
       if (modules?.hostel_attendance) {
-        requests.push(requestJson(apiUrl, '/student/hostel-history', reqOpts).then(setHostel));
+        requests.push(requestJson(apiUrl, '/student/hostel-history', reqOpts).then((data) => {
+          setHostel(data);
+          setCached(hostelKey, data);
+        }));
       }
       if (modules?.class_attendance || modules?.hostel_attendance) {
-        requests.push(requestJson(apiUrl, '/device/status', reqOpts).then(setDeviceStatus));
+        requests.push(requestJson(apiUrl, '/device/status', reqOpts).then((data) => {
+          setDeviceStatus(data);
+          setCached(deviceKey, data);
+        }));
       }
       if (modules?.class_attendance || modules?.hostel_attendance) {
-        requests.push(requestJson(apiUrl, '/student/open-sessions', reqOpts).then(setOpenSessions));
+        requests.push(requestJson(apiUrl, '/student/open-sessions', reqOpts).then((data) => {
+          setOpenSessions(data);
+          setCached(sessionsKey, data);
+        }));
       }
       await Promise.all(requests);
       if (signal?.aborted) return;
@@ -1154,7 +1272,7 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
     } finally {
       refreshInFlightRef.current = false;
     }
-  }, [apiUrl, modules?.class_attendance, modules?.hostel_attendance]);
+  }, [apiUrl, deviceKey, hostelKey, modules?.class_attendance, modules?.hostel_attendance, sessionsKey, summaryKey]);
 
   useEffect(() => {
     let active = true;
@@ -1168,7 +1286,9 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
       });
     };
     poll(false);
-    const timer = window.setInterval(() => { poll(true); }, 10000);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) poll(true);
+    }, 10000);
     return () => {
       active = false;
       window.clearInterval(timer);
@@ -1900,7 +2020,9 @@ function FacultyAttendance({ apiUrl }) {
         });
     };
     poll(false);
-    const timer = window.setInterval(() => { poll(true); }, 5000);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) poll(true);
+    }, 5000);
     return () => {
       active = false;
       window.clearInterval(timer);

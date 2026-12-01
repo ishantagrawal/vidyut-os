@@ -2,9 +2,16 @@
   "appId": "com.vidyutos.portal",
   "appName": "Vidyut OS",
   "webDir": "dist",
+  "server": {
+    "allowNavigation": [
+      "svnitcampus.in",
+      "*.svnitcampus.in",
+      "vidyut-api-f4fwggave3epbgan.indiasouthcentral-01.azurewebsites.net"
+    ]
+  },
   "plugins": {
     "CapacitorUpdater": {
-      "autoUpdate": true
+      "autoUpdate": false
     }
   },
   "android": {

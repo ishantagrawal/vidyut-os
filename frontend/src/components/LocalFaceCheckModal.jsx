@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { verifyLocalBlinkGesture } from '../utils/faceBiometrics';
+import { compressVideoTo160JpegDataUrl } from '../utils/cameraFrame';
 import { captureLivenessEmbedding, encodeAlignedFaceReference } from '../utils/faceEmbedding';
 import './LocalFaceCheckModal.css';
 
@@ -54,15 +55,7 @@ export default function LocalFaceCheckModal({ onResult, purpose = 'attendance', 
             onResultRef.current({ success: true, ...liveness });
             return;
           }
-          const canvas = document.createElement('canvas');
-          canvas.width = videoElement.videoWidth;
-          canvas.height = videoElement.videoHeight;
-          const context = canvas.getContext('2d', { alpha: false });
-          if (!context) throw new Error('Could not prepare a secure face frame. Try again.');
-          context.drawImage(videoElement, 0, 0, canvas.width, canvas.height);
-          const imageBase64 = canvas.toDataURL('image/jpeg', 0.78);
-          canvas.width = 0;
-          canvas.height = 0;
+          const imageBase64 = await compressVideoTo160JpegDataUrl(videoElement);
           const embeddingImageBase64 = purpose === 'enrollment'
             ? encodeAlignedFaceReference(videoElement, liveness)
             : undefined;

@@ -1,4 +1,21 @@
 import React, { lazy, Suspense, useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import {
+  Calendar,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  ExternalLink,
+  Image,
+  Info,
+  MapPin,
+  Megaphone,
+  Target,
+  Ticket,
+  Trash2,
+  Users,
+  Wrench,
+  XCircle,
+} from 'lucide-react';
 import { apiFetch } from '../api';
 import { getCached, setCached } from '../cache';
 import { getHostelOptions, inferHostelWing } from '../hostelOptions';
@@ -6,6 +23,7 @@ import { isEventCompleted } from '../eventUtils';
 import { ListRowSkeleton } from './SkeletonLoader';
 import { StudentAttendance as StudentAttendanceV2 } from './AttendanceOnlyPortals';
 import usePortalBackNavigation from '../hooks/usePortalBackNavigation';
+import { safeExternalUrl } from '../utils/html';
 import { Button, Icon, ProgressBar, Sidebar, StatTile, TabBar } from './ui/DesignSystem';
 
 const StudentBiometricAttendancePanel = lazy(() =>
@@ -26,7 +44,6 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
       ? 'attendance'
       : 'home'
   ));
-  usePortalBackNavigation(page, setPage);
   const [dataLoading, setDataLoading] = useState(false);
   const [syncProgress, setSyncProgress] = useState(0);
   const leavePassVersionRef = useRef(0);
@@ -41,9 +58,13 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const [clubs, setClubs] = useState(() => getCached('clubs') || []);
   const [notices, setNotices] = useState(() => getCached('notices') || []);
   const [ads, setAds] = useState([]);
-  const [homeClassSummary, setHomeClassSummary] = useState([]);
-  const [homeHostelHistory, setHomeHostelHistory] = useState(null);
-  const [homeOpenSessions, setHomeOpenSessions] = useState([]);
+  const uid = safeUser.user_id || 'me';
+  const attSummaryKey = `att_v2_summary_${uid}`;
+  const attHostelKey = `att_v2_hostel_${uid}`;
+  const attSessionsKey = `att_v2_open_sessions_${uid}`;
+  const [homeClassSummary, setHomeClassSummary] = useState(() => getCached(attSummaryKey) || []);
+  const [homeHostelHistory, setHomeHostelHistory] = useState(() => getCached(attHostelKey) || null);
+  const [homeOpenSessions, setHomeOpenSessions] = useState(() => getCached(attSessionsKey) || []);
   const [leavePasses, setLeavePasses] = useState(() => getCached(leavePassKey) || []);
   const [attendanceLogs, setAttendanceLogs] = useState([]);
   const [msg, setMsg] = useState(null);
@@ -53,6 +74,31 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const [selectedClub, setSelectedClub] = useState(null);
   const [clubSubView, setClubSubView] = useState('hub');
   const [selectedNotice, setSelectedNotice] = useState(null);
+
+  const handleStudentBack = useCallback(() => {
+    if (page === 'ticket_detail') {
+      setPage('my_complaints');
+      return true;
+    }
+    if (page === 'event_detail') {
+      setPage('events_list');
+      return true;
+    }
+    if (page === 'notice_detail') {
+      setPage('notices');
+      return true;
+    }
+    if (page === 'club_detail') {
+      if (clubSubView !== 'hub') {
+        setClubSubView('hub');
+        return true;
+      }
+      setPage('clubs_list');
+      return true;
+    }
+    return false;
+  }, [page, clubSubView]);
+  usePortalBackNavigation(page, setPage, handleStudentBack);
 
   const [category, setCategory] = useState('ELECTRICITY');
   const [summary, setSummary] = useState('');
@@ -213,9 +259,18 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
         const results = await Promise.all(requests);
         if (!active || controller.signal.aborted) return;
         results.forEach(([kind, data]) => {
-          if (kind === 'sessions') setHomeOpenSessions(data);
-          if (kind === 'class') setHomeClassSummary(data);
-          if (kind === 'hostel') setHomeHostelHistory(data);
+          if (kind === 'sessions') {
+            setHomeOpenSessions(data);
+            setCached(attSessionsKey, data);
+          }
+          if (kind === 'class') {
+            setHomeClassSummary(data);
+            setCached(attSummaryKey, data);
+          }
+          if (kind === 'hostel') {
+            setHomeHostelHistory(data);
+            setCached(attHostelKey, data);
+          }
         });
       } catch (error) {
         if (!active || controller.signal.aborted || error?.name === 'AbortError') return;
@@ -227,13 +282,15 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
       }
     };
     void loadHomeAttendance();
-    const timer = window.setInterval(() => { void loadHomeAttendance(); }, 15000);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void loadHomeAttendance();
+    }, 15000);
     return () => {
       active = false;
       window.clearInterval(timer);
       activeController?.abort();
     };
-  }, [apiUrl, modules?.class_attendance, modules?.hostel_attendance]);
+  }, [apiUrl, attHostelKey, attSessionsKey, attSummaryKey, modules?.class_attendance, modules?.hostel_attendance]);
   const profileWings = profileHostelOptions.find(
     (hostel) => hostel.name.toLowerCase() === profileDraft.hostel_block.toLowerCase()
   )?.wings || [];
@@ -686,7 +743,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
         className="ptm-student-sidebar"
       />
 
-      <div className="ptm-page-wrap">
+      <div className="ptm-page-wrap pb-24">
         {msg && <div className="ptm-toast" onClick={() => setMsg(null)}>{msg}</div>}
         {dataLoading && (
           <div className="ptm-sync-progress" role="status" aria-label="Syncing campus updates">
@@ -741,35 +798,40 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                   <StatTile label="Requests" value={complaints.filter((item) => item.status !== 'Completed').length} detail={actionNeeded ? `${actionNeeded} pending` : 'No pending requests'} tone={actionNeeded ? 'warning' : 'default'} />
                 </div>
 
-                {ads.map((ad) => (
-                  <a
-                    key={ad.ad_id}
-                    className="ptm-sponsored-banner"
-                    href={ad.target_url}
-                    target="_blank"
-                    rel="noopener noreferrer sponsored"
-                    aria-label={`${ad.sponsor_tag}: ${ad.title}. ${ad.cta_text || 'Learn more'}`}
-                  >
-                    <div className="ptm-sponsored-copy">
-                      <div className="ptm-sponsored-tag">
-                        Sponsored · {ad.sponsor_tag}
+                {ads.map((ad) => {
+                  const safeAdUrl = safeExternalUrl(ad.target_url);
+                  if (!safeAdUrl) return null;
+                  const safeImageUrl = safeExternalUrl(ad.image_url);
+                  return (
+                    <a
+                      key={ad.ad_id}
+                      className="ptm-sponsored-banner"
+                      href={safeAdUrl}
+                      target="_blank"
+                      rel="noopener noreferrer sponsored"
+                      aria-label={`${ad.sponsor_tag}: ${ad.title}. ${ad.cta_text || 'Learn more'}`}
+                    >
+                      <div className="ptm-sponsored-copy">
+                        <div className="ptm-sponsored-tag">
+                          Sponsored · {ad.sponsor_tag}
+                        </div>
+                        {ad.badge_text && <div className="ptm-sponsored-badge">{ad.badge_text}</div>}
+                        <div className="ptm-sponsored-title">{ad.title}</div>
+                        <div className="ptm-sponsored-subtitle">{ad.subtitle}</div>
+                        <div className="ptm-sponsored-action">{ad.cta_text || 'Learn more'} <Icon name="arrow" size={16} /></div>
                       </div>
-                      {ad.badge_text && <div className="ptm-sponsored-badge">{ad.badge_text}</div>}
-                      <div className="ptm-sponsored-title">{ad.title}</div>
-                      <div className="ptm-sponsored-subtitle">{ad.subtitle}</div>
-                      <div className="ptm-sponsored-action">{ad.cta_text || 'Learn more'} <Icon name="arrow" size={16} /></div>
-                    </div>
-                    {ad.image_url && (
-                      <img
-                        src={ad.image_url}
-                        alt=""
-                        loading="lazy"
-                        referrerPolicy="no-referrer"
-                        className="ptm-sponsored-image"
-                      />
-                    )}
-                  </a>
-                ))}
+                      {safeImageUrl && (
+                        <img
+                          src={safeImageUrl}
+                          alt=""
+                          loading="lazy"
+                          referrerPolicy="no-referrer"
+                          className="ptm-sponsored-image"
+                        />
+                      )}
+                    </a>
+                  );
+                })}
                 <section className="ptm-home-quick-actions">
                   <h2>Quick actions</h2>
                   <div className="ptm-home-quick-grid">
@@ -857,13 +919,15 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                   </div>
                 </div>
                 <div className="ptm-card">
-                  {complaints.length === 0 ? (
+                  {dataLoading && complaints.length === 0 ? (
+                    <ListRowSkeleton count={4} />
+                  ) : complaints.length === 0 ? (
                     <div style={{ textAlign: 'center', padding: '24px', color: '#6B7280' }}>No complaints logged yet.</div>
                   ) : (
                     <div className="ptm-list">
                       {complaints.map((c) => (
                         <div key={c.ticket_id} className="ptm-list-row" onClick={() => { setSelectedTicket(c); setPage('ticket_detail'); }}>
-                          <div className="ptm-avatar-pastel">🛠️</div>
+                          <div className="ptm-avatar-pastel"><Wrench size={18} /></div>
                           <div className="ptm-list-main">
                             <div className="ptm-list-title">{c.summary}</div>
                             <div className="ptm-list-sub">{c.ticket_id} • {c.routed_to}</div>
@@ -875,11 +939,12 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                             <button
                               type="button"
                               className="ptm-btn-danger"
-                              style={{ width: 'auto', padding: '6px 12px', fontSize: '11px', marginRight: '6px' }}
+                              style={{ width: 'auto', padding: '6px 12px', fontSize: '11px', marginRight: '6px', display: 'inline-flex', alignItems: 'center', gap: 4 }}
                               onClick={(e) => handleDeleteComplaint(c.ticket_id, e)}
                               disabled={deletingTicketId === c.ticket_id || submitting}
                             >
-                              {deletingTicketId === c.ticket_id ? 'Deleting…' : '🗑️ Delete'}
+                              <Trash2 size={13} />
+                              {deletingTicketId === c.ticket_id ? 'Deleting…' : 'Delete'}
                             </button>
                           )}
                           <span className="ptm-status-badge" style={{ background: c.status === 'Completed' ? '#DCFCE7' : '#FEF3C7', color: c.status === 'Completed' ? '#15803D' : '#B45309' }}>
@@ -903,17 +968,19 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                 <div className="ptm-card">
                   <p>{selectedTicket.description}</p>
                   <div className="ptm-list">
-                    <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title">1️⃣ Complaint Registered</div><div className="ptm-list-sub">{selectedTicket.created_at} • Routed to {selectedTicket.routed_to}</div></div></div>
-                    <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title">2️⃣ Staff Action Remark</div><div className="ptm-list-sub">{selectedTicket.staff_remark || 'Assigned to maintenance wing'}</div></div></div>
-                    <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title">3️⃣ Current Status</div><div className="ptm-list-sub">{selectedTicket.status}</div></div></div>
+                    <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title">1. Complaint Registered</div><div className="ptm-list-sub">{selectedTicket.created_at} • Routed to {selectedTicket.routed_to}</div></div></div>
+                    <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title">2. Staff Action Remark</div><div className="ptm-list-sub">{selectedTicket.staff_remark || 'Assigned to maintenance wing'}</div></div></div>
+                    <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title">3. Current Status</div><div className="ptm-list-sub">{selectedTicket.status}</div></div></div>
                   </div>
                   {selectedTicket.status !== 'Completed' && (
                     <div className="ptm-grid-2" style={{ marginTop: '16px' }}>
-                      <button className="ptm-btn-primary" onClick={() => handleVerify(selectedTicket.ticket_id, true)} disabled={ticketActionId === selectedTicket.ticket_id}>
-                        {ticketActionId === selectedTicket.ticket_id ? 'Updating…' : '✅ Yes, Issue is Resolved'}
+                      <button className="ptm-btn-primary" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }} onClick={() => handleVerify(selectedTicket.ticket_id, true)} disabled={ticketActionId === selectedTicket.ticket_id}>
+                        <CheckCircle2 size={16} />
+                        {ticketActionId === selectedTicket.ticket_id ? 'Updating…' : 'Yes, Issue is Resolved'}
                       </button>
-                      <button className="ptm-btn-danger" onClick={() => handleVerify(selectedTicket.ticket_id, false)} disabled={ticketActionId === selectedTicket.ticket_id}>
-                        ❌ Not Resolved (Reopen)
+                      <button className="ptm-btn-danger" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }} onClick={() => handleVerify(selectedTicket.ticket_id, false)} disabled={ticketActionId === selectedTicket.ticket_id}>
+                        <XCircle size={16} />
+                        Not Resolved (Reopen)
                       </button>
                     </div>
                   )}
@@ -928,7 +995,9 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                   <h1 className="ptm-page-title">Official College Clubs &amp; Chapters</h1>
                 </div>
                 <div className="ptm-card">
-                  {clubs.length === 0 ? (
+                  {dataLoading && clubs.length === 0 ? (
+                    <ListRowSkeleton count={4} />
+                  ) : clubs.length === 0 ? (
                     <div className="ptm-list-sub">No clubs registered yet.</div>
                   ) : (
                     <div className="ptm-list">
@@ -958,10 +1027,10 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                 </div>
                 <div className="ptm-card">
                   <div className="ptm-icon-grid">
-                    <button className="ptm-icon-tile" onClick={() => setClubSubView('hub')}><div className="ptm-icon-circle">🎪</div><span className="ptm-icon-label">Club Events</span></button>
-                    <button className="ptm-icon-tile" onClick={() => setClubSubView('members')}><div className="ptm-icon-circle">👥</div><span className="ptm-icon-label">Members ({selectedClub.members?.length || 0})</span></button>
-                    <button className="ptm-icon-tile" onClick={() => setClubSubView('gallery')}><div className="ptm-icon-circle">📸</div><span className="ptm-icon-label">Gallery Links</span></button>
-                    <button className="ptm-icon-tile" onClick={() => setClubSubView('info')}><div className="ptm-icon-circle">ℹ️</div><span className="ptm-icon-label">Club Info</span></button>
+                    <button className="ptm-icon-tile" onClick={() => setClubSubView('hub')}><div className="ptm-icon-circle"><Ticket size={20} /></div><span className="ptm-icon-label">Club Events</span></button>
+                    <button className="ptm-icon-tile" onClick={() => setClubSubView('members')}><div className="ptm-icon-circle"><Users size={20} /></div><span className="ptm-icon-label">Members ({selectedClub.members?.length || 0})</span></button>
+                    <button className="ptm-icon-tile" onClick={() => setClubSubView('gallery')}><div className="ptm-icon-circle"><Image size={20} /></div><span className="ptm-icon-label">Gallery Links</span></button>
+                    <button className="ptm-icon-tile" onClick={() => setClubSubView('info')}><div className="ptm-icon-circle"><Info size={20} /></div><span className="ptm-icon-label">Club Info</span></button>
                   </div>
                 </div>
 
@@ -974,10 +1043,13 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                       ) : (
                         visibleEvents.filter((e) => e.club_id.toUpperCase() === selectedClub.club_id.toUpperCase()).map((ev) => (
                           <div key={ev.event_id} className="ptm-list-row" onClick={() => { setSelectedEvent(ev); setPage('event_detail'); }}>
-                            <div className="ptm-avatar-pastel">🎪</div>
+                            <div className="ptm-avatar-pastel"><Ticket size={18} /></div>
                             <div className="ptm-list-main">
                               <div className="ptm-list-title">{ev.title}</div>
-                              <div className="ptm-list-sub">📍 {ev.venue} • 📅 {ev.date}</div>
+                              <div className="ptm-list-sub" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><MapPin size={13} /> {ev.venue}</span>
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Calendar size={13} /> {ev.date}</span>
+                              </div>
                             </div>
                             <span>›</span>
                           </div>
@@ -1004,20 +1076,25 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
 
                 {clubSubView === 'gallery' && (
                   <div className="ptm-card">
-                    <div className="ptm-section-title">Club Media & Drive Links</div>
+                    <div className="ptm-section-title">Club Media &amp; Drive Links</div>
                     <div className="ptm-list">
-                      {selectedClub.gallery?.map((g, i) => (
-                        <div key={i} className="ptm-list-row">
-                          <div className="ptm-avatar-pastel">📸</div>
-                          <div className="ptm-list-main">
-                            <div className="ptm-list-title">{g.caption}</div>
-                            <div className="ptm-list-sub">{g.timestamp}</div>
+                      {selectedClub.gallery?.map((g, i) => {
+                        const safeMediaUrl = safeExternalUrl(g.media_url);
+                        return (
+                          <div key={i} className="ptm-list-row">
+                            <div className="ptm-avatar-pastel"><Image size={18} /></div>
+                            <div className="ptm-list-main">
+                              <div className="ptm-list-title">{g.caption}</div>
+                              <div className="ptm-list-sub">{g.timestamp}</div>
+                            </div>
+                            {safeMediaUrl && (
+                              <a href={safeMediaUrl} target="_blank" rel="noopener noreferrer" className="ptm-btn-secondary" style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                Open Link <ExternalLink size={13} />
+                              </a>
+                            )}
                           </div>
-                          <a href={g.media_url} target="_blank" rel="noreferrer" className="ptm-btn-secondary" style={{ textDecoration: 'none' }}>
-                            Open Link ↗
-                          </a>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -1041,17 +1118,25 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                   <h1 className="ptm-page-title">EventRadar — Campus Events</h1>
                 </div>
                 <div className="ptm-card">
-                  {visibleEvents.length === 0 ? (
+                  {dataLoading && visibleEvents.length === 0 ? (
+                    <ListRowSkeleton count={4} />
+                  ) : visibleEvents.length === 0 ? (
                     <div className="ptm-list-sub">No upcoming events right now.</div>
                   ) : (
                     <div className="ptm-list">
                       {visibleEvents.map((ev) => (
                         <div key={ev.event_id} className="ptm-list-row" onClick={() => { setSelectedEvent(ev); setPage('event_detail'); }}>
-                          <div className="ptm-avatar-pastel">🎪</div>
+                          <div className="ptm-avatar-pastel"><Ticket size={18} /></div>
                           <div className="ptm-list-main">
                             <div className="ptm-list-title">{ev.title}</div>
-                            <div className="ptm-list-sub">{ev.club_id} • 📍 {ev.venue} • 📅 {ev.date}</div>
-                            <span className="ptm-tag-pill">👥 {ev.rsvps?.length || 0} Attending</span>
+                            <div className="ptm-list-sub" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                              <span>{ev.club_id}</span>
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><MapPin size={13} /> {ev.venue}</span>
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Calendar size={13} /> {ev.date}</span>
+                            </div>
+                            <span className="ptm-tag-pill" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <Users size={12} /> {ev.rsvps?.length || 0} Attending
+                            </span>
                           </div>
                           <span>›</span>
                         </div>
@@ -1073,46 +1158,59 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                   <div className="ptm-section-title">Important Event Information</div>
                   <p style={{ whiteSpace: 'pre-line', color: '#1F2937', marginBottom: '16px' }}>{selectedEvent.description}</p>
                   <div className="ptm-list">
-                    <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title">📍 Venue & Timing</div><div className="ptm-list-sub">{selectedEvent.venue} • {selectedEvent.date} ({selectedEvent.start_time} - {selectedEvent.end_time})</div></div></div>
-                    <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title">👥 Confirmed Student Attendance</div><div className="ptm-list-sub">{selectedEvent.rsvps?.length || 0} Students Attending</div></div></div>
+                    <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><MapPin size={15} color="#002970" /> Venue &amp; Timing</div><div className="ptm-list-sub">{selectedEvent.venue} • {selectedEvent.date} ({selectedEvent.start_time} - {selectedEvent.end_time})</div></div></div>
+                    <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Users size={15} color="#002970" /> Confirmed Student Attendance</div><div className="ptm-list-sub">{selectedEvent.rsvps?.length || 0} Students Attending</div></div></div>
                   </div>
 
                   <div className="ptm-form-stack" style={{ marginTop: '14px' }}>
-                    {selectedEvent.image_url && (
-                      <a href={selectedEvent.image_url} target="_blank" rel="noreferrer" className="ptm-btn-secondary" style={{ display: 'block', textAlign: 'center', textDecoration: 'none' }}>
-                        🖼️ View Event Poster / Google Drive Attachment ↗
+                    {safeExternalUrl(selectedEvent.image_url) && (
+                      <a href={safeExternalUrl(selectedEvent.image_url)} target="_blank" rel="noopener noreferrer" className="ptm-btn-secondary" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, textDecoration: 'none' }}>
+                        <Image size={15} /> View Event Poster / Google Drive Attachment <ExternalLink size={14} />
                       </a>
                     )}
-                    {selectedEvent.registration_link && (
-                      <a href={selectedEvent.registration_link} target="_blank" rel="noreferrer" className="ptm-btn-secondary" style={{ display: 'block', textAlign: 'center', textDecoration: 'none' }}>
-                        📝 Open Registration / Google Form ↗
+                    {safeExternalUrl(selectedEvent.registration_link) && (
+                      <a href={safeExternalUrl(selectedEvent.registration_link)} target="_blank" rel="noopener noreferrer" className="ptm-btn-secondary" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, textDecoration: 'none' }}>
+                        <ExternalLink size={15} /> Open Registration / Google Form
                       </a>
                     )}
                   </div>
 
                   {selectedEvent.photo_albums?.length > 0 && (
                     <div className="ptm-card">
-                      <div className="ptm-section-title">📸 Event photos</div>
+                      <div className="ptm-section-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <Image size={16} color="#002970" /> Event photos
+                      </div>
                       <div className="ptm-list">
-                        {selectedEvent.photo_albums.map((album) => (
-                          <div key={album.album_id} className="ptm-list-row">
-                            <div className="ptm-avatar-pastel">📷</div>
-                            <div className="ptm-list-main">
-                              <div className="ptm-list-title">{album.caption}</div>
-                              <div className="ptm-list-sub">Shared by the event organizers</div>
+                        {selectedEvent.photo_albums.map((album) => {
+                          const safeAlbumUrl = safeExternalUrl(album.album_url);
+                          return (
+                            <div key={album.album_id} className="ptm-list-row">
+                              <div className="ptm-avatar-pastel"><Image size={18} /></div>
+                              <div className="ptm-list-main">
+                                <div className="ptm-list-title">{album.caption}</div>
+                                <div className="ptm-list-sub">Shared by the event organizers</div>
+                              </div>
+                              {safeAlbumUrl && (
+                                <a href={safeAlbumUrl} target="_blank" rel="noopener noreferrer" className="ptm-btn-secondary" style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                  View album <ExternalLink size={13} />
+                                </a>
+                              )}
                             </div>
-                            <a href={album.album_url} target="_blank" rel="noreferrer" className="ptm-btn-secondary" style={{ textDecoration: 'none' }}>
-                              View album ↗
-                            </a>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   )}
 
                   {!isEventCompleted(selectedEvent) ? (
-                    <button className="ptm-btn-primary" style={{ marginTop: '14px' }} onClick={() => handleRsvp(selectedEvent.event_id)} disabled={rsvpPending}>
-                      {rsvpPending ? 'Updating RSVP…' : selectedEvent.rsvps?.includes(safeUser.user_id) ? '✅ You Are Attending (Tap to Cancel)' : '🎟️ Yes, I Am Attending (RSVP)'}
+                    <button className="ptm-btn-primary" style={{ marginTop: '14px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 8 }} onClick={() => handleRsvp(selectedEvent.event_id)} disabled={rsvpPending}>
+                      {rsvpPending ? (
+                        'Updating RSVP…'
+                      ) : selectedEvent.rsvps?.includes(safeUser.user_id) ? (
+                        <><CheckCircle2 size={16} /> You Are Attending (Tap to Cancel)</>
+                      ) : (
+                        <><Ticket size={16} /> Yes, I Am Attending (RSVP)</>
+                      )}
                     </button>
                   ) : selectedEvent.feedback_submitted ? (
                     <div className="ptm-sync-note" role="status">Thanks — your feedback was submitted anonymously.</div>
@@ -1123,11 +1221,11 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                         <p className="ptm-list-sub">Tell the organizers what worked and what they can improve.</p>
                       </div>
                       <select className="ptm-input" value={feedbackRating} onChange={(e) => setFeedbackRating(Number(e.target.value))}>
-                        <option value={5}>⭐⭐⭐⭐⭐ 5 - Excellent</option>
-                        <option value={4}>⭐⭐⭐⭐ 4 - Very good</option>
-                        <option value={3}>⭐⭐⭐ 3 - Good</option>
-                        <option value={2}>⭐⭐ 2 - Needs improvement</option>
-                        <option value={1}>⭐ 1 - Poor</option>
+                        <option value={5}>5 / 5 - Excellent</option>
+                        <option value={4}>4 / 5 - Very good</option>
+                        <option value={3}>3 / 5 - Good</option>
+                        <option value={2}>2 / 5 - Needs improvement</option>
+                        <option value={1}>1 / 5 - Poor</option>
                       </select>
                       <textarea rows="3" maxLength={2000} className="ptm-input" placeholder="What went well? What could be improved next time?" value={feedbackReview} onChange={(e) => setFeedbackReview(e.target.value)} required />
                       <button type="submit" className="ptm-btn-primary" disabled={feedbackSubmitting}>
@@ -1146,13 +1244,15 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                   <h1 className="ptm-page-title">Campus Notice Board</h1>
                 </div>
                 <div className="ptm-card">
-                  {notices.length === 0 ? (
+                  {dataLoading && notices.length === 0 ? (
+                    <ListRowSkeleton count={4} />
+                  ) : notices.length === 0 ? (
                     <div className="ptm-list-sub">No official notices published yet.</div>
                   ) : (
                     <div className="ptm-list">
                       {notices.map((n) => (
                         <div key={n.notice_id} className="ptm-list-row" onClick={() => { setSelectedNotice(n); setPage('notice_detail'); }}>
-                          <div className="ptm-avatar-pastel">📢</div>
+                          <div className="ptm-avatar-pastel"><Megaphone size={18} /></div>
                           <div className="ptm-list-main">
                             <div className="ptm-list-title">{n.title}</div>
                             <div className="ptm-list-sub">{n.club_id} • For: {n.target_year} ({n.target_branch})</div>
@@ -1176,19 +1276,20 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                 <div className="ptm-card">
                   <div className="ptm-section-title">Important Notice Details</div>
                   <p style={{ whiteSpace: 'pre-line', color: '#1F2937', marginBottom: '14px' }}>{selectedNotice.message}</p>
-                  <div className="ptm-list-sub" style={{ marginBottom: '16px' }}>
-                    🎯 <strong>Target Audience:</strong> {selectedNotice.target_year} • {selectedNotice.target_branch}
+                  <div className="ptm-list-sub" style={{ marginBottom: '16px', display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <Target size={15} color="#002970" />
+                    <strong>Target Audience:</strong> {selectedNotice.target_year} • {selectedNotice.target_branch}
                   </div>
 
                   <div className="ptm-form-stack">
-                    {selectedNotice.image_url && (
-                      <a href={selectedNotice.image_url} target="_blank" rel="noreferrer" className="ptm-btn-secondary" style={{ display: 'block', textAlign: 'center', textDecoration: 'none' }}>
-                        🖼️ View Attached Poster / Google Drive Image ↗
+                    {safeExternalUrl(selectedNotice.image_url) && (
+                      <a href={safeExternalUrl(selectedNotice.image_url)} target="_blank" rel="noopener noreferrer" className="ptm-btn-secondary" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, textDecoration: 'none' }}>
+                        <Image size={15} /> View Attached Poster / Google Drive Image <ExternalLink size={14} />
                       </a>
                     )}
-                    {selectedNotice.registration_link && (
-                      <a href={selectedNotice.registration_link} target="_blank" rel="noreferrer" className="ptm-btn-primary" style={{ display: 'block', textAlign: 'center', textDecoration: 'none' }}>
-                        🔗 Open Official Form / Registration Link ↗
+                    {safeExternalUrl(selectedNotice.registration_link) && (
+                      <a href={safeExternalUrl(selectedNotice.registration_link)} target="_blank" rel="noopener noreferrer" className="ptm-btn-primary" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, textDecoration: 'none' }}>
+                        <ExternalLink size={15} /> Open Official Form / Registration Link
                       </a>
                     )}
                   </div>
@@ -1204,9 +1305,9 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                 </div>
                 <div className="ptm-card">
                   <div className="ptm-row-between" style={{ marginBottom: '14px' }}>
-                    <button className="ptm-btn-secondary" aria-label="Previous month" onClick={() => changeMonth(-1)}>◀</button>
+                    <button className="ptm-btn-secondary" aria-label="Previous month" onClick={() => changeMonth(-1)}><ChevronLeft size={16} /></button>
                     <h3 style={{ margin: 0 }}>{monthNames[calMonth]} {calYear}</h3>
-                    <button className="ptm-btn-secondary" aria-label="Next month" onClick={() => changeMonth(1)}>▶</button>
+                    <button className="ptm-btn-secondary" aria-label="Next month" onClick={() => changeMonth(1)}><ChevronRight size={16} /></button>
                   </div>
                   <div className="ptm-cal-grid">
                     {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d) => <div key={d} className="ptm-cal-weekday">{d}</div>)}
@@ -1238,8 +1339,13 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                   ) : (
                     selectedDateEvents.map((ev) => (
                       <div key={ev.event_id} className="ptm-list-row" onClick={() => { setSelectedEvent(ev); setPage('event_detail'); }}>
-                        <div className="ptm-avatar-pastel">🎪</div>
-                        <div className="ptm-list-main"><div className="ptm-list-title">{ev.title}</div><div className="ptm-list-sub">📍 {ev.venue}</div></div>
+                        <div className="ptm-avatar-pastel"><Ticket size={18} /></div>
+                        <div className="ptm-list-main">
+                          <div className="ptm-list-title">{ev.title}</div>
+                          <div className="ptm-list-sub" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                            <MapPin size={13} /> {ev.venue}
+                          </div>
+                        </div>
                         <span>›</span>
                       </div>
                     ))

@@ -73,6 +73,7 @@ export default function WardenPortal({ user, apiUrl, modules }) {
 
   const [searchQuery, setSearchQuery] = useState('');
   const [editingStudent, setEditingStudent] = useState(null);
+  const [resettingDeviceUserId, setResettingDeviceUserId] = useState(null);
   const [editForm, setEditForm] = useState({ hostel_block: '', wing: '', room: '', phone: '', guardian_phone: '' });
 
   const [newStudent, setNewStudent] = useState({
@@ -157,7 +158,7 @@ export default function WardenPortal({ user, apiUrl, modules }) {
     let inFlight = false;
     let activeController = null;
     const timer = window.setInterval(async () => {
-      if (!active || inFlight) return;
+      if (!active || inFlight || document.hidden) return;
       inFlight = true;
       const controller = new AbortController();
       activeController = controller;
@@ -224,6 +225,35 @@ export default function WardenPortal({ user, apiUrl, modules }) {
       await loadWardenData();
     } catch (error) {
       setMsg(error.message || 'Could not update this student.');
+    }
+  };
+
+  const handleResetStudentDevice = async (student) => {
+    if (resettingDeviceUserId) return;
+    if (!window.confirm(
+      `Reset hardware device binding for ${student.full_name} (${student.user_id})? They will be able to enroll a new phone on next login.`
+    )) {
+      return;
+    }
+    setResettingDeviceUserId(student.user_id);
+    try {
+      const response = await apiFetch(
+        `${apiUrl}/api/attendance-v2/device/reset/${encodeURIComponent(student.user_id)}`,
+        { method: 'POST' }
+      );
+      const data = await readResponse(response, 'Could not reset device binding.');
+      const nextStudents = students.map((item) => (
+        item.user_id === student.user_id
+          ? { ...item, biometric_status: 'Unenrolled', has_device_bound: false }
+          : item
+      ));
+      setStudents(nextStudents);
+      setCached(sKey, nextStudents);
+      setMsg(data.message || `Device binding reset for ${student.full_name} (${student.user_id}).`);
+    } catch (error) {
+      setMsg(error.message || 'Could not reset device binding.');
+    } finally {
+      setResettingDeviceUserId(null);
     }
   };
 
@@ -639,10 +669,23 @@ export default function WardenPortal({ user, apiUrl, modules }) {
                             <div className="ptm-list-sub">
                               🚪 {st.wing || 'Wing'} • Room {st.room || '-'} • {st.year || '1st Year'} • {st.department || 'Department not set'} • 📞 {st.phone || 'N/A'}
                             </div>
-                            <div className="ptm-list-sub">{st.biometric_status === 'Locked' ? '🔒 Device token enrolled' : `⚠️ ${st.biometric_status || 'Unenrolled'}`}</div>
+                            <div className="ptm-list-sub">
+                              {st.biometric_status === 'Locked' || st.has_device_bound
+                                ? 'Device token enrolled'
+                                : `Status: ${st.biometric_status || 'Unenrolled'}`}
+                            </div>
                           </div>
                           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', justifyContent: 'flex-end', maxWidth: '100%' }}>
-                            <button type="button" className="ptm-btn-secondary" style={{ width: 'auto', padding: '7px 14px', fontSize: '12px' }} onClick={() => handleOpenEditStudent(st)}>✏️ Edit</button>
+                            <button
+                              type="button"
+                              className="ptm-btn-secondary"
+                              style={{ width: 'auto', padding: '7px 14px', fontSize: '12px' }}
+                              onClick={() => handleResetStudentDevice(st)}
+                              disabled={resettingDeviceUserId === st.user_id}
+                            >
+                              {resettingDeviceUserId === st.user_id ? 'Resetting…' : 'Reset Device Binding'}
+                            </button>
+                            <button type="button" className="ptm-btn-secondary" style={{ width: 'auto', padding: '7px 14px', fontSize: '12px' }} onClick={() => handleOpenEditStudent(st)}>Edit</button>
                           </div>
                         </div>
                       ))}

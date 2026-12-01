@@ -16,18 +16,26 @@ function scopedKey(key) {
   return `${window.location.hostname.toLowerCase()}_${key}`;
 }
 
-export function getCached(key) {
+function normalizeEntry(rawValue) {
+  if (rawValue && typeof rawValue === 'object' && rawValue.__vidyutCacheEntry === true) {
+    return { data: rawValue.data, updatedAt: Number(rawValue.updatedAt || 0) };
+  }
+  return { data: rawValue, updatedAt: 0 };
+}
+
+export function getCachedEntry(key) {
   if (!key) return null;
   const cacheKey = scopedKey(key);
   if (memoryCache.has(cacheKey)) {
-    return memoryCache.get(cacheKey);
+    return normalizeEntry(memoryCache.get(cacheKey));
   }
   try {
     const raw = localStorage.getItem(STORAGE_PREFIX + cacheKey);
     if (raw) {
       const parsed = JSON.parse(raw);
-      memoryCache.set(cacheKey, parsed);
-      return parsed;
+      const entry = normalizeEntry(parsed);
+      memoryCache.set(cacheKey, { __vidyutCacheEntry: true, ...entry });
+      return entry;
     }
   } catch (e) {
     console.error('Cache read error:', e);
@@ -35,14 +43,37 @@ export function getCached(key) {
   return null;
 }
 
+export function getCached(key) {
+  const entry = getCachedEntry(key);
+  return entry ? entry.data : null;
+}
+
+export function isCacheFresh(key, maxAgeMs = 30000) {
+  const entry = getCachedEntry(key);
+  if (!entry || !entry.updatedAt) return false;
+  return Date.now() - entry.updatedAt <= maxAgeMs;
+}
+
 export function setCached(key, data) {
   if (!key) return;
   const cacheKey = scopedKey(key);
-  memoryCache.set(cacheKey, data);
+  const entry = { __vidyutCacheEntry: true, data, updatedAt: Date.now() };
+  memoryCache.set(cacheKey, entry);
   try {
-    localStorage.setItem(STORAGE_PREFIX + cacheKey, JSON.stringify(data));
+    localStorage.setItem(STORAGE_PREFIX + cacheKey, JSON.stringify(entry));
   } catch (e) {
     console.error('Cache write error:', e);
+  }
+}
+
+export function invalidateCache(key) {
+  if (!key) return;
+  const cacheKey = scopedKey(key);
+  memoryCache.delete(cacheKey);
+  try {
+    localStorage.removeItem(STORAGE_PREFIX + cacheKey);
+  } catch (e) {
+    console.error('Cache invalidate error:', e);
   }
 }
 

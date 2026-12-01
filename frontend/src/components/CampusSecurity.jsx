@@ -450,7 +450,9 @@ export function WardenAttendancePanel({ apiUrl, user }) {
     };
     // oxlint-disable-next-line react/set-state-in-effect
     void poll(false);
-    const timer = window.setInterval(() => { void poll(true); }, 10000);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void poll(true);
+    }, 10000);
     return () => {
       active = false;
       window.clearInterval(timer);

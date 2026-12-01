@@ -5,6 +5,7 @@ import { getCached, setCached } from './cache';
 import BrandLoadingScreen from './components/BrandLoadingScreen';
 import { CapacitorUpdater } from '@capgo/capacitor-updater';
 import { Capacitor } from '@capacitor/core';
+import { Preferences } from '@capacitor/preferences';
 import PrivacyAndDataDeletion from './components/PrivacyAndDataDeletion';
 import AttendanceOnlyPortals, { StudentEnrollmentWindowPrompt } from './components/AttendanceOnlyPortals.jsx';
 import PasswordChangeForm from './components/PasswordChangeForm.jsx';
@@ -58,6 +59,40 @@ function profileDraftFromUser(user) {
   };
 }
 
+const DEFAULT_CAMPUS_DOMAIN = 'svnitcampus.in';
+const TENANT_DOMAIN_STORAGE_KEY = 'vidyut_tenant_domain';
+const TENANT_CACHE_STORAGE_KEY = 'vidyut_verified_tenant_config_v1';
+
+function readStoredTenantCache() {
+  try {
+    const raw = localStorage.getItem(TENANT_CACHE_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function persistTenantPreferences(domain, tenantConfig) {
+  try {
+    if (domain) localStorage.setItem(TENANT_DOMAIN_STORAGE_KEY, domain);
+    if (tenantConfig) {
+      localStorage.setItem(TENANT_CACHE_STORAGE_KEY, JSON.stringify(tenantConfig));
+    }
+  } catch {
+    // ignore localStorage write errors
+  }
+  try {
+    if (domain) {
+      await Preferences.set({ key: TENANT_DOMAIN_STORAGE_KEY, value: domain });
+    }
+    if (tenantConfig) {
+      await Preferences.set({ key: TENANT_CACHE_STORAGE_KEY, value: JSON.stringify(tenantConfig) });
+    }
+  } catch {
+    // ignore Capacitor Preferences fallback errors
+  }
+}
+
 export default function App() {
   return (
     <Routes>
@@ -71,6 +106,11 @@ export default function App() {
 
 function AuthenticatedApp() {
   const isNativeApp = Capacitor.isNativePlatform();
+  const isStandalonePwa = typeof window !== 'undefined' && (
+    window.matchMedia?.('(display-mode: standalone)')?.matches
+    || window.navigator?.standalone === true
+  );
+  const hideInstallButton = isNativeApp || isStandalonePwa;
   const [user, setUser] = useState(null);
   const [authReady, setAuthReady] = useState(false);
   const [loginError, setLoginError] = useState(null);
@@ -86,25 +126,69 @@ function AuthenticatedApp() {
   const [forgotPassword, setForgotPassword] = useState(false);
   const [passwordRequestLoading, setPasswordRequestLoading] = useState(false);
   const [loginNotice, setLoginNotice] = useState('');
-  const [tenant, setTenant] = useState(null);
-  const [tenantDomain, setTenantDomain] = useState(
-    () => localStorage.getItem('vidyut_tenant_domain') || (isNativeApp ? 'svnitcampus.in' : '')
-  );
+  const [tenant, setTenant] = useState(() => readStoredTenantCache());
+  const [tenantDomain, setTenantDomain] = useState(() => {
+    const stored = localStorage.getItem(TENANT_DOMAIN_STORAGE_KEY);
+    if (stored) return stored;
+    if (isNativeApp) {
+      localStorage.setItem(TENANT_DOMAIN_STORAGE_KEY, DEFAULT_CAMPUS_DOMAIN);
+      return DEFAULT_CAMPUS_DOMAIN;
+    }
+    return '';
+  });
   const [tenantDomainConnected, setTenantDomainConnected] = useState(
-    () => !isNativeApp || Boolean(localStorage.getItem('vidyut_tenant_domain'))
+    () => !isNativeApp || Boolean(localStorage.getItem(TENANT_DOMAIN_STORAGE_KEY) || DEFAULT_CAMPUS_DOMAIN)
   );
+  const [editingCampusDomain, setEditingCampusDomain] = useState(false);
   const [tenantDomainLoading, setTenantDomainLoading] = useState(false);
   const [tenantDomainError, setTenantDomainError] = useState('');
-  const [hostels, setHostels] = useState(() => getCached('tenant_hostels') || []);
-  const [hostelConfig, setHostelConfig] = useState(() => getCached('tenant_hostel_config') || []);
+  const [hostels, setHostels] = useState(() => getCached('tenant_hostels') || readStoredTenantCache()?.hostels || []);
+  const [hostelConfig, setHostelConfig] = useState(() => getCached('tenant_hostel_config') || readStoredTenantCache()?.hostel_config || []);
   const [profileDraft, setProfileDraft] = useState({ residence_type: 'hosteller', hostel_block: '', wing: '', room: '', phone: '' });
   const [profileSaving, setProfileSaving] = useState(false);
   const [profileError, setProfileError] = useState('');
   const [showProfile, setShowProfile] = useState(false);
   const [showPasswordChange, setShowPasswordChange] = useState(false);
+  const [showDeleteAccount, setShowDeleteAccount] = useState(false);
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deleteLoading, setDeleteLoading] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
+  const [deleteNotice, setDeleteNotice] = useState('');
 
   const [deferredPrompt, setDeferredPrompt] = useState(null);
   const [showInstallHelp, setShowInstallHelp] = useState(false);
+  const overlayBackHandlerRef = React.useRef(() => false);
+  overlayBackHandlerRef.current = () => {
+    if (showInstallHelp) {
+      setShowInstallHelp(false);
+      return true;
+    }
+    if (showDeleteAccount) {
+      setShowDeleteAccount(false);
+      return true;
+    }
+    if (showPasswordChange && !user?.password_reset_required) {
+      setShowPasswordChange(false);
+      return true;
+    }
+    if (showProfile) {
+      setShowProfile(false);
+      return true;
+    }
+    if (forgotPassword) {
+      setForgotPassword(false);
+      setLoginError(null);
+      setLoginNotice('');
+      return true;
+    }
+    if (editingCampusDomain) {
+      setEditingCampusDomain(false);
+      setTenantDomainError('');
+      return true;
+    }
+    return false;
+  };
 
   useEffect(() => {
     if (!staffLoginLoading || loginProgress >= 90) return undefined;
@@ -126,15 +210,53 @@ function AuthenticatedApp() {
     let active = true;
     let inFlight = false;
     let activeController = null;
+    const hydrateFromPreferences = async () => {
+      try {
+        const [{ value: storedDomain }, { value: storedTenantRaw }] = await Promise.all([
+          Preferences.get({ key: TENANT_DOMAIN_STORAGE_KEY }),
+          Preferences.get({ key: TENANT_CACHE_STORAGE_KEY }),
+        ]);
+        if (!active) return;
+        const resolvedDomain = storedDomain
+          || localStorage.getItem(TENANT_DOMAIN_STORAGE_KEY)
+          || (isNativeApp ? DEFAULT_CAMPUS_DOMAIN : '');
+        if (resolvedDomain && !localStorage.getItem(TENANT_DOMAIN_STORAGE_KEY)) {
+          localStorage.setItem(TENANT_DOMAIN_STORAGE_KEY, resolvedDomain);
+          setTenantDomain(resolvedDomain);
+          if (isNativeApp) setTenantDomainConnected(true);
+        }
+        if (storedTenantRaw && !readStoredTenantCache()) {
+          const parsedTenant = JSON.parse(storedTenantRaw);
+          if (parsedTenant && typeof parsedTenant === 'object') {
+            localStorage.setItem(TENANT_CACHE_STORAGE_KEY, storedTenantRaw);
+            setTenant((current) => current || parsedTenant);
+            if (Array.isArray(parsedTenant.hostels)) {
+              setHostels((current) => (current.length ? current : parsedTenant.hostels));
+              setCached('tenant_hostels', parsedTenant.hostels);
+            }
+            if (Array.isArray(parsedTenant.hostel_config)) {
+              setHostelConfig((current) => (current.length ? current : parsedTenant.hostel_config));
+              setCached('tenant_hostel_config', parsedTenant.hostel_config);
+            }
+          }
+        }
+      } catch {
+        // Preferences are optional outside native runtime
+      }
+    };
     const loadTenantConfig = () => {
       if (!active || inFlight) return;
       inFlight = true;
       const controller = new AbortController();
       activeController = controller;
-      const selectedDomain = localStorage.getItem('vidyut_tenant_domain');
+      const selectedDomain = localStorage.getItem(TENANT_DOMAIN_STORAGE_KEY)
+        || (isNativeApp ? DEFAULT_CAMPUS_DOMAIN : '');
+      if (isNativeApp && selectedDomain && !localStorage.getItem(TENANT_DOMAIN_STORAGE_KEY)) {
+        localStorage.setItem(TENANT_DOMAIN_STORAGE_KEY, selectedDomain);
+      }
       const headers = selectedDomain ? { 'X-Campus-Domain': selectedDomain } : undefined;
-      fetch(`${API_URL}/api/tenant`, { headers, signal: controller.signal })
-        .then((response) => {
+      apiFetch(`${API_URL}/api/tenant`, { headers, signal: controller.signal })
+        .then(async (response) => {
           if (!response.ok) throw new Error(`College configuration request failed (${response.status}).`);
           return response.json();
         })
@@ -154,15 +276,10 @@ function AuthenticatedApp() {
             setHostelConfig(tenantConfig.hostel_config);
             setCached('tenant_hostel_config', tenantConfig.hostel_config);
           }
+          persistTenantPreferences(selectedDomain || DEFAULT_CAMPUS_DOMAIN, tenantConfig);
         })
         .catch((error) => {
           if (!active || controller.signal.aborted || error?.name === 'AbortError') return;
-          if (isNativeApp && localStorage.getItem('vidyut_tenant_domain')) setTenantDomainConnected(false);
-          setTenant((current) => (
-            current && Object.values(current.modules || {}).some((enabled) => enabled === true)
-              ? { ...current, modules: {} }
-              : current
-          ));
           console.error('Could not load college configuration:', error);
         })
         .finally(() => {
@@ -170,8 +287,12 @@ function AuthenticatedApp() {
           inFlight = false;
         });
     };
-    loadTenantConfig();
-    const refreshInterval = window.setInterval(loadTenantConfig, 30_000);
+    hydrateFromPreferences().finally(() => {
+      if (active) loadTenantConfig();
+    });
+    const refreshInterval = window.setInterval(() => {
+      if (!document.hidden) loadTenantConfig();
+    }, 30_000);
     window.addEventListener('focus', loadTenantConfig);
     return () => {
       active = false;
@@ -190,13 +311,13 @@ function AuthenticatedApp() {
     setLoginError(null);
     setLoginDisplayName('');
     try {
-      const response = await fetch(`${API_URL}/api/auth/login`, {
+      const selectedDomain = localStorage.getItem(TENANT_DOMAIN_STORAGE_KEY)
+        || (isNativeApp ? DEFAULT_CAMPUS_DOMAIN : '');
+      const response = await apiFetch(`${API_URL}/api/auth/login`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(localStorage.getItem('vidyut_tenant_domain')
-            ? { 'X-Campus-Domain': localStorage.getItem('vidyut_tenant_domain') }
-            : {})
+          ...(selectedDomain ? { 'X-Campus-Domain': selectedDomain } : {})
         },
         body: JSON.stringify({ username: staffUsername, password: staffPassword })
       });
@@ -204,10 +325,9 @@ function AuthenticatedApp() {
       if (!response.ok || !data.success) throw new Error(extractErrorMessage(data, 'Sign-in failed.'));
 
       setLoginStage('Loading your account');
-      const selectedDomain = localStorage.getItem('vidyut_tenant_domain');
       const sessionHeaders = new Headers({ Authorization: `Bearer ${data.token}` });
       if (selectedDomain) sessionHeaders.set('X-Campus-Domain', selectedDomain);
-      const accountResponse = await fetch(`${API_URL}/api/auth/me`, { headers: sessionHeaders });
+      const accountResponse = await apiFetch(`${API_URL}/api/auth/me`, { headers: sessionHeaders });
       const accountData = await accountResponse.json().catch(() => ({}));
       if (!accountResponse.ok || !accountData.user) {
         throw new Error(extractErrorMessage(accountData, 'Your account could not be loaded.'));
@@ -223,7 +343,7 @@ function AuthenticatedApp() {
       if (needsDeviceCheck) {
         setLoginStage('Checking this device');
         try {
-          const deviceResponse = await fetch(`${API_URL}/api/attendance-v2/device/status`, { headers: sessionHeaders });
+          const deviceResponse = await apiFetch(`${API_URL}/api/attendance-v2/device/status`, { headers: sessionHeaders });
           if (!deviceResponse.ok) {
             const deviceData = await deviceResponse.json().catch(() => ({}));
             console.warn('Student device status will be checked again in the attendance portal:', extractErrorMessage(deviceData));
@@ -265,13 +385,13 @@ function AuthenticatedApp() {
     setLoginError(null);
     setLoginNotice('');
     try {
-      const response = await fetch(`${API_URL}/api/auth/password-reset-requests`, {
+      const selectedDomain = localStorage.getItem(TENANT_DOMAIN_STORAGE_KEY)
+        || (isNativeApp ? DEFAULT_CAMPUS_DOMAIN : '');
+      const response = await apiFetch(`${API_URL}/api/auth/password-reset-requests`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(localStorage.getItem('vidyut_tenant_domain')
-            ? { 'X-Campus-Domain': localStorage.getItem('vidyut_tenant_domain') }
-            : {})
+          ...(selectedDomain ? { 'X-Campus-Domain': selectedDomain } : {})
         },
         body: JSON.stringify({ username: staffUsername })
       });
@@ -297,20 +417,20 @@ function AuthenticatedApp() {
 
     setTenantDomainLoading(true);
     setTenantDomainError('');
-    setTenant(null);
-    const previousDomain = localStorage.getItem('vidyut_tenant_domain');
+    const previousDomain = localStorage.getItem(TENANT_DOMAIN_STORAGE_KEY);
     if (previousDomain !== domain) {
       localStorage.removeItem('vidyut_session_token');
       localStorage.removeItem('vidyut_user');
       sessionStorage.removeItem('vidyut_session_token');
       sessionStorage.removeItem('vidyut_user');
       setUser(null);
+      setTenant(null);
     }
-    localStorage.setItem('vidyut_tenant_domain', domain);
+    localStorage.setItem(TENANT_DOMAIN_STORAGE_KEY, domain);
     setTenantDomain(domain);
 
     try {
-      const response = await fetch(`${API_URL}/api/tenant`, {
+      const response = await apiFetch(`${API_URL}/api/tenant`, {
         headers: { 'X-Campus-Domain': domain }
       });
       const data = await response.json().catch(() => ({}));
@@ -324,7 +444,9 @@ function AuthenticatedApp() {
         setHostelConfig(data.hostel_config);
         setCached('tenant_hostel_config', data.hostel_config);
       }
+      await persistTenantPreferences(domain, data);
       setTenantDomainConnected(true);
+      setEditingCampusDomain(false);
     } catch (error) {
       setTenantDomainConnected(false);
       setTenantDomainError(extractErrorMessage(error, 'Could not load this college.'));
@@ -399,6 +521,9 @@ function AuthenticatedApp() {
     let listenerHandle;
     import('@capacitor/app')
       .then(({ App: NativeApp }) => NativeApp.addListener('backButton', ({ canGoBack }) => {
+        if (overlayBackHandlerRef.current()) {
+          return;
+        }
         const event = new Event('vidyut-native-back', { cancelable: true });
         const handled = !window.dispatchEvent(event);
         if (!handled) {
@@ -478,6 +603,11 @@ function AuthenticatedApp() {
   }, []);
 
   const handleLogout = () => {
+    const activeToken = localStorage.getItem('vidyut_session_token')
+      || sessionStorage.getItem('vidyut_session_token');
+    if (activeToken) {
+      apiFetch(`${API_URL}/api/auth/logout`, { method: 'POST' }).catch(() => {});
+    }
     localStorage.removeItem('vidyut_user');
     localStorage.removeItem('vidyut_session_token');
     localStorage.removeItem('vidyut_google_credential');
@@ -485,6 +615,49 @@ function AuthenticatedApp() {
     sessionStorage.removeItem('vidyut_session_token');
     setUser(null);
     setShowProfile(false);
+    setShowDeleteAccount(false);
+    setDeletePassword('');
+    setDeleteReason('');
+    setDeleteError('');
+    setDeleteNotice('');
+  };
+
+  const handleAccountDeletion = async (event) => {
+    event.preventDefault();
+    if (deleteLoading) return;
+    setDeleteLoading(true);
+    setDeleteError('');
+    setDeleteNotice('');
+    try {
+      const response = await apiFetch(`${API_URL}/api/account/deletion-request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          current_password: deletePassword,
+          reason: deleteReason.trim(),
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        setDeleteError(extractErrorMessage(data, 'Could not submit account deletion request.'));
+        return;
+      }
+      localStorage.removeItem('vidyut_user');
+      localStorage.removeItem('vidyut_session_token');
+      localStorage.removeItem('vidyut_google_credential');
+      sessionStorage.removeItem('vidyut_user');
+      sessionStorage.removeItem('vidyut_session_token');
+      setUser(null);
+      setShowProfile(false);
+      setShowDeleteAccount(false);
+      setDeletePassword('');
+      setDeleteReason('');
+      setLoginNotice(data.message || 'Account deletion request submitted and current session signed out.');
+    } catch {
+      setDeleteError('Network error while submitting account deletion request.');
+    } finally {
+      setDeleteLoading(false);
+    }
   };
 
   if (!authReady) {
@@ -631,7 +804,7 @@ function AuthenticatedApp() {
                 ? 'Your onboarding desk will review your request and issue a one-time password.'
                 : 'Sign in with your roll number to mark attendance, apply for leave and more.'}</p>
             </div>
-            {!forgotPassword && <button type="button" className="ptm-install-chip" onClick={handleInstallClick}>
+            {!forgotPassword && !hideInstallButton && <button type="button" className="ptm-install-chip" onClick={handleInstallClick}>
               <Icon name="arrow" size={17} /> Install Vidyut OS
             </button>}
           </section>
@@ -642,14 +815,32 @@ function AuthenticatedApp() {
               {!forgotPassword && <h2 id="ptm-login-title">Sign in</h2>}
             </div>
 
-            {isNativeApp && (
+            {isNativeApp && !editingCampusDomain && (
+              <div className="ptm-campus-bar">
+                <span className="ptm-campus-bar-text">
+                  Campus: <strong>{tenant?.college_name || tenantDomain || DEFAULT_CAMPUS_DOMAIN}</strong>
+                </span>
+                <button
+                  type="button"
+                  className="ptm-login-link ptm-change-campus-link"
+                  onClick={() => {
+                    setEditingCampusDomain(true);
+                    setTenantDomainError('');
+                  }}
+                >
+                  Change campus
+                </button>
+              </div>
+            )}
+
+            {isNativeApp && editingCampusDomain && (
               <form className="ptm-domain-form" onSubmit={handleTenantDomainConnect}>
                 <TextField
                   label="College portal domain"
                   id="tenant-domain"
                   autoCapitalize="none"
                   autoComplete="url"
-                  placeholder="portal.example.edu"
+                  placeholder="svnitcampus.in"
                   value={tenantDomain}
                   onChange={(event) => {
                     setTenantDomain(event.target.value);
@@ -658,9 +849,24 @@ function AuthenticatedApp() {
                   }}
                   required
                 />
-                <Button variant="outline" type="submit" disabled={tenantDomainLoading}>
-                  {tenantDomainLoading ? 'Connecting…' : 'Connect college'}
-                </Button>
+                <div className="ptm-campus-edit-actions">
+                  <Button variant="outline" type="submit" disabled={tenantDomainLoading}>
+                    {tenantDomainLoading ? 'Connecting…' : 'Connect college'}
+                  </Button>
+                  <button
+                    type="button"
+                    className="ptm-login-link"
+                    onClick={() => {
+                      const stored = localStorage.getItem(TENANT_DOMAIN_STORAGE_KEY) || DEFAULT_CAMPUS_DOMAIN;
+                      setTenantDomain(stored);
+                      setTenantDomainConnected(true);
+                      setTenantDomainError('');
+                      setEditingCampusDomain(false);
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
                 {tenantDomainError && <div className="ptm-alert-error" role="alert">{tenantDomainError}</div>}
               </form>
             )}
@@ -777,7 +983,11 @@ function AuthenticatedApp() {
             )}
 
             <footer className="ptm-login-footer">
-              <span><Icon name="lock" size={14} /> Locked to your device</span><span>Powered by Vidyut OS</span>
+              <span><Icon name="lock" size={14} /> Locked to your device</span>
+              <a href="/privacy-and-data-deletion" style={{ color: 'inherit', textDecoration: 'underline' }}>
+                Privacy &amp; Data Deletion
+              </a>
+              <span>Powered by Vidyut OS</span>
             </footer>
           </main>
         </div>
@@ -797,9 +1007,11 @@ function AuthenticatedApp() {
                 </div>
               </button>
               <div className="ptm-header-actions">
-                <button className="ptm-install-chip" onClick={handleInstallClick}>
-                  <Icon name="arrow" size={16} /><span className="ptm-hide-xs">Install Vidyut OS</span>
-                </button>
+                {!hideInstallButton && (
+                  <button className="ptm-install-chip" onClick={handleInstallClick}>
+                    <Icon name="arrow" size={16} /><span className="ptm-hide-xs">Install Vidyut OS</span>
+                  </button>
+                )}
                 {!isFounder && (
                   <button className="ptm-logout-btn" onClick={handleLogout}>
                     Sign Out
@@ -875,6 +1087,63 @@ function AuthenticatedApp() {
                 <button type="button" className="ptm-btn-secondary" onClick={() => setShowPasswordChange(true)}>
                   Change password
                 </button>
+                <div style={{ marginTop: '14px', paddingTop: '12px', borderTop: '1px solid #E2E8F0', display: 'grid', gap: '8px' }}>
+                  <a
+                    href="/privacy-and-data-deletion"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{ fontSize: '12.5px', color: '#0369A1', textDecoration: 'underline', textAlign: 'center' }}
+                  >
+                    Privacy &amp; Data Deletion Policy
+                  </a>
+                  {!showDeleteAccount ? (
+                    <button
+                      type="button"
+                      className="ptm-btn-secondary"
+                      style={{ color: '#B91C1C', borderColor: '#FECACA' }}
+                      onClick={() => {
+                        setShowDeleteAccount(true);
+                        setDeleteError('');
+                        setDeleteNotice('');
+                      }}
+                    >
+                      Request Account &amp; Data Deletion
+                    </button>
+                  ) : (
+                    <form onSubmit={handleAccountDeletion} className="ptm-form-stack" style={{ background: '#FEF2F2', border: '1px solid #FECACA', borderRadius: '12px', padding: '12px' }}>
+                      <div style={{ fontSize: '12.5px', color: '#991B1B', fontWeight: 600 }}>
+                        Confirm with your current password to purge biometric/device bindings and submit your deletion request.
+                      </div>
+                      {deleteError && <div className="ptm-alert-error">{deleteError}</div>}
+                      {deleteNotice && <div className="ptm-sync-note" role="status">{deleteNotice}</div>}
+                      <input
+                        className="ptm-input"
+                        type="password"
+                        placeholder="Current password"
+                        value={deletePassword}
+                        onChange={(event) => setDeletePassword(event.target.value)}
+                        autoComplete="current-password"
+                        required
+                      />
+                      <input
+                        className="ptm-input"
+                        type="text"
+                        placeholder="Reason (optional)"
+                        maxLength={500}
+                        value={deleteReason}
+                        onChange={(event) => setDeleteReason(event.target.value)}
+                      />
+                      <div style={{ display: 'flex', gap: '8px' }}>
+                        <button type="submit" className="ptm-btn-secondary" style={{ color: '#FFFFFF', background: '#B91C1C', borderColor: '#B91C1C', flex: 1 }} disabled={deleteLoading}>
+                          {deleteLoading ? 'Submitting…' : 'Confirm Deletion Request'}
+                        </button>
+                        <button type="button" className="ptm-btn-secondary" onClick={() => setShowDeleteAccount(false)}>
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
               </section>
             </div>
           )}
@@ -1152,6 +1421,17 @@ const PAYTM_APPLE_CSS = `
   .ptm-cal-event-chip { font-size: 9.5px; font-weight: 700; background: #002970; color: #FFFFFF; padding: 2px 4px; border-radius: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .ptm-row-between { display: flex; justify-content: space-between; align-items: center; gap: 10px; width: 100%; flex-wrap: wrap; }
   .ptm-toast { background: #002970; color: #FFFFFF; padding: 12px 16px; border-radius: 12px; font-size: 13px; font-weight: 600; margin-bottom: 14px; cursor: pointer; }
+  .ptm-campus-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 8px 12px; margin-bottom: 14px; border-radius: 12px; background: #F8FAFC; border: 1px solid #E2E8F0; font-size: 12.5px; color: #475569; }
+  .ptm-campus-bar-text strong { color: #002970; font-weight: 700; }
+  .ptm-change-campus-link { font-size: 12px; font-weight: 700; }
+  .ptm-campus-edit-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; }
+  .ptm-skeleton-stack { display: flex; flex-direction: column; gap: 10px; }
+  .ptm-skeleton-card { padding: 14px 16px; border-radius: 16px; border: 1px solid #E5E7EB; background: #FFFFFF; display: flex; flex-direction: column; gap: 8px; }
+  .ptm-skeleton-line { height: 12px; border-radius: 999px; background: linear-gradient(90deg, #F1F5F9 25%, #E2E8F0 50%, #F1F5F9 75%); background-size: 200% 100%; animation: ptmShimmer 1.3s ease-in-out infinite; }
+  .ptm-skeleton-line--title { width: 58%; height: 15px; }
+  .ptm-skeleton-line--short { width: 36%; }
+  @keyframes ptmShimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+  .pb-24 { padding-bottom: 96px !important; }
   .ptm-sync-note { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; padding: 10px 12px; border: 1px solid #BFDBFE; border-radius: 12px; background: #EFF6FF; color: #1E40AF; font-size: 12px; font-weight: 600; }
   .ptm-sync-note.error { border-color: #FECACA; background: #FEF2F2; color: #991B1B; }
   .ptm-sync-retry { flex-shrink: 0; border: 0; background: transparent; color: #1D4ED8; font-weight: 800; cursor: pointer; }
@@ -1178,7 +1458,7 @@ const PAYTM_APPLE_CSS = `
     .ptm-sidebar-desktop { display: none; }
     .ptm-bottom-nav { display: flex; justify-content: flex-start; overflow-x: auto; overscroll-behavior-x: contain; }
     .ptm-bnav-btn { flex: 0 0 max(72px, 20%); }
-    .ptm-main-container { padding: 12px 12px calc(76px + env(safe-area-inset-bottom)); }
+    .ptm-main-container { padding: 12px 12px calc(96px + env(safe-area-inset-bottom)); }
     .ptm-page-wrap { max-width: none; }
     .ptm-input { font-size: 16px; }
     .ptm-bnav-btn { min-height: 44px; }

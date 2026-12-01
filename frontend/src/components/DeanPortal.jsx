@@ -1,17 +1,38 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import {
+  AlertCircle,
+  Calendar,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  ExternalLink,
+  Image,
+  Info,
+  MapPin,
+  Megaphone,
+  Mic,
+  Printer,
+  Shield,
+  Ticket,
+  Trash2,
+  Users,
+  Wallet,
+  Wrench,
+} from 'lucide-react';
 import { apiFetch } from '../api';
 import { getCached, setCached } from '../cache';
 import AcademicSetupPanel from './AcademicSetupPanel';
 import DeanStaffManager from './DeanStaffManager';
+import DeanStudentDirectory from './DeanStudentDirectory';
 import { DeanAttendanceOverview } from './AttendanceOnlyPortals';
 import { GridCardSkeleton } from './SkeletonLoader';
 import usePortalBackNavigation from '../hooks/usePortalBackNavigation';
-import { escapeHtml } from '../utils/html';
+import { escapeHtml, safeExternalUrl } from '../utils/html';
 import { Button, Icon, Sidebar, StatTile, StatusPill, TabBar } from './ui/DesignSystem';
 
 export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'Vidyut OS', institutionEmailDomain = '' }) {
   const [page, setPage] = useState('home');
-  usePortalBackNavigation(page, setPage);
   const [dataLoading, setDataLoading] = useState(false);
   const showCampusLife = modules.event_radar === true;
   const showGrievances = modules.grievances === true;
@@ -603,6 +624,7 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
       { id: 'central_depts', label: 'Central departments', icon: 'building' }
     ] : []),
     { id: 'wardens', label: 'Hostel wardens', icon: 'users' },
+    { id: 'student_onboarding', label: 'Students & CSV', icon: 'users', count: studentsCount },
     { id: 'academic_setup', label: 'Academic setup', icon: 'building' },
     { id: 'staff_accounts', label: 'Staff accounts', icon: 'lock' },
     ...(showGateSecurity ? [{ id: 'gate_security', label: 'Gate security', icon: 'shield' }] : []),
@@ -619,6 +641,7 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
     { id: 'home', label: 'Home', icon: 'home' },
     ...(showCampusLife ? [{ id: 'event_approvals', label: 'Events', icon: 'calendar' }] : []),
     ...(showCampusLife ? [{ id: 'notice_approvals', label: 'Notices', icon: 'file' }] : []),
+    { id: 'student_onboarding', label: 'Students', icon: 'users' },
     { id: 'staff_accounts', label: 'Staff', icon: 'lock' },
     ...((showGrievances || showCampusLife) ? [{ id: 'reports', label: 'Reports', icon: 'file' }] : [])
   ];
@@ -626,10 +649,31 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
     ['notice_approvals', 'notice_detail'].includes(page) ? 'notice_approvals'
       : ['event_approvals', 'event_detail'].includes(page) ? 'event_approvals'
       : page === 'clubs_list' || page === 'club_detail' ? 'clubs_list'
+        : page === 'student_onboarding' ? 'student_onboarding'
         : ['reports', 'attendance_reports'].includes(page) ? 'reports'
           : ['staff_accounts', 'wardens'].includes(page) ? 'staff_accounts'
             : 'home'
   );
+  const handleDeanBack = useCallback(() => {
+    if (page === 'club_detail' && clubSubView !== 'hub') {
+      setClubSubView('hub');
+      return true;
+    }
+    if (page === 'club_detail') {
+      setPage('clubs_list');
+      return true;
+    }
+    if (page === 'event_detail') {
+      setPage(previousPage || 'event_approvals');
+      return true;
+    }
+    if (page === 'notice_detail') {
+      setPage('notice_approvals');
+      return true;
+    }
+    return false;
+  }, [page, clubSubView, previousPage]);
+  usePortalBackNavigation(page, setPage, handleDeanBack);
 
   const filteredClubs = clubs.filter((c) => {
     const q = clubSearch.toLowerCase();
@@ -659,7 +703,7 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
       />
 
       {/* Main Content Area */}
-      <div className="ptm-page-wrap">
+      <div className="ptm-page-wrap pb-24">
         {msg && (
           <div className="ptm-toast" onClick={() => setMsg(null)}>
             {msg}
@@ -761,6 +805,7 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                     {showCampusLife && <button className="ptm-icon-tile" onClick={() => setPage('clubs_list')}><span className="ptm-icon-circle"><Icon name="users" /></span><span className="ptm-icon-label">Clubs & chapters</span></button>}
                     {showCampusLife && <button className="ptm-icon-tile" onClick={() => setPage('calendar')}><span className="ptm-icon-circle"><Icon name="calendar" /></span><span className="ptm-icon-label">Event calendar</span></button>}
                     <button className="ptm-icon-tile" onClick={() => setPage('wardens')}><span className="ptm-icon-circle"><Icon name="users" /></span><span className="ptm-icon-label">Hostel wardens</span></button>
+                    <button className="ptm-icon-tile" onClick={() => setPage('student_onboarding')}><span className="ptm-icon-circle"><Icon name="users" /></span><span className="ptm-icon-label">Students &amp; CSV</span></button>
                     <button className="ptm-icon-tile" onClick={() => setPage('academic_setup')}><span className="ptm-icon-circle"><Icon name="building" /></span><span className="ptm-icon-label">Academic setup</span></button>
                     <button className="ptm-icon-tile" onClick={() => setPage('staff_accounts')}><span className="ptm-icon-circle"><Icon name="lock" /></span><span className="ptm-icon-label">Staff accounts</span></button>
                     {showAttendance && <button className="ptm-icon-tile" onClick={() => setPage('attendance_reports')}><span className="ptm-icon-circle"><Icon name="attendance" /></span><span className="ptm-icon-label">Attendance reports</span></button>}
@@ -787,7 +832,7 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                   <input
                     type="text"
                     className="ptm-input"
-                    placeholder="🔍 Search club by name, code, or faculty advisor..."
+                    placeholder="Search club by name, code, or faculty advisor..."
                     value={clubSearch}
                     onChange={(e) => setClubSearch(e.target.value)}
                     style={{ marginBottom: '14px', borderRadius: '999px' }}
@@ -840,19 +885,19 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                 <div className="ptm-card">
                   <div className="ptm-icon-grid">
                     <button className="ptm-icon-tile" onClick={() => setClubSubView('hub')}>
-                      <div className="ptm-icon-circle">🎪</div>
+                      <div className="ptm-icon-circle"><Ticket size={20} /></div>
                       <span className="ptm-icon-label">Club Events</span>
                     </button>
                     <button className="ptm-icon-tile" onClick={() => setClubSubView('members')}>
-                      <div className="ptm-icon-circle">👥</div>
+                      <div className="ptm-icon-circle"><Users size={20} /></div>
                       <span className="ptm-icon-label">Committee ({selectedClub.members?.length || 0})</span>
                     </button>
                     <button className="ptm-icon-tile" onClick={() => setClubSubView('gallery')}>
-                      <div className="ptm-icon-circle">📸</div>
+                      <div className="ptm-icon-circle"><Image size={20} /></div>
                       <span className="ptm-icon-label">Media Links ({selectedClub.gallery?.length || 0})</span>
                     </button>
                     <button className="ptm-icon-tile" onClick={() => setClubSubView('info')}>
-                      <div className="ptm-icon-circle">ℹ️</div>
+                      <div className="ptm-icon-circle"><Info size={20} /></div>
                       <span className="ptm-icon-label">Advisor & Info</span>
                     </button>
                   </div>
@@ -869,13 +914,14 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                           .filter((e) => (e.club_id || '').toUpperCase() === selectedClub.club_id.toUpperCase())
                           .map((ev) => (
                             <div key={ev.event_id} className="ptm-list-row" onClick={() => openEventPage(ev, 'club_detail')}>
-                              <div className="ptm-avatar-pastel">🎪</div>
+                              <div className="ptm-avatar-pastel"><Calendar size={18} /></div>
                               <div className="ptm-list-main">
                                 <div className="ptm-list-title">{ev.title}</div>
-                                <div className="ptm-list-sub">
-                                  📍 {ev.venue} • 📅 {ev.date} ({ev.start_time} - {ev.end_time})
+                                <div className="ptm-list-sub" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><MapPin size={13} /> {ev.venue}</span>
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Calendar size={13} /> {ev.date} ({ev.start_time} - {ev.end_time})</span>
                                 </div>
-                                <span className="ptm-tag-pill">👥 {ev.rsvps?.length || 0} RSVPs</span>
+                                <span className="ptm-tag-pill" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Users size={12} /> {ev.rsvps?.length || 0} RSVPs</span>
                               </div>
                               <span
                                 className="ptm-status-badge"
@@ -922,24 +968,29 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                       <div className="ptm-list-sub">No media links uploaded yet.</div>
                     ) : (
                       <div className="ptm-list">
-                        {selectedClub.gallery.map((g, idx) => (
-                          <div key={idx} className="ptm-list-row">
-                            <div className="ptm-avatar-pastel">📸</div>
-                            <div className="ptm-list-main">
-                              <div className="ptm-list-title">{g.caption}</div>
-                              <div className="ptm-list-sub">{g.timestamp}</div>
+                        {selectedClub.gallery.map((g, idx) => {
+                          const safeMediaUrl = safeExternalUrl(g.media_url);
+                          return (
+                            <div key={idx} className="ptm-list-row">
+                              <div className="ptm-avatar-pastel"><Image size={18} /></div>
+                              <div className="ptm-list-main">
+                                <div className="ptm-list-title">{g.caption}</div>
+                                <div className="ptm-list-sub">{g.timestamp}</div>
+                              </div>
+                              {safeMediaUrl && (
+                                <a
+                                  href={safeMediaUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="ptm-btn-secondary"
+                                  style={{ textDecoration: 'none', width: 'auto', padding: '6px 12px' }}
+                                >
+                                  Open Drive ↗
+                                </a>
+                              )}
                             </div>
-                            <a
-                              href={g.media_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="ptm-btn-secondary"
-                              style={{ textDecoration: 'none', width: 'auto', padding: '6px 12px' }}
-                            >
-                              Open Drive ↗
-                            </a>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -989,7 +1040,7 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                 <div className="ptm-card">
                   {pendingEvents.length === 0 ? (
                     <div className="ptm-list-sub" style={{ textAlign: 'center', padding: '24px' }}>
-                      ✅ All pending club event proposals have been reviewed!
+                      All pending club event proposals have been reviewed.
                     </div>
                   ) : (
                     <div className="ptm-list">
@@ -997,20 +1048,25 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                         const audit = checkTimeClash(ev);
                         return (
                           <div key={ev.event_id} className="ptm-list-row" onClick={() => openEventPage(ev, 'event_approvals')}>
-                            <div className="ptm-avatar-pastel">⚡</div>
+                            <div className="ptm-avatar-pastel"><Clock size={18} /></div>
                             <div className="ptm-list-main">
                               <div className="ptm-list-title">{ev.title}</div>
-                              <div className="ptm-list-sub">
-                                <strong>{ev.club_id}</strong> • 📍 {ev.venue} • 📅 {ev.date} ({ev.start_time} - {ev.end_time})
+                              <div className="ptm-list-sub" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                <strong>{ev.club_id}</strong>
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><MapPin size={13} /> {ev.venue}</span>
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Calendar size={13} /> {ev.date} ({ev.start_time} - {ev.end_time})</span>
                               </div>
                               <span
                                 className="ptm-tag-pill"
                                 style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 4,
                                   background: audit.clash ? '#FEF3C7' : '#DCFCE7',
                                   color: audit.clash ? '#92400E' : '#166534'
                                 }}
                               >
-                                {audit.clash ? '⏰ Time Overlap Detected' : '✅ Slot Clear'}
+                                {audit.clash ? <><AlertCircle size={12} /> Time Overlap Detected</> : <><CheckCircle2 size={12} /> Slot Clear</>}
                               </span>
                             </div>
                             <span className="ptm-status-badge" style={{ background: '#FEF3C7', color: '#B45309' }}>
@@ -1030,20 +1086,23 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                       .filter((e) => e.status !== 'Pending Dean Approval')
                       .map((ev) => (
                         <div key={ev.event_id} className="ptm-list-row" onClick={() => openEventPage(ev, 'event_approvals')}>
-                          <div className="ptm-avatar-pastel">🎪</div>
+                          <div className="ptm-avatar-pastel"><Ticket size={18} /></div>
                           <div className="ptm-list-main">
                             <div className="ptm-list-title">{ev.title}</div>
-                            <div className="ptm-list-sub">
-                              {ev.club_id} • 📍 {ev.venue} • 📅 {ev.date} • 👥 {ev.rsvps?.length || 0} Attending
+                            <div className="ptm-list-sub" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                              <span>{ev.club_id}</span>
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><MapPin size={13} /> {ev.venue}</span>
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Calendar size={13} /> {ev.date}</span>
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Users size={13} /> {ev.rsvps?.length || 0} Attending</span>
                             </div>
                           </div>
                           <button
                             type="button"
                             className="ptm-btn-danger"
-                            style={{ width: 'auto', padding: '6px 12px', fontSize: '11px', marginRight: '8px' }}
+                            style={{ width: 'auto', padding: '6px 12px', fontSize: '11px', marginRight: '8px', display: 'inline-flex', alignItems: 'center', gap: 4 }}
                             onClick={(e) => handleDeleteEvent(ev.event_id, e)}
                           >
-                            🗑️ Delete
+                            <Trash2 size={13} /> Delete
                           </button>
                           <span
                             className="ptm-status-badge"
@@ -1115,13 +1174,13 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                   <div className="ptm-list">
                     <div className="ptm-list-row">
                       <div className="ptm-list-main">
-                        <div className="ptm-list-title">📍 Venue</div>
+                        <div className="ptm-list-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><MapPin size={15} color="#002970" /> Venue</div>
                         <div className="ptm-list-sub">{selectedEvent.venue}</div>
                       </div>
                     </div>
                     <div className="ptm-list-row">
                       <div className="ptm-list-main">
-                        <div className="ptm-list-title">🗓️ Date & Timing</div>
+                        <div className="ptm-list-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Calendar size={15} color="#002970" /> Date &amp; Timing</div>
                         <div className="ptm-list-sub">
                           {selectedEvent.date} ({selectedEvent.start_time} to {selectedEvent.end_time})
                         </div>
@@ -1129,7 +1188,7 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                     </div>
                     <div className="ptm-list-row">
                       <div className="ptm-list-main">
-                        <div className="ptm-list-title">💰 Estimated Budget & Funding</div>
+                        <div className="ptm-list-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Wallet size={15} color="#002970" /> Estimated Budget &amp; Funding</div>
                         <div className="ptm-list-sub">
                           Budget: {selectedEvent.budget || 'Not Specified'} • Source: {selectedEvent.funding_source || 'Institute / Self'}
                         </div>
@@ -1137,13 +1196,13 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                     </div>
                     <div className="ptm-list-row">
                       <div className="ptm-list-main">
-                        <div className="ptm-list-title">🎙️ Chief Guest / Speakers</div>
+                        <div className="ptm-list-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Mic size={15} color="#002970" /> Chief Guest / Speakers</div>
                         <div className="ptm-list-sub">{selectedEvent.chief_guest || 'None'}</div>
                       </div>
                     </div>
                     <div className="ptm-list-row">
                       <div className="ptm-list-main">
-                        <div className="ptm-list-title">👥 Expected Crowd & Live RSVPs</div>
+                        <div className="ptm-list-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Users size={15} color="#002970" /> Expected Crowd &amp; Live RSVPs</div>
                         <div className="ptm-list-sub">
                           Expected: {selectedEvent.expected_attendance || '100+'} • Confirmed Student RSVPs: {selectedEvent.rsvps?.length || 0}
                         </div>
@@ -1151,33 +1210,33 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                     </div>
                     <div className="ptm-list-row">
                       <div className="ptm-list-main">
-                        <div className="ptm-list-title">🛠️ Logistics & Permissions Needed</div>
+                        <div className="ptm-list-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Wrench size={15} color="#002970" /> Logistics &amp; Permissions Needed</div>
                         <div className="ptm-list-sub">{selectedEvent.logistics_needs || selectedEvent.logistics || 'Standard Venue Setup'}</div>
                       </div>
                     </div>
                   </div>
 
                   <div className="ptm-form-stack" style={{ marginTop: '14px' }}>
-                    {selectedEvent.image_url && (
+                    {safeExternalUrl(selectedEvent.image_url) && (
                       <a
-                        href={selectedEvent.image_url}
+                        href={safeExternalUrl(selectedEvent.image_url)}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="ptm-btn-secondary"
-                        style={{ display: 'block', textAlign: 'center', textDecoration: 'none' }}
+                        style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, textDecoration: 'none' }}
                       >
-                        🖼️ Open Event Poster / Google Drive Attachment ↗
+                        <Image size={15} /> Open Event Poster / Google Drive Attachment <ExternalLink size={14} />
                       </a>
                     )}
-                    {selectedEvent.registration_link && (
+                    {safeExternalUrl(selectedEvent.registration_link) && (
                       <a
-                        href={selectedEvent.registration_link}
+                        href={safeExternalUrl(selectedEvent.registration_link)}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="ptm-btn-secondary"
-                        style={{ display: 'block', textAlign: 'center', textDecoration: 'none' }}
+                        style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, textDecoration: 'none' }}
                       >
-                        📝 View Registration / Google Form Link ↗
+                        <ExternalLink size={15} /> View Registration / Google Form Link
                       </a>
                     )}
                   </div>
@@ -1187,23 +1246,23 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                       className="ptm-btn-primary"
                       onClick={() => handleApproveEvent(selectedEvent.event_id, 'Approved')}
                     >
-                      ✓ Approve Event Proposal
+                      Approve Event Proposal
                     </button>
                     <button
                       className="ptm-btn-danger"
                       onClick={() => handleApproveEvent(selectedEvent.event_id, 'Disapproved')}
                     >
-                      ✕ Disapprove Request
+                      Disapprove Request
                     </button>
                   </div>
 
                   <button
                     type="button"
                     className="ptm-btn-danger"
-                    style={{ marginTop: '10px' }}
+                    style={{ marginTop: '10px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
                     onClick={(e) => handleDeleteEvent(selectedEvent.event_id, e)}
                   >
-                    🗑️ Permanently Delete Event from Portal
+                    <Trash2 size={15} /> Permanently Delete Event from Portal
                   </button>
                 </div>
               </div>
@@ -1234,7 +1293,7 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                             setPage('notice_detail');
                           }}
                         >
-                          <div className="ptm-avatar-pastel">📢</div>
+                          <div className="ptm-avatar-pastel"><Megaphone size={18} /></div>
                           <div className="ptm-list-main">
                             <div className="ptm-list-title">{n.title}</div>
                             <div className="ptm-list-sub">
@@ -1270,7 +1329,7 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                           setPage('notice_detail');
                         }}
                       >
-                        <div className="ptm-avatar-pastel">📢</div>
+                        <div className="ptm-avatar-pastel"><Megaphone size={18} /></div>
                         <div className="ptm-list-main">
                           <div className="ptm-list-title">{n.title}</div>
                           <div className="ptm-list-sub">
@@ -1572,6 +1631,17 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
               </div>
             )}
 
+            {page === 'student_onboarding' && (
+              <div>
+                <div className="ptm-drill-header">
+                  <button className="ptm-back-btn" onClick={() => setPage('home')}>←</button>
+                  <h1 className="ptm-page-title">Students &amp; Bulk CSV Onboarding</h1>
+                  <p className="ptm-page-sub">Batch import students with automatic 32-bit BLE Roll IDs or reset hardware device bindings.</p>
+                </div>
+                <DeanStudentDirectory apiUrl={apiUrl} onStudentsChanged={loadDeanData} />
+              </div>
+            )}
+
             {page === 'staff_accounts' && (
               <div>
                 <div className="ptm-drill-header">
@@ -1633,7 +1703,7 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                     <div className="ptm-list">
                       {gateSecurityStaff.map((staff) => (
                         <div className="ptm-list-row" key={staff.user_id}>
-                          <div className="ptm-avatar-pastel">🛂</div>
+                          <div className="ptm-avatar-pastel"><Shield size={18} /></div>
                           <div className="ptm-list-main">
                             <div className="ptm-list-title">{staff.full_name} ({staff.user_id})</div>
                             <div className="ptm-list-sub">{staff.email}{staff.phone ? ` · ${staff.phone}` : ''}</div>
@@ -1658,9 +1728,13 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
 
                 <div className="ptm-card">
                   <div className="ptm-row-between" style={{ marginBottom: '14px' }}>
-                    <button className="ptm-btn-secondary" onClick={() => changeMonth(-1)}>◀ Prev</button>
+                    <button className="ptm-btn-secondary" onClick={() => changeMonth(-1)} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <ChevronLeft size={15} /> Prev
+                    </button>
                     <h3 style={{ margin: 0 }}>{monthNames[calMonth]} {calYear}</h3>
-                    <button className="ptm-btn-secondary" onClick={() => changeMonth(1)}>Next ▶</button>
+                    <button className="ptm-btn-secondary" onClick={() => changeMonth(1)} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      Next <ChevronRight size={15} />
+                    </button>
                   </div>
 
                   <div className="ptm-cal-grid">
@@ -1703,11 +1777,13 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                         .filter((e) => e.date === selectedDateStr)
                         .map((ev) => (
                           <div key={ev.event_id} className="ptm-list-row" onClick={() => openEventPage(ev, 'calendar')}>
-                            <div className="ptm-avatar-pastel">🎪</div>
+                            <div className="ptm-avatar-pastel"><Ticket size={18} /></div>
                             <div className="ptm-list-main">
                               <div className="ptm-list-title">{ev.title} ({ev.club_id})</div>
-                              <div className="ptm-list-sub">
-                                📍 {ev.venue} • ⏰ {ev.start_time} - {ev.end_time} • {ev.status}
+                              <div className="ptm-list-sub" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><MapPin size={13} /> {ev.venue}</span>
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Clock size={13} /> {ev.start_time} - {ev.end_time}</span>
+                                <span>• {ev.status}</span>
                               </div>
                             </div>
                             <span>›</span>
@@ -1769,8 +1845,8 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                     </div>
                   </div>
 
-                  <button className="ptm-btn-primary" onClick={handleGenerateAuditPdf}>
-                    🖨️ Generate & Print Landscape Audit PDF
+                  <button className="ptm-btn-primary" onClick={handleGenerateAuditPdf} style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
+                    <Printer size={16} /> Generate &amp; Print Landscape Audit PDF
                   </button>
                 </div>
 

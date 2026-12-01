@@ -156,7 +156,9 @@ export default function StudentOnboardingPortal({ apiUrl, user, modules = {}, co
       }
     };
     void refresh();
-    const timer = window.setInterval(() => { void refresh(); }, 5000);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void refresh();
+    }, 5000);
     return () => {
       active = false;
       window.clearInterval(timer);

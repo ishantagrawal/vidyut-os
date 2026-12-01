@@ -16,6 +16,7 @@ import string
 import threading
 import time
 import uuid
+import zlib
 import io
 from io import BytesIO
 from contextlib import asynccontextmanager
@@ -185,9 +186,15 @@ def _invalidate_tenant_cache(college_id: str) -> None:
         ]
         for domain in stale_domains:
             _TENANT_DOMAIN_CACHE.pop(domain, None)
+    hot_cache = globals().get("_HOT_READ_CACHE")
+    if hot_cache is not None:
+        hot_cache.invalidate_prefix(("public_tenant", normalized_id))
 
 CORS_ORIGINS_DEFAULT = [
     "https://svnitcampus.in",
+    "https://www.svnitcampus.in",
+    "https://api.svnitcampus.in",
+    "https://vidyut-api-f4fwggave3epbgan.indiasouthcentral-01.azurewebsites.net",
     "https://localhost",
     "capacitor://localhost",
     "http://localhost:5173",
@@ -204,6 +211,8 @@ if IS_PRODUCTION and not _configured_cors_origins:
 if not CORS_ORIGINS:
     raise RuntimeError("CORS_ORIGINS must contain at least one origin.")
 for _origin in CORS_ORIGINS:
+    if _origin == "*":
+        raise RuntimeError("Wildcard '*' is not allowed in CORS_ORIGINS.")
     _parsed_origin = urlparse(_origin)
     if (
         not _parsed_origin.scheme
@@ -223,34 +232,150 @@ app.add_middleware(
 )
 
 RATE_LIMITS = {
-    "/api/auth/": (10, 60),
+    "/api/auth/login": (10, 60),
+    "/api/auth/password-reset-requests": (5, 300),
+    "/api/auth/password": (10, 300),
+    "/api/auth/": (20, 60),
     "/api/biometric/register": (5, 300),
-    "/api/biometric/beacon-mark": (12, 60),
+    "/api/attendance/enroll-biometric": (10, 300),
     "/api/attendance/verify-identity": (12, 60),
+    "/api/leave/mark-return": (12, 60),
+    "/api/attendance-v2/device/enrollment/complete": (10, 300),
+    "/api/attendance-v2/check-in": (20, 60),
+    "/api/dean/staff/csv": (10, 300),
+    "/api/dean/students/csv": (10, 300),
+    "/api/onboarding/students/csv": (10, 300),
+    "/api/attendance-v2/admin/staff/csv": (10, 300),
 }
 _RATE_LIMIT_STATE = {}
 _RATE_LIMIT_LOCK = threading.Lock()
 
 
+def _normalize_ip_token(raw_value: str) -> str:
+    candidate = str(raw_value or "").strip()
+    if not candidate:
+        return ""
+    # Strip IPv4 :port if present (e.g. 203.0.113.10:54321)
+    if candidate.count(":") == 1 and "." in candidate:
+        candidate = candidate.split(":", 1)[0].strip()
+    if candidate.startswith("[") and "]" in candidate:
+        candidate = candidate[1:candidate.index("]")]
+    return candidate if len(candidate) <= 64 else ""
+
+
+def _extract_client_ip(request: Optional[Request]) -> str:
+    if request is None:
+        return "unknown"
+    azure_ip = _normalize_ip_token(request.headers.get("x-azure-clientip", ""))
+    if azure_ip:
+        return azure_ip
+    forwarded_for = request.headers.get("x-forwarded-for", "").strip()
+    if forwarded_for:
+        # Never trust the leftmost client-supplied X-Forwarded-For entry; take the
+        # rightmost address appended by the platform proxy.
+        hops = [_normalize_ip_token(part) for part in forwarded_for.split(",")]
+        hops = [hop for hop in hops if hop]
+        if hops:
+            return hops[-1]
+    real_ip = _normalize_ip_token(request.headers.get("x-real-ip", ""))
+    if real_ip:
+        return real_ip
+    return request.client.host if request.client and request.client.host else "unknown"
+
+
+def _rate_limit_rule_for_path(path: str):
+    if path.startswith("/api/attendance/sessions/") and (
+        path.endswith("/ios-ble-token") or path.endswith("/android-ble-nonce")
+    ):
+        return "/api/attendance/sessions/ble-token", (20, 60)
+    if path.startswith("/api/attendance-v2/courses/") and path.endswith("/students/csv"):
+        return "/api/attendance-v2/courses/students/csv", (10, 300)
+    for prefix, config in RATE_LIMITS.items():
+        if path.startswith(prefix):
+            return prefix, config
+    return None, None
+
+
+def _check_shared_rate_limit(bucket_key: str, limit: int, window: int) -> bool:
+    now = time.time()
+    try:
+        conn = get_conn()
+    except Exception:
+        return True
+    try:
+        if USE_POSTGRES:
+            row = db_exec(
+                conn,
+                """
+                INSERT INTO rate_limit_buckets (bucket_key, window_start, count)
+                VALUES (?, ?, 1)
+                ON CONFLICT (bucket_key) DO UPDATE SET
+                    count = CASE
+                        WHEN rate_limit_buckets.window_start + ? <= ? THEN 1
+                        ELSE rate_limit_buckets.count + 1
+                    END,
+                    window_start = CASE
+                        WHEN rate_limit_buckets.window_start + ? <= ? THEN ?
+                        ELSE rate_limit_buckets.window_start
+                    END
+                RETURNING count
+                """,
+                (bucket_key, now, window, now, window, now, now),
+            ).fetchone()
+            conn.commit()
+            return int(row["count"]) <= limit if row else True
+        row = db_exec(
+            conn,
+            "SELECT window_start, count FROM rate_limit_buckets WHERE bucket_key = ?",
+            (bucket_key,),
+        ).fetchone()
+        if not row or float(row["window_start"]) + window <= now:
+            db_exec(
+                conn,
+                """
+                INSERT INTO rate_limit_buckets (bucket_key, window_start, count)
+                VALUES (?, ?, 1)
+                ON CONFLICT (bucket_key) DO UPDATE SET window_start = excluded.window_start, count = 1
+                """,
+                (bucket_key, now),
+            )
+            conn.commit()
+            return True
+        new_count = int(row["count"]) + 1
+        db_exec(
+            conn,
+            "UPDATE rate_limit_buckets SET count = ? WHERE bucket_key = ?",
+            (new_count, bucket_key),
+        )
+        conn.commit()
+        return new_count <= limit
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return True
+    finally:
+        conn.close()
+
+
 @app.middleware("http")
 async def rate_limit_sensitive_routes(request: Request, call_next):
-    limit_config = next(
-        ((limit, window) for path, (limit, window) in RATE_LIMITS.items()
-         if request.url.path.startswith(path)),
-        None,
-    )
-    if limit_config:
+    rule_key, limit_config = _rate_limit_rule_for_path(request.url.path)
+    if limit_config and request.method != "OPTIONS":
         limit, window = limit_config
-        authorization = request.headers.get("authorization", "")
-        identity = f"user:{hashlib.sha256(authorization.encode()).hexdigest()}" if authorization else f"ip:{request.client.host if request.client else 'unknown'}"
-        key = (request.url.path, identity)
-        now = time.monotonic()
-        with _RATE_LIMIT_LOCK:
-            timestamps = [stamp for stamp in _RATE_LIMIT_STATE.get(key, []) if now - stamp < window]
-            if len(timestamps) >= limit:
-                return JSONResponse(status_code=429, content={"detail": "Too many requests. Try again later."})
-            timestamps.append(now)
-            _RATE_LIMIT_STATE[key] = timestamps
+        client_ip = _extract_client_ip(request)
+        identity = f"ip:{client_ip}"
+        if not request.url.path.startswith("/api/auth/"):
+            authorization = request.headers.get("authorization", "")
+            scheme, _, token = authorization.partition(" ")
+            claims = verify_session_token(token) if scheme.lower() == "bearer" and token else None
+            if claims:
+                identity = f"user:{claims[1]}:{claims[0]}"
+        bucket_key = hashlib.sha256(f"{rule_key}:{identity}".encode("utf-8")).hexdigest()
+        allowed = await asyncio.to_thread(_check_shared_rate_limit, bucket_key, limit, window)
+        if not allowed:
+            return JSONResponse(status_code=429, content={"detail": "Too many requests. Try again later."})
     return await call_next(request)
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
@@ -327,9 +452,9 @@ if USE_POSTGRES:
             keepalives_interval=5,
             keepalives_count=3,
         )
-        print("✅ PostgreSQL ThreadedConnectionPool Initialized (8-20 warm connections, pre-ping + 240s recycle)")
+        logger.info("PostgreSQL ThreadedConnectionPool initialized (8-20 warm connections, pre-ping + 240s recycle)")
     except Exception as e:
-        print(f"⚠️ Connection pool init fallback: {e}")
+        logger.warning("Connection pool init fallback (%s)", type(e).__name__)
         pg_pool = None
 
 
@@ -564,57 +689,258 @@ def verify_password(password: str, stored_hash: str) -> bool:
 
 
 def password_login_key(request: Request, username: str) -> str:
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = _extract_client_ip(request)
     value = f"{ACTIVE_COLLEGE_ID.get()}:{client_ip}:{username.upper()}"
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 def password_login_retry_after(key: str) -> int:
-    now = time.monotonic()
-    with PASSWORD_LOGIN_FAILURES_LOCK:
-        _, blocked_until, last_attempt = PASSWORD_LOGIN_FAILURES.get(
-            key, (0, 0.0, now)
-        )
-        if now - last_attempt >= 15 * 60:
-            PASSWORD_LOGIN_FAILURES.pop(key, None)
+    now = time.time()
+    try:
+        conn = get_conn()
+    except Exception:
+        return 0
+    try:
+        row = db_exec(
+            conn,
+            "SELECT failures, blocked_until, last_attempt FROM login_lockouts WHERE lockout_key = ?",
+            (key,),
+        ).fetchone()
+        if not row:
             return 0
+        if now - float(row["last_attempt"] or 0) >= 15 * 60:
+            db_exec(conn, "DELETE FROM login_lockouts WHERE lockout_key = ?", (key,))
+            conn.commit()
+            return 0
+        blocked_until = float(row["blocked_until"] or 0)
         if blocked_until > now:
             return max(1, int(blocked_until - now))
-    return 0
+        return 0
+    except Exception:
+        return 0
+    finally:
+        conn.close()
 
 
 def record_password_login_failure(key: str):
-    now = time.monotonic()
-    with PASSWORD_LOGIN_FAILURES_LOCK:
-        failures, blocked_until, last_attempt = PASSWORD_LOGIN_FAILURES.get(
-            key, (0, 0.0, now)
-        )
-        if now - last_attempt >= 15 * 60:
+    now = time.time()
+    try:
+        conn = get_conn()
+    except Exception:
+        return
+    try:
+        row = db_exec(
+            conn,
+            "SELECT failures, blocked_until, last_attempt FROM login_lockouts WHERE lockout_key = ?",
+            (key,),
+        ).fetchone()
+        failures = int(row["failures"] or 0) if row else 0
+        last_attempt = float(row["last_attempt"] or 0) if row else now
+        if row and now - last_attempt >= 15 * 60:
             failures = 0
-            blocked_until = 0.0
         failures += 1
         blocked_until = now + 15 * 60 if failures >= 8 else 0.0
-        PASSWORD_LOGIN_FAILURES[key] = (failures, blocked_until, now)
-        if len(PASSWORD_LOGIN_FAILURES) > 10_000:
-            expired_keys = [
-                stored_key
-                for stored_key, (_, _, updated_at) in PASSWORD_LOGIN_FAILURES.items()
-                if now - updated_at >= 15 * 60
-            ]
-            for expired_key in expired_keys:
-                PASSWORD_LOGIN_FAILURES.pop(expired_key, None)
-            if len(PASSWORD_LOGIN_FAILURES) > 10_000:
-                oldest_keys = sorted(
-                    PASSWORD_LOGIN_FAILURES,
-                    key=lambda stored_key: PASSWORD_LOGIN_FAILURES[stored_key][2],
-                )[: len(PASSWORD_LOGIN_FAILURES) - 10_000]
-                for oldest_key in oldest_keys:
-                    PASSWORD_LOGIN_FAILURES.pop(oldest_key, None)
+        db_exec(
+            conn,
+            """
+            INSERT INTO login_lockouts (lockout_key, failures, blocked_until, last_attempt)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT (lockout_key) DO UPDATE SET
+                failures = excluded.failures,
+                blocked_until = excluded.blocked_until,
+                last_attempt = excluded.last_attempt
+            """,
+            (key, failures, blocked_until, now),
+        )
+        db_exec(conn, "DELETE FROM login_lockouts WHERE last_attempt < ?", (now - 15 * 60,))
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    finally:
+        conn.close()
 
 
 def clear_password_login_failures(key: str):
-    with PASSWORD_LOGIN_FAILURES_LOCK:
-        PASSWORD_LOGIN_FAILURES.pop(key, None)
+    try:
+        conn = get_conn()
+    except Exception:
+        return
+    try:
+        db_exec(conn, "DELETE FROM login_lockouts WHERE lockout_key = ?", (key,))
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    finally:
+        conn.close()
+
+
+_SENSITIVE_USER_COLUMNS = frozenset(
+    {
+        "password",
+        "dob",
+        "face_reference_encrypted",
+        "face_embedding_encrypted",
+        "device_token_hash",
+        "device_public_key",
+        "biometric_cred_id",
+        "device_hardware_id",
+    }
+)
+
+
+def compute_ble_roll_id(roll_number: object = "", explicit_ble_roll_id: object = None) -> int:
+    if explicit_ble_roll_id is not None and not isinstance(explicit_ble_roll_id, bool):
+        raw_explicit = str(explicit_ble_roll_id).strip()
+        if raw_explicit.isascii() and raw_explicit.isdigit():
+            val = int(raw_explicit, 10)
+            if 1 <= val <= 0xFFFFFFFF:
+                return val
+    normalized = str(roll_number or "").strip().upper()
+    if not normalized:
+        return 0
+    if normalized.isascii() and normalized.isdigit():
+        val = int(normalized, 10)
+        if 1 <= val <= 0xFFFFFFFF:
+            return val
+    return (zlib.crc32(normalized.encode("utf-8")) & 0xFFFFFFFF) or 1
+
+
+class _TTLCache:
+    def __init__(self, maxsize: int = 512):
+        self._lock = threading.Lock()
+        self._data: Dict[object, tuple] = {}
+        self._maxsize = maxsize
+
+    def get(self, key: object):
+        now = time.monotonic()
+        with self._lock:
+            entry = self._data.get(key)
+            if not entry:
+                return None
+            expires_at, value = entry
+            if expires_at <= now:
+                self._data.pop(key, None)
+                return None
+            return value
+
+    def set(self, key: object, value, ttl_seconds: float):
+        now = time.monotonic()
+        with self._lock:
+            if len(self._data) >= self._maxsize and key not in self._data:
+                expired = [k for k, (exp, _) in self._data.items() if exp <= now]
+                for k in expired:
+                    self._data.pop(k, None)
+                if len(self._data) >= self._maxsize:
+                    self._data.pop(next(iter(self._data)), None)
+            self._data[key] = (now + ttl_seconds, value)
+
+    def invalidate_prefix(self, *prefix_parts: object):
+        with self._lock:
+            if not prefix_parts or prefix_parts == (None,):
+                self._data.clear()
+                return
+            if len(prefix_parts) == 1 and isinstance(prefix_parts[0], tuple):
+                prefix_parts = prefix_parts[0]
+            n = len(prefix_parts)
+            doomed = [
+                k for k in self._data
+                if (len(prefix_parts) == 1 and k == prefix_parts[0])
+                or (isinstance(k, tuple) and len(k) >= n and k[:n] == prefix_parts)
+            ]
+            for k in doomed:
+                self._data.pop(k, None)
+
+
+_HOT_READ_CACHE = _TTLCache(maxsize=1024)
+
+
+def _sanitize_user_dict(row) -> dict:
+    raw = dict(row)
+    sanitized = {
+        key: value
+        for key, value in raw.items()
+        if key not in _SENSITIVE_USER_COLUMNS
+    }
+    sanitized["has_face_reference"] = bool(raw.get("face_reference_encrypted"))
+    sanitized["has_face_embedding"] = bool(raw.get("face_embedding_encrypted"))
+    sanitized["has_device_bound"] = bool(
+        raw.get("device_token_hash")
+        or raw.get("biometric_cred_id")
+        or raw.get("device_public_key")
+    )
+    if str(raw.get("role") or "").strip().casefold() == "student":
+        roll_id = compute_ble_roll_id(
+            raw.get("roll_number") or raw.get("roll_no") or raw.get("user_id"),
+            raw.get("ble_roll_id") or raw.get("roll_id"),
+        )
+        if roll_id:
+            sanitized["roll_id"] = roll_id
+            sanitized["ble_roll_id"] = roll_id
+    return sanitized
+
+
+def _is_valid_https_url(value: str) -> bool:
+    try:
+        parsed = urlparse((value or "").strip())
+        return (
+            parsed.scheme == "https"
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and parsed.password is None
+            and (parsed.port is None or 1 <= parsed.port <= 65535)
+        )
+    except ValueError:
+        return False
+
+
+def _require_roles(request: Optional[Request], *roles: str) -> dict:
+    account = getattr(getattr(request, "state", None), "user", None)
+    if not account:
+        raise HTTPException(status_code=401, detail="Please sign in to continue.")
+    allowed = {role.casefold() for role in roles}
+    if str(account.get("role") or "").strip().casefold() not in allowed:
+        raise HTTPException(status_code=403, detail="You are not authorized to perform this action.")
+    return account
+
+
+def _record_security_audit(
+    conn,
+    event_type: str,
+    actor_id: str,
+    target_id: str = "",
+    client_ip: str = "",
+    details: str = "",
+) -> None:
+    college_id = ACTIVE_COLLEGE_ID.get()
+    if not college_id or college_id == "*":
+        college_id = "SYSTEM"
+    try:
+        db_exec(
+            conn,
+            """
+            INSERT INTO security_audit_logs
+                (college_id, log_id, event_type, actor_id, target_id, client_ip, details, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                college_id,
+                f"SEC-{uuid.uuid4().hex[:16].upper()}",
+                event_type[:64],
+                str(actor_id or "")[:64],
+                str(target_id or "")[:64],
+                str(client_ip or "")[:64],
+                str(details or "")[:300],
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            ),
+        )
+    except Exception:
+        logger.warning("Could not write security audit log for %s", event_type)
 
 
 def upsert_user(conn, u: tuple):
@@ -1086,6 +1412,54 @@ def init_db():
         )
     ''')
 
+    db_exec(conn, '''
+        CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+            bucket_key TEXT PRIMARY KEY,
+            window_start DOUBLE PRECISION NOT NULL,
+            count INTEGER NOT NULL
+        )
+    ''')
+    db_exec(conn, '''
+        CREATE TABLE IF NOT EXISTS login_lockouts (
+            lockout_key TEXT PRIMARY KEY,
+            failures INTEGER NOT NULL DEFAULT 0,
+            blocked_until DOUBLE PRECISION NOT NULL DEFAULT 0,
+            last_attempt DOUBLE PRECISION NOT NULL DEFAULT 0
+        )
+    ''')
+    db_exec(conn, '''
+        CREATE TABLE IF NOT EXISTS revoked_tokens (
+            token_hash TEXT PRIMARY KEY,
+            expires_at INTEGER NOT NULL,
+            revoked_at TEXT NOT NULL
+        )
+    ''')
+    db_exec(conn, '''
+        CREATE TABLE IF NOT EXISTS security_audit_logs (
+            college_id TEXT NOT NULL DEFAULT 'SVNIT',
+            log_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            actor_id TEXT NOT NULL,
+            target_id TEXT NOT NULL DEFAULT '',
+            client_ip TEXT NOT NULL DEFAULT '',
+            details TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (college_id, log_id)
+        )
+    ''')
+    db_exec(conn, '''
+        CREATE TABLE IF NOT EXISTS account_deletion_requests (
+            college_id TEXT NOT NULL DEFAULT 'SVNIT',
+            request_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'Pending',
+            requested_at TEXT NOT NULL,
+            PRIMARY KEY (college_id, request_id)
+        )
+    ''')
+
     tenant_tables = {
         "users": "user_id",
         "departments": "id",
@@ -1099,7 +1473,9 @@ def init_db():
         "student_password_reset_requests": "request_id",
         "attendance_sessions": "session_id",
         "attendance_records": "record_id",
+        "attendance_challenges": "nonce",
         "attendance_logs": "log_id",
+        "warden_test_overrides": "override_id",
         "leave_passes": "pass_id",
         "pass_scans": "scan_id",
         "webauthn_credentials": "credential_id",
@@ -1108,6 +1484,8 @@ def init_db():
         "notification_outbox": "notification_id",
         "hostels": "hostel_id",
         "academic_year_rollovers": "academic_year",
+        "security_audit_logs": "log_id",
+        "account_deletion_requests": "request_id",
     }
     for table_name, key_column in tenant_tables.items():
         if USE_POSTGRES:
@@ -1143,7 +1521,7 @@ def init_db():
             END;
             $$ LANGUAGE plpgsql
         """)
-        for table_name in tenant_tables:
+        for table_name in (*tenant_tables, "academic_config"):
             db_exec(conn, f"DROP TRIGGER IF EXISTS {table_name}_set_college_id ON {table_name}")
             db_exec(conn, f"""
                 CREATE TRIGGER {table_name}_set_college_id
@@ -1164,6 +1542,29 @@ def init_db():
                     OR current_setting('app.college_id', true) = '*'
                 )
             """)
+        for global_table in ("tenants", "rate_limit_buckets", "login_lockouts", "revoked_tokens"):
+            db_exec(conn, f"ALTER TABLE {global_table} ENABLE ROW LEVEL SECURITY")
+            db_exec(conn, f"ALTER TABLE {global_table} FORCE ROW LEVEL SECURITY")
+            db_exec(conn, f"DROP POLICY IF EXISTS {global_table}_backend_only ON {global_table}")
+            db_exec(conn, f"""
+                CREATE POLICY {global_table}_backend_only ON {global_table}
+                USING (NULLIF(current_setting('app.college_id', true), '') IS NOT NULL)
+                WITH CHECK (NULLIF(current_setting('app.college_id', true), '') IS NOT NULL)
+            """)
+        db_exec(conn, """
+            DO $$
+            BEGIN
+                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+                    EXECUTE 'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon';
+                    EXECUTE 'REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM anon';
+                END IF;
+                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+                    EXECUTE 'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM authenticated';
+                    EXECUTE 'REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM authenticated';
+                END IF;
+            END
+            $$
+        """)
 
     default_modules = dict(TENANT_MODULE_DEFAULTS)
     db_exec(
@@ -1208,9 +1609,22 @@ def init_db():
         ("face_enrolled_at", "TEXT NOT NULL DEFAULT ''"),
         ("enroll_window_until", "INTEGER NOT NULL DEFAULT 0"),
         ("consent_withdrawn_at", "TEXT NOT NULL DEFAULT ''"),
+        ("ble_roll_id", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if column_name not in user_columns:
             db_exec(conn, f"ALTER TABLE users ADD COLUMN {column_name} {column_definition}")
+    missing_roll_students = db_exec(
+        conn,
+        "SELECT college_id, user_id FROM users WHERE role = 'Student' AND (ble_roll_id IS NULL OR ble_roll_id = 0)",
+    ).fetchall()
+    for row in missing_roll_students:
+        computed_roll = compute_ble_roll_id(row["user_id"])
+        if computed_roll:
+            db_exec(
+                conn,
+                "UPDATE users SET ble_roll_id = ? WHERE college_id = ? AND UPPER(user_id) = ?",
+                (computed_roll, row["college_id"], str(row["user_id"]).upper()),
+            )
     if "managed_by" not in user_columns:
         db_exec(conn, "ALTER TABLE users ADD COLUMN managed_by TEXT NOT NULL DEFAULT ''")
     if "password_reset_required" not in user_columns:
@@ -1349,6 +1763,16 @@ def init_db():
     db_exec(conn, "CREATE INDEX IF NOT EXISTS idx_attendance_student ON attendance_records (college_id, UPPER(student_id), marked_at)")
     db_exec(conn, "CREATE INDEX IF NOT EXISTS idx_webauthn_credentials_user ON webauthn_credentials (college_id, UPPER(user_id))")
     db_exec(conn, "CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_user ON webauthn_challenges (college_id, UPPER(user_id), purpose, expires_at)")
+    for scale_idx_sql in (
+        "CREATE INDEX IF NOT EXISTS idx_complaints_college_created_at_desc ON complaints (college_id, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_notices_college_created_at_desc ON notices (college_id, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_events_college_date_desc ON events (college_id, date DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_leave_passes_college_created_at_desc ON leave_passes (college_id, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_attendance_records_college_session_student ON attendance_records (college_id, session_id, student_id)",
+        "CREATE INDEX IF NOT EXISTS idx_security_audit_logs_college_created_at_desc ON security_audit_logs (college_id, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_users_college_role_user ON users (college_id, role, UPPER(user_id))",
+    ):
+        db_exec(conn, scale_idx_sql)
 
     default_users = [
         ("FOUNDER", DEFAULT_ADMIN_PASS, "Founder & Ad Admin", "Founder", "Platform Creator & Sponsor Manager", "SVNIT", "All", "-", "Admin", "+91-7906771779", "founder@svnit.ac.in", "Platform Admin", "10072007", ""),
@@ -1622,27 +2046,32 @@ def resolve_tenant_id(request: Request) -> str:
 
 
 class PasswordLoginReq(BaseModel):
-    username: str
-    password: str
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
 
 class PasswordResetRequestReq(BaseModel):
-    username: str
+    username: str = Field(min_length=1, max_length=64)
+    turnstile_token: Optional[str] = Field(default="", max_length=2048)
+
+class AccountDeletionReq(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    reason: Optional[str] = Field(default="", max_length=500)
 
 class StaffPasswordSetReq(BaseModel):
-    user_id: str
+    user_id: str = Field(min_length=1, max_length=64)
 
 class PasswordChangeReq(BaseModel):
     current_password: str = Field(min_length=1, max_length=128)
     new_password: str = Field(min_length=PASSWORD_MIN_LENGTH, max_length=128)
 
 class DeanStaffCreateReq(BaseModel):
-    user_id: str
-    full_name: str
-    role: str
-    email: Optional[str] = ""
-    department: Optional[str] = ""
-    hostel_block: Optional[str] = "All"
-    phone: Optional[str] = ""
+    user_id: str = Field(min_length=1, max_length=64)
+    full_name: str = Field(min_length=1, max_length=160)
+    role: str = Field(min_length=1, max_length=40)
+    email: Optional[str] = Field(default="", max_length=254)
+    department: Optional[str] = Field(default="", max_length=120)
+    hostel_block: Optional[str] = Field(default="All", max_length=160)
+    phone: Optional[str] = Field(default="", max_length=40)
 
 class DeanStaffEditReq(BaseModel):
     full_name: str = Field(min_length=1, max_length=160)
@@ -1652,164 +2081,166 @@ class DeanStaffEditReq(BaseModel):
     phone: Optional[str] = Field(default="", max_length=40)
 
 class StudentAccountCreateReq(BaseModel):
-    roll_no: str
-    full_name: str
-    department: str
-    year: Optional[str] = ""
+    roll_no: str = Field(min_length=1, max_length=64)
+    full_name: str = Field(min_length=1, max_length=160)
+    department: str = Field(min_length=1, max_length=120)
+    year: Optional[str] = Field(default="", max_length=40)
     division: Optional[str] = Field(default="", max_length=80)
-    hostel_block: Optional[str] = ""
-    wing: Optional[str] = ""
-    room: Optional[str] = ""
-    phone: Optional[str] = ""
-    email: Optional[str] = ""
-    guardian_phone: Optional[str] = ""
+    hostel_block: Optional[str] = Field(default="", max_length=160)
+    wing: Optional[str] = Field(default="", max_length=80)
+    room: Optional[str] = Field(default="", max_length=40)
+    phone: Optional[str] = Field(default="", max_length=40)
+    email: Optional[str] = Field(default="", max_length=254)
+    guardian_phone: Optional[str] = Field(default="", max_length=40)
 
 class StudentProfileReq(BaseModel):
-    hostel_block: str
-    wing: Optional[str] = ""
-    room: Optional[str] = ""
-    phone: str
+    hostel_block: str = Field(min_length=1, max_length=160)
+    wing: Optional[str] = Field(default="", max_length=80)
+    room: Optional[str] = Field(default="", max_length=40)
+    phone: str = Field(min_length=1, max_length=40)
 
 class CreateDepartmentReq(BaseModel):
-    dept_id: Optional[str] = None
-    name: Optional[str] = None
-    title: Optional[str] = None
-    dept_type: str = "Central"
-    hostel_block: Optional[str] = "All"
-    icon: Optional[str] = "🛠️"
-    email: Optional[str] = None
+    dept_id: Optional[str] = Field(default=None, max_length=64)
+    name: Optional[str] = Field(default=None, max_length=160)
+    title: Optional[str] = Field(default=None, max_length=160)
+    dept_type: str = Field(default="Central", max_length=40)
+    hostel_block: Optional[str] = Field(default="All", max_length=160)
+    icon: Optional[str] = Field(default="🛠️", max_length=16)
+    email: Optional[str] = Field(default=None, max_length=254)
 
 class ClubCreateReq(BaseModel):
-    club_id: str
-    name: str
-    email: Optional[str] = None
-    mission: Optional[str] = ""
-    faculty_advisor: Optional[str] = ""
-    head_coordinator: Optional[str] = ""
+    club_id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=160)
+    email: Optional[str] = Field(default=None, max_length=254)
+    mission: Optional[str] = Field(default="", max_length=2000)
+    faculty_advisor: Optional[str] = Field(default="", max_length=160)
+    head_coordinator: Optional[str] = Field(default="", max_length=160)
 
 class WardenCreateReq(BaseModel):
-    user_id: str
-    hostel_block: str
-    email: Optional[str] = None
-    phone: Optional[str] = "0261-2201600"
+    user_id: str = Field(min_length=1, max_length=64)
+    hostel_block: str = Field(min_length=1, max_length=160)
+    email: Optional[str] = Field(default=None, max_length=254)
+    phone: Optional[str] = Field(default="0261-2201600", max_length=40)
 
 class StudentManualAddReq(BaseModel):
-    user_id: str
-    full_name: str
-    hostel_block: str
-    wing: Optional[str] = "Wing A"
-    room: str
-    department: str
-    year: Optional[str] = "1st Year"
-    dob: Optional[str] = ""
-    phone: Optional[str] = ""
-    guardian_phone: Optional[str] = ""
-    email: Optional[str] = ""
+    user_id: str = Field(min_length=1, max_length=64)
+    full_name: str = Field(min_length=1, max_length=160)
+    hostel_block: str = Field(min_length=1, max_length=160)
+    wing: Optional[str] = Field(default="Wing A", max_length=80)
+    room: str = Field(min_length=1, max_length=40)
+    department: str = Field(min_length=1, max_length=120)
+    year: Optional[str] = Field(default="1st Year", max_length=40)
+    dob: Optional[str] = Field(default="", max_length=40)
+    phone: Optional[str] = Field(default="", max_length=40)
+    guardian_phone: Optional[str] = Field(default="", max_length=40)
+    email: Optional[str] = Field(default="", max_length=254)
 
 class WardenStudentUpdateReq(BaseModel):
-    user_id: str
-    hostel_block: str
-    wing: Optional[str] = ""
-    room: Optional[str] = ""
-    full_name: Optional[str] = None
-    department: Optional[str] = None
-    year: Optional[str] = None
-    phone: Optional[str] = ""
-    guardian_phone: Optional[str] = ""
+    user_id: str = Field(min_length=1, max_length=64)
+    hostel_block: str = Field(min_length=1, max_length=160)
+    wing: Optional[str] = Field(default="", max_length=80)
+    room: Optional[str] = Field(default="", max_length=40)
+    full_name: Optional[str] = Field(default=None, max_length=160)
+    department: Optional[str] = Field(default=None, max_length=120)
+    year: Optional[str] = Field(default=None, max_length=40)
+    phone: Optional[str] = Field(default="", max_length=40)
+    guardian_phone: Optional[str] = Field(default="", max_length=40)
 
 class ComplaintCreateReq(BaseModel):
-    student_id: str
-    category: str
-    summary: str
-    description: str
+    student_id: Optional[str] = Field(default="", max_length=64)
+    category: str = Field(min_length=1, max_length=120)
+    summary: str = Field(min_length=1, max_length=200)
+    description: str = Field(min_length=1, max_length=2000)
 
 class StaffResolveReq(BaseModel):
-    ticket_id: str
-    staff_remark: str
+    ticket_id: str = Field(min_length=1, max_length=64)
+    status: Optional[str] = Field(default="Awaiting Confirmation", max_length=60)
+    staff_remark: Optional[str] = Field(default="", max_length=1000)
+    remark: Optional[str] = Field(default="", max_length=1000)
 
 class StudentVerifyReq(BaseModel):
-    ticket_id: str
+    ticket_id: str = Field(min_length=1, max_length=64)
     satisfied: bool
 
 class ClubUpdateInfoReq(BaseModel):
-    club_id: str
-    mission: str
-    extra_dean_info: str
-    faculty_advisor: Optional[str] = None
-    head_coordinator: Optional[str] = None
-    banner_url: Optional[str] = None
-    logo_url: Optional[str] = None
+    club_id: str = Field(min_length=1, max_length=64)
+    mission: str = Field(min_length=1, max_length=2000)
+    extra_dean_info: str = Field(default="", max_length=2000)
+    faculty_advisor: Optional[str] = Field(default=None, max_length=160)
+    head_coordinator: Optional[str] = Field(default=None, max_length=160)
+    banner_url: Optional[str] = Field(default=None, max_length=2048)
+    logo_url: Optional[str] = Field(default=None, max_length=2048)
 
 class ClubMemberAddReq(BaseModel):
-    club_id: str
-    name: str
-    roll: str
-    position: str
-    phone: Optional[str] = ""
-    year: Optional[str] = ""
-    department: Optional[str] = ""
+    club_id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=160)
+    roll: str = Field(min_length=1, max_length=64)
+    position: str = Field(min_length=1, max_length=120)
+    phone: Optional[str] = Field(default="", max_length=40)
+    year: Optional[str] = Field(default="", max_length=40)
+    department: Optional[str] = Field(default="", max_length=120)
 
 class ClubMemberRemoveReq(BaseModel):
-    club_id: str
-    index: int
+    club_id: str = Field(min_length=1, max_length=64)
+    index: int = Field(ge=0, le=5000)
 
 class ClubGalleryAddReq(BaseModel):
-    club_id: str
-    media_type: str
-    media_url: str
-    caption: str
+    club_id: str = Field(min_length=1, max_length=64)
+    media_type: str = Field(min_length=1, max_length=40)
+    media_url: str = Field(min_length=1, max_length=2048)
+    caption: str = Field(min_length=1, max_length=300)
 
 class EventRequisitionReq(BaseModel):
-    club_id: str
-    title: str
-    date: str
-    start_time: str
-    end_time: str
-    venue: str
-    submitted_by: str
-    description: Optional[str] = ""
-    budget: Optional[str] = ""
-    funding_source: Optional[str] = ""
-    chief_guest: Optional[str] = ""
-    expected_attendance: Optional[str] = ""
-    logistics_needs: Optional[str] = ""
-    image_url: Optional[str] = ""
-    registration_link: Optional[str] = ""
+    club_id: str = Field(min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=200)
+    date: str = Field(min_length=1, max_length=40)
+    start_time: str = Field(min_length=1, max_length=20)
+    end_time: str = Field(min_length=1, max_length=20)
+    venue: str = Field(min_length=1, max_length=200)
+    submitted_by: Optional[str] = Field(default="", max_length=160)
+    description: Optional[str] = Field(default="", max_length=4000)
+    budget: Optional[str] = Field(default="", max_length=120)
+    funding_source: Optional[str] = Field(default="", max_length=160)
+    chief_guest: Optional[str] = Field(default="", max_length=300)
+    expected_attendance: Optional[str] = Field(default="", max_length=80)
+    logistics_needs: Optional[str] = Field(default="", max_length=1000)
+    image_url: Optional[str] = Field(default="", max_length=2048)
+    registration_link: Optional[str] = Field(default="", max_length=2048)
     custom_fields: Optional[List[Dict[str, str]]] = []
 
 class EventRsvpReq(BaseModel):
-    event_id: str
-    student_id: str
+    event_id: str = Field(min_length=1, max_length=64)
+    student_id: Optional[str] = Field(default="", max_length=64)
 
 class EventFeedbackReq(BaseModel):
-    event_id: str
-    rating: int
-    review: str
+    event_id: str = Field(min_length=1, max_length=64)
+    rating: int = Field(ge=1, le=5)
+    review: str = Field(min_length=1, max_length=2000)
 
 class EventPhotoAlbumReq(BaseModel):
-    event_id: str
-    album_url: str
-    caption: str
+    event_id: str = Field(min_length=1, max_length=64)
+    album_url: str = Field(min_length=1, max_length=2048)
+    caption: str = Field(min_length=1, max_length=120)
 
 class StudentProfileChangeReq(BaseModel):
-    hostel_block: Optional[str] = None
-    room: Optional[str] = None
-    wing: Optional[str] = None
-    phone: Optional[str] = None
+    hostel_block: Optional[str] = Field(default=None, max_length=160)
+    room: Optional[str] = Field(default=None, max_length=40)
+    wing: Optional[str] = Field(default=None, max_length=80)
+    phone: Optional[str] = Field(default=None, max_length=40)
 
 class ProfileRequestReviewReq(BaseModel):
-    request_id: str
-    decision: str
-    remark: Optional[str] = ""
+    request_id: str = Field(min_length=1, max_length=64)
+    decision: str = Field(min_length=1, max_length=20)
+    remark: Optional[str] = Field(default="", max_length=500)
 
 class NoticeCreateReq(BaseModel):
-    club_id: str
-    title: str
-    message: str
-    target_branch: str = "All Branches"
-    target_year: str = "All Years"
-    image_url: Optional[str] = ""
-    registration_link: Optional[str] = ""
+    club_id: str = Field(min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=200)
+    message: str = Field(min_length=1, max_length=4000)
+    target_branch: str = Field(default="All Branches", max_length=120)
+    target_year: str = Field(default="All Years", max_length=80)
+    image_url: Optional[str] = Field(default="", max_length=2048)
+    registration_link: Optional[str] = Field(default="", max_length=2048)
     custom_fields: Optional[List[Dict[str, str]]] = []
 
 class AdCreateReq(BaseModel):
@@ -2038,6 +2469,25 @@ def _link_attendance_v2_student(conn, student_id: str):
         linker(conn, ACTIVE_COLLEGE_ID.get(), student_id)
 
 
+def _is_token_revoked(token: str) -> bool:
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    try:
+        conn = get_conn()
+    except Exception:
+        return False
+    try:
+        row = db_exec(
+            conn,
+            "SELECT 1 FROM revoked_tokens WHERE token_hash = ? AND expires_at >= ?",
+            (token_hash, int(time.time())),
+        ).fetchone()
+        return bool(row)
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
 def account_from_bearer(request: Request):
     authorization = request.headers.get("authorization", "")
     scheme, _, credential = authorization.partition(" ")
@@ -2049,6 +2499,8 @@ def account_from_bearer(request: Request):
         token_user_id, token_college_id, token_password_fingerprint = token_claims
         if token_college_id != ACTIVE_COLLEGE_ID.get().upper():
             raise HTTPException(status_code=403, detail="This session belongs to a different college.")
+        if _is_token_revoked(credential):
+            raise HTTPException(status_code=401, detail="This session has been signed out. Please sign in again.")
         account = get_account_by_id(token_user_id)
         if account:
             if account.get("role") in STAFF_LOGIN_ROLES and not str(account.get("password") or "").startswith(PASSWORD_HASH_PREFIX):
@@ -2150,6 +2602,7 @@ def _prepare_api_request_sync(request: Request, is_open_path: bool):
     if account.get("password_reset_required") and request.url.path not in {
         "/api/auth/me",
         "/api/auth/password",
+        "/api/auth/logout",
     }:
         raise HTTPException(
             status_code=428,
@@ -2943,6 +3396,7 @@ def save_hostel_configuration(req: HostelConfigReq, request: Request):
         conn.commit()
     finally:
         conn.close()
+    _HOT_READ_CACHE.invalidate_prefix(("public_tenant", ACTIVE_COLLEGE_ID.get()))
     return {"success": True, "hostel_id": hostel_id, "name": name, "wings": wings}
 
 
@@ -3000,21 +3454,50 @@ def portal_bootstrap(request: Request, hostel_block: str = "All"):
                    COALESCE(NULLIF(complaints.wing, ''), users.wing, '') AS resolved_wing,
                    COALESCE(users.phone, '') AS student_phone
             FROM complaints
-            LEFT JOIN users ON UPPER(users.user_id) = UPPER(complaints.student_id)
+            LEFT JOIN users
+              ON users.college_id = complaints.college_id
+             AND UPPER(users.user_id) = UPPER(complaints.student_id)
         """
+        college_id = ACTIVE_COLLEGE_ID.get()
         if role == "Student":
-            c_rows = db_exec(conn, f"{base_query} WHERE UPPER(complaints.student_id) = ? ORDER BY complaints.created_at DESC", (uid,)).fetchall()
+            c_rows = db_exec(
+                conn,
+                f"{base_query} WHERE complaints.college_id = ? AND UPPER(complaints.student_id) = ? ORDER BY complaints.created_at DESC",
+                (college_id, uid),
+            ).fetchall()
         elif role == "Warden":
-            c_rows = db_exec(conn, f"{base_query} WHERE LOWER(complaints.hostel_block) = LOWER(?) ORDER BY complaints.created_at DESC", (h_block,)).fetchall()
+            c_rows = db_exec(
+                conn,
+                f"{base_query} WHERE complaints.college_id = ? AND LOWER(complaints.hostel_block) = LOWER(?) ORDER BY complaints.created_at DESC",
+                (college_id, h_block),
+            ).fetchall()
         elif role == "Staff":
             dept_key = (account.get("department") or uid).strip().upper()
-            dept_row = db_exec(conn, "SELECT * FROM departments WHERE UPPER(id) = ?", (dept_key,)).fetchone()
+            dept_row = db_exec(
+                conn,
+                "SELECT * FROM departments WHERE college_id = ? AND UPPER(id) = ?",
+                (college_id, dept_key),
+            ).fetchone()
             if dept_row:
-                c_rows = db_exec(conn, f"{base_query} WHERE UPPER(complaints.category) = ? OR LOWER(complaints.routed_to) = LOWER(?) ORDER BY complaints.created_at DESC", (dept_key, dept_row["title"])).fetchall()
+                c_rows = db_exec(
+                    conn,
+                    f"{base_query} WHERE complaints.college_id = ? AND (UPPER(complaints.category) = ? OR LOWER(complaints.routed_to) = LOWER(?)) ORDER BY complaints.created_at DESC",
+                    (college_id, dept_key, dept_row["title"]),
+                ).fetchall()
             else:
-                c_rows = db_exec(conn, f"{base_query} WHERE UPPER(complaints.category) = ? ORDER BY complaints.created_at DESC", (dept_key,)).fetchall()
+                c_rows = db_exec(
+                    conn,
+                    f"{base_query} WHERE complaints.college_id = ? AND UPPER(complaints.category) = ? ORDER BY complaints.created_at DESC",
+                    (college_id, dept_key),
+                ).fetchall()
+        elif role in {"Dean", "Founder"}:
+            c_rows = db_exec(
+                conn,
+                f"{base_query} WHERE complaints.college_id = ? ORDER BY complaints.created_at DESC",
+                (college_id,),
+            ).fetchall()
         else:
-            c_rows = db_exec(conn, f"{base_query} ORDER BY complaints.created_at DESC").fetchall()
+            c_rows = []
 
         complaints = []
         for r in c_rows:
@@ -3028,21 +3511,23 @@ def portal_bootstrap(request: Request, hostel_block: str = "All"):
         if h_block and h_block not in {"All", "Day Scholar"}:
             d_rows = db_exec(
                 conn,
-                "SELECT departments.*, users.email AS login_email FROM departments LEFT JOIN users ON UPPER(users.user_id) = UPPER(departments.id) WHERE departments.type = 'Central' OR LOWER(departments.hostel_block) = LOWER(?)",
-                (h_block,)
+                "SELECT departments.*, users.email AS login_email FROM departments LEFT JOIN users ON users.college_id = departments.college_id AND UPPER(users.user_id) = UPPER(departments.id) WHERE departments.college_id = ? AND (departments.type = 'Central' OR LOWER(departments.hostel_block) = LOWER(?))",
+                (college_id, h_block),
             ).fetchall()
         else:
             d_rows = db_exec(
                 conn,
-                "SELECT departments.*, users.email AS login_email FROM departments LEFT JOIN users ON UPPER(users.user_id) = UPPER(departments.id)"
+                "SELECT departments.*, users.email AS login_email FROM departments LEFT JOIN users ON users.college_id = departments.college_id AND UPPER(users.user_id) = UPPER(departments.id) WHERE departments.college_id = ?",
+                (college_id,),
             ).fetchall()
         departments = [dict(r) for r in d_rows]
 
         # 3. Events
-        e_rows = db_exec(conn, "SELECT * FROM events ORDER BY date DESC").fetchall()
+        e_rows = db_exec(conn, "SELECT * FROM events WHERE college_id = ? ORDER BY date DESC", (college_id,)).fetchall()
         album_rows = db_exec(
             conn,
-            "SELECT album_id, event_id, album_url, caption, created_at FROM event_photo_albums ORDER BY created_at DESC"
+            "SELECT album_id, event_id, album_url, caption, created_at FROM event_photo_albums WHERE college_id = ? ORDER BY created_at DESC",
+            (college_id,),
         ).fetchall()
         albums_by_event: Dict[str, List[Dict]] = {}
         for album_row in album_rows:
@@ -3070,7 +3555,7 @@ def portal_bootstrap(request: Request, hostel_block: str = "All"):
             events.append(d)
 
         # 4. Clubs
-        cl_rows = db_exec(conn, "SELECT * FROM clubs ORDER BY club_id ASC").fetchall()
+        cl_rows = db_exec(conn, "SELECT * FROM clubs WHERE college_id = ? ORDER BY club_id ASC", (college_id,)).fetchall()
         clubs = []
         for r in cl_rows:
             d = dict(r)
@@ -3079,12 +3564,24 @@ def portal_bootstrap(request: Request, hostel_block: str = "All"):
             clubs.append(d)
 
         # 5. Notices
-        if role == "Student":
-            n_rows = db_exec(conn, "SELECT * FROM notices WHERE status = 'Approved' ORDER BY created_at DESC").fetchall()
-        elif role == "ClubOrganizer":
-            n_rows = db_exec(conn, "SELECT * FROM notices WHERE UPPER(club_id) = ? ORDER BY created_at DESC", (uid,)).fetchall()
+        if role == "ClubOrganizer":
+            n_rows = db_exec(
+                conn,
+                "SELECT * FROM notices WHERE college_id = ? AND UPPER(club_id) = ? ORDER BY created_at DESC",
+                (college_id, uid),
+            ).fetchall()
+        elif role in {"Dean", "Founder"}:
+            n_rows = db_exec(
+                conn,
+                "SELECT * FROM notices WHERE college_id = ? ORDER BY created_at DESC",
+                (college_id,),
+            ).fetchall()
         else:
-            n_rows = db_exec(conn, "SELECT * FROM notices ORDER BY created_at DESC").fetchall()
+            n_rows = db_exec(
+                conn,
+                "SELECT * FROM notices WHERE college_id = ? AND status = 'Approved' ORDER BY created_at DESC",
+                (college_id,),
+            ).fetchall()
         notices = []
         for r in n_rows:
             d = dict(r)
@@ -3099,27 +3596,20 @@ def portal_bootstrap(request: Request, hostel_block: str = "All"):
                     conn,
                     "SELECT * FROM users WHERE college_id = ? AND role = 'Student' "
                     "AND LOWER(hostel_block) = LOWER(?) ORDER BY user_id ASC",
-                    (ACTIVE_COLLEGE_ID.get(), h_block),
+                    (college_id, h_block),
                 ).fetchall()
             else:
                 s_rows = db_exec(
                     conn,
                     "SELECT * FROM users WHERE college_id = ? AND role = 'Student' ORDER BY user_id ASC",
-                    (ACTIVE_COLLEGE_ID.get(),),
+                    (college_id,),
                 ).fetchall()
-            students = [
-                {
-                    k: v
-                    for k, v in dict(r).items()
-                    if k not in {"password", "dob", "biometric_cred_id", "device_hardware_id", "device_token_hash"}
-                }
-                for r in s_rows
-            ]
+            students = [_sanitize_user_dict(r) for r in s_rows]
 
         hostel_rows = db_exec(
             conn,
             "SELECT hostel_id, name, wings_json, wing_beacons_json, attendance_test_mode FROM hostels WHERE college_id = ? AND enabled = 1 ORDER BY name",
-            (ACTIVE_COLLEGE_ID.get(),),
+            (college_id,),
         ).fetchall()
         hostels = [
             {
@@ -3138,13 +3628,14 @@ def portal_bootstrap(request: Request, hostel_block: str = "All"):
             SELECT user_id, full_name, role, authority_title, institute_id, hostel_block,
                    year, room, phone, email, department, wing, guardian_phone,
                    guardian_whatsapp_consent, biometric_status, biometric_cred_id,
-                   enroll_window_until
+                   device_token_hash, device_public_key, face_reference_encrypted,
+                   face_embedding_encrypted, enroll_window_until, ble_roll_id
             FROM users
             WHERE college_id = ? AND UPPER(user_id) = ?
             """,
-            (ACTIVE_COLLEGE_ID.get(), uid),
+            (college_id, uid),
         ).fetchone()
-        portal_user = dict(portal_user_row) if portal_user_row else {}
+        portal_user = _sanitize_user_dict(portal_user_row) if portal_user_row else {}
 
         profile_requests = (
             list_warden_profile_requests(conn, h_block)
@@ -3283,6 +3774,78 @@ def portal_bootstrap(request: Request, hostel_block: str = "All"):
         conn.close()
 
 
+def _verify_turnstile_token(token: str, client_ip: str = "") -> bool:
+    secret_key = os.environ.get("TURNSTILE_SECRET_KEY", "").strip()
+    if not secret_key:
+        return True
+    if not (token or "").strip():
+        return False
+    form_data = urlencode({
+        "secret": secret_key,
+        "response": token.strip(),
+        "remoteip": client_ip,
+    }).encode("utf-8")
+    req = URLRequest(
+        "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+        data=form_data,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    try:
+        with urlopen(req, timeout=5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+            return bool(payload.get("success"))
+    except (HTTPError, URLError, ValueError, OSError):
+        return False
+
+
+def _revoke_session_token(conn, token: str) -> None:
+    if not token:
+        return
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    expires_at = int(time.time()) + 86400 * 7
+    try:
+        raw = base64.urlsafe_b64decode(token.encode()).decode()
+        parts = raw.split(":")
+        if len(parts) >= 3:
+            expires_at = int(parts[-2])
+    except Exception:
+        pass
+    db_exec(
+        conn,
+        """
+        INSERT INTO revoked_tokens (token_hash, expires_at, revoked_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT (token_hash) DO NOTHING
+        """,
+        (token_hash, expires_at, datetime.now(timezone.utc).isoformat(timespec="seconds")),
+    )
+
+
+def _audit_auth_event(event_type: str, actor_id: str, request: Request, target_id: str = "", details: str = "") -> None:
+    try:
+        conn = get_conn()
+    except Exception:
+        return
+    try:
+        _record_security_audit(
+            conn,
+            event_type,
+            actor_id,
+            target_id=target_id,
+            client_ip=_extract_client_ip(request),
+            details=details,
+        )
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    finally:
+        conn.close()
+
+
 @app.post("/api/auth/login")
 def password_login(req: PasswordLoginReq, request: Request):
     username = req.username.strip().upper()
@@ -3292,6 +3855,7 @@ def password_login(req: PasswordLoginReq, request: Request):
     failure_key = password_login_key(request, username)
     retry_after = password_login_retry_after(failure_key)
     if retry_after:
+        _audit_auth_event("LOGIN_LOCKED", username, request)
         raise HTTPException(
             status_code=429,
             detail="Too many sign-in attempts. Try again later.",
@@ -3305,6 +3869,7 @@ def password_login(req: PasswordLoginReq, request: Request):
         or not verify_password(req.password, account.get("password") or "")
     ):
         record_password_login_failure(failure_key)
+        _audit_auth_event("LOGIN_FAILED", username, request)
         retry_after = password_login_retry_after(failure_key)
         if retry_after:
             raise HTTPException(
@@ -3315,9 +3880,8 @@ def password_login(req: PasswordLoginReq, request: Request):
         raise HTTPException(status_code=401, detail="Invalid username or password.")
 
     clear_password_login_failures(failure_key)
-    user = dict(account)
-    user.pop("password", None)
-    user.pop("dob", None)
+    _audit_auth_event("LOGIN_SUCCESS", account["user_id"], request, details=f"role={account.get('role', '')}")
+    user = _sanitize_user_dict(account)
     token = create_session_token(
         user["user_id"], user.get("college_id"), account.get("password") or ""
     )
@@ -3326,6 +3890,8 @@ def password_login(req: PasswordLoginReq, request: Request):
 
 @app.post("/api/auth/password-reset-requests")
 def create_password_reset_request(req: PasswordResetRequestReq, request: Request):
+    if not _verify_turnstile_token(req.turnstile_token or "", _extract_client_ip(request)):
+        raise HTTPException(status_code=400, detail="Verification challenge failed. Please try again.")
     username = req.username.strip().upper()
     if not re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{1,39}", username):
         return {
@@ -3364,6 +3930,13 @@ def create_password_reset_request(req: PasswordResetRequestReq, request: Request
                         datetime.now().isoformat(timespec="seconds"),
                     ),
                 )
+                _record_security_audit(
+                    conn,
+                    "PASSWORD_RESET_REQUESTED",
+                    username,
+                    target_id=student["user_id"],
+                    client_ip=_extract_client_ip(request),
+                )
                 conn.commit()
         return {
             "success": True,
@@ -3389,18 +3962,109 @@ def change_password(req: PasswordChangeReq, request: Request):
             "UPDATE users SET password = ?, password_reset_required = 0 WHERE college_id = ? AND UPPER(user_id) = ?",
             (password_hash, ACTIVE_COLLEGE_ID.get(), str(account["user_id"]).upper()),
         )
+        _record_security_audit(
+            conn,
+            "PASSWORD_CHANGED",
+            str(account["user_id"]),
+            target_id=str(account["user_id"]),
+            client_ip=_extract_client_ip(request),
+        )
         conn.commit()
     finally:
         conn.close()
     invalidate_user_cache(account["user_id"])
     updated = get_account_by_id(account["user_id"])
-    user = dict(updated)
-    user.pop("password", None)
-    user.pop("dob", None)
+    user = _sanitize_user_dict(updated)
     token = create_session_token(
         user["user_id"], user.get("college_id"), updated.get("password") or ""
     )
     return {"success": True, "user": user, "token": token}
+
+
+@app.post("/api/auth/logout")
+def logout_session(request: Request):
+    authorization = request.headers.get("authorization", "")
+    scheme, _, credential = authorization.partition(" ")
+    token = credential if scheme.lower() == "bearer" and credential else ""
+    account = request.state.user
+    conn = get_conn()
+    try:
+        _revoke_session_token(conn, token)
+        _record_security_audit(
+            conn,
+            "LOGOUT",
+            str(account["user_id"]),
+            client_ip=_extract_client_ip(request),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"success": True}
+
+
+@app.post("/api/account/deletion-request")
+def request_account_deletion(req: AccountDeletionReq, request: Request):
+    account = request.state.user
+    if not verify_password(req.current_password, account.get("password") or ""):
+        raise HTTPException(status_code=400, detail="Current password is incorrect.")
+    uid = str(account["user_id"]).upper()
+    college_id = ACTIVE_COLLEGE_ID.get()
+    request_id = f"DEL-{uuid.uuid4().hex[:12].upper()}"
+    reason = (req.reason or "").strip()[:500]
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    authorization = request.headers.get("authorization", "")
+    scheme, _, credential = authorization.partition(" ")
+    token = credential if scheme.lower() == "bearer" and credential else ""
+    conn = get_conn()
+    try:
+        db_exec(
+            conn,
+            """
+            INSERT INTO account_deletion_requests
+                (college_id, request_id, user_id, role, reason, status, requested_at)
+            VALUES (?, ?, ?, ?, ?, 'Submitted', ?)
+            """,
+            (college_id, request_id, uid, str(account.get("role") or ""), reason, now_iso),
+        )
+        db_exec(
+            conn,
+            """
+            UPDATE users
+            SET face_reference_encrypted = '',
+                face_embedding_encrypted = '',
+                face_embedding_model = '',
+                face_enrolled_at = '',
+                biometric_cred_id = '',
+                device_hardware_id = '',
+                device_token_hash = '',
+                device_public_key = '',
+                biometric_status = 'Unenrolled'
+            WHERE college_id = ? AND UPPER(user_id) = ?
+            """,
+            (college_id, uid),
+        )
+        _revoke_session_token(conn, token)
+        _record_security_audit(
+            conn,
+            "ACCOUNT_DELETION_REQUESTED",
+            uid,
+            target_id=uid,
+            client_ip=_extract_client_ip(request),
+            details=request_id,
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    invalidate_user_cache(uid)
+    return {
+        "success": True,
+        "request_id": request_id,
+        "status": "Submitted",
+        "message": "Your deletion request has been recorded, biometric bindings purged, and current session signed out.",
+    }
 
 
 @app.get("/api/staff/accounts")
@@ -3470,6 +4134,14 @@ def set_staff_account_password(req: StaffPasswordSetReq, request: Request):
             conn,
             "UPDATE users SET password = ?, password_reset_required = 1 WHERE college_id = ? AND UPPER(user_id) = ?",
             (hash_temporary_password(temporary_password), ACTIVE_COLLEGE_ID.get(), user_id),
+        )
+        _record_security_audit(
+            conn,
+            "STAFF_PASSWORD_RESET",
+            str(caller["user_id"]),
+            target_id=user_id,
+            client_ip=_extract_client_ip(request),
+            details=f"role={target['role']}",
         )
         conn.commit()
         invalidate_user_cache(user_id)
@@ -3549,6 +4221,14 @@ def update_dean_staff_account(user_id: str, req: DeanStaffEditReq, request: Requ
             """,
             (full_name, email, phone, department, hostel_block, ACTIVE_COLLEGE_ID.get(), account_id),
         )
+        _record_security_audit(
+            conn,
+            "STAFF_UPDATED",
+            str(caller["user_id"]),
+            target_id=account_id,
+            client_ip=_extract_client_ip(request),
+            details=f"role={target['role']}",
+        )
         conn.commit()
         invalidate_user_cache(account_id)
         return {
@@ -3624,6 +4304,14 @@ def create_dean_staff_account(req: DeanStaffCreateReq, request: Request):
     conn = get_conn()
     try:
         account = _create_dean_staff_account(conn, req.model_dump(), request.state.user["user_id"])
+        _record_security_audit(
+            conn,
+            "STAFF_CREATED",
+            str(request.state.user["user_id"]),
+            target_id=str(account.get("user_id") or ""),
+            client_ip=_extract_client_ip(request),
+            details=f"role={account.get('role', '')}",
+        )
         conn.commit()
         return {"success": True, **account}
     except HTTPException:
@@ -3678,7 +4366,12 @@ async def import_dean_staff_accounts(request: Request, file: UploadFile = File(.
         conn.close()
 
 
-def _create_or_update_student_account(conn, values: dict) -> dict:
+def _create_or_update_student_account(
+    conn,
+    values: dict,
+    existing_by_uid: Optional[dict] = None,
+    link_v2: bool = True,
+) -> dict:
     user_id = _validate_account_id(values.get("roll_no"), "student roll number")
     full_name = str(values.get("full_name") or "").strip()
     department = str(values.get("department") or "").strip()
@@ -3700,11 +4393,19 @@ def _create_or_update_student_account(conn, values: dict) -> dict:
     }
     if len(fields["division"]) > 80:
         raise HTTPException(status_code=400, detail="Enter a division up to 80 characters.")
-    existing = db_exec(
-        conn,
-        "SELECT * FROM users WHERE college_id = ? AND UPPER(user_id) = ?",
-        (ACTIVE_COLLEGE_ID.get(), user_id),
-    ).fetchone()
+    college_id = ACTIVE_COLLEGE_ID.get()
+    if existing_by_uid is not None:
+        existing = existing_by_uid.get(user_id)
+    else:
+        existing = db_exec(
+            conn,
+            "SELECT * FROM users WHERE college_id = ? AND UPPER(user_id) = ?",
+            (college_id, user_id),
+        ).fetchone()
+    ble_roll_id = compute_ble_roll_id(
+        user_id,
+        (dict(existing).get("ble_roll_id") if existing else None),
+    )
     temporary_password = None
     if existing:
         if existing["role"] != "Student":
@@ -3725,7 +4426,8 @@ def _create_or_update_student_account(conn, values: dict) -> dict:
                 phone = CASE WHEN ? = '' THEN phone ELSE ? END,
                 wing = CASE WHEN ? = '' THEN wing ELSE ? END,
                 guardian_phone = CASE WHEN ? = '' THEN guardian_phone ELSE ? END,
-                email = CASE WHEN ? = '' THEN email ELSE ? END
+                email = CASE WHEN ? = '' THEN email ELSE ? END,
+                ble_roll_id = CASE WHEN ble_roll_id IS NULL OR ble_roll_id = 0 THEN ? ELSE ble_roll_id END
             WHERE college_id = ? AND UPPER(user_id) = ?
             """,
             (
@@ -3734,7 +4436,7 @@ def _create_or_update_student_account(conn, values: dict) -> dict:
                 fields["division"], fields["division"],
                 fields["room"], fields["room"], fields["phone"], fields["phone"],
                 fields["wing"], fields["wing"], fields["guardian_phone"], fields["guardian_phone"],
-                email, email, ACTIVE_COLLEGE_ID.get(), user_id,
+                email, email, ble_roll_id, college_id, user_id,
             ),
         )
     else:
@@ -3745,22 +4447,25 @@ def _create_or_update_student_account(conn, values: dict) -> dict:
             INSERT INTO users
                 (user_id, password, full_name, role, authority_title, institute_id, hostel_block,
                  year, division, room, phone, email, department, dob, wing, guardian_phone, college_id,
-                 password_reset_required)
-            VALUES (?, ?, ?, 'Student', 'Student', ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, 1)
+                 password_reset_required, ble_roll_id)
+            VALUES (?, ?, ?, 'Student', 'Student', ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, 1, ?)
             """,
             (
-                user_id, hash_temporary_password(temporary_password), full_name, ACTIVE_COLLEGE_ID.get(),
+                user_id, hash_temporary_password(temporary_password), full_name, college_id,
                 fields["hostel_block"], fields["year"], fields["division"], fields["room"], fields["phone"],
-                email, department, fields["wing"], fields["guardian_phone"], ACTIVE_COLLEGE_ID.get(),
+                email, department, fields["wing"], fields["guardian_phone"], college_id, ble_roll_id,
             ),
         )
-    _link_attendance_v2_student(conn, user_id)
+    if link_v2:
+        _link_attendance_v2_student(conn, user_id)
     invalidate_user_cache(user_id)
     result = {
         "user_id": user_id,
         "full_name": full_name,
         "department": department,
         "division": fields["division"] or (existing["division"] if existing else ""),
+        "roll_id": ble_roll_id,
+        "ble_roll_id": ble_roll_id,
     }
     if temporary_password:
         result["temporary_password"] = temporary_password
@@ -3774,8 +4479,8 @@ def list_onboarding_students(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ):
-    if request.state.user.get("role") != "StudentOnboarding":
-        raise HTTPException(status_code=403, detail="Student Onboarding Staff access is required.")
+    if request.state.user.get("role") not in {"StudentOnboarding", "Dean"}:
+        raise HTTPException(status_code=403, detail="Student Onboarding Staff or Dean access is required.")
     conn = get_conn()
     try:
         search = f"%{q.strip().upper()}%"
@@ -3783,7 +4488,8 @@ def list_onboarding_students(
             conn,
             """
             SELECT user_id, full_name, department, year, division, hostel_block, wing, room, email,
-                   password, password_reset_required
+                   password, password_reset_required, ble_roll_id, biometric_status,
+                   biometric_cred_id, device_public_key, device_token_hash
             FROM users WHERE college_id = ? AND role = 'Student'
               AND (? = '%%' OR UPPER(user_id) LIKE ? OR UPPER(full_name) LIKE ? OR UPPER(department) LIKE ?
                    OR UPPER(year) LIKE ? OR UPPER(division) LIKE ? OR UPPER(hostel_block) LIKE ? OR UPPER(wing) LIKE ?)
@@ -3794,22 +4500,31 @@ def list_onboarding_students(
                 search, search, search, limit, offset,
             ),
         ).fetchall()
-        return [
-            {
-                "user_id": row["user_id"],
-                "full_name": row["full_name"],
-                "department": row["department"],
-                "year": row["year"],
-                "division": row["division"],
-                "hostel_block": row["hostel_block"],
-                "wing": row["wing"],
-                "room": row["room"],
-                "email": row["email"],
-                "has_password": str(row["password"] or "").startswith(PASSWORD_HASH_PREFIX),
-                "password_reset_required": bool(row["password_reset_required"]),
-            }
-            for row in rows
-        ]
+        results = []
+        for row in rows:
+            roll_id = compute_ble_roll_id(row["user_id"], row["ble_roll_id"])
+            results.append(
+                {
+                    "user_id": row["user_id"],
+                    "full_name": row["full_name"],
+                    "department": row["department"],
+                    "year": row["year"],
+                    "division": row["division"],
+                    "hostel_block": row["hostel_block"],
+                    "wing": row["wing"],
+                    "room": row["room"],
+                    "email": row["email"],
+                    "roll_id": roll_id,
+                    "ble_roll_id": roll_id,
+                    "biometric_status": row["biometric_status"],
+                    "has_device_bound": bool(
+                        row["device_token_hash"] or row["biometric_cred_id"] or row["device_public_key"]
+                    ),
+                    "has_password": str(row["password"] or "").startswith(PASSWORD_HASH_PREFIX),
+                    "password_reset_required": bool(row["password_reset_required"]),
+                }
+            )
+        return results
     finally:
         conn.close()
 
@@ -3951,8 +4666,8 @@ def apply_onboarding_year_rollover(req: AcademicYearRolloverReq, request: Reques
 
 @app.post("/api/onboarding/students")
 def create_onboarding_student(req: StudentAccountCreateReq, request: Request):
-    if request.state.user.get("role") != "StudentOnboarding":
-        raise HTTPException(status_code=403, detail="Student Onboarding Staff access is required.")
+    if request.state.user.get("role") not in {"StudentOnboarding", "Dean"}:
+        raise HTTPException(status_code=403, detail="Student Onboarding Staff or Dean access is required.")
     conn = get_conn()
     try:
         account = _create_or_update_student_account(conn, req.model_dump())
@@ -3969,9 +4684,10 @@ def create_onboarding_student(req: StudentAccountCreateReq, request: Request):
 
 
 @app.post("/api/onboarding/students/csv")
+@app.post("/api/dean/students/csv")
 async def import_onboarding_students(request: Request, file: UploadFile = File(...)):
-    if request.state.user.get("role") != "StudentOnboarding":
-        raise HTTPException(status_code=403, detail="Student Onboarding Staff access is required.")
+    if request.state.user.get("role") not in {"StudentOnboarding", "Dean"}:
+        raise HTTPException(status_code=403, detail="Student Onboarding Staff or Dean access is required.")
     raw = await file.read(2_000_001)
     if len(raw) > 2_000_000:
         raise HTTPException(status_code=413, detail="Student CSV must be no larger than 2 MB.")
@@ -3985,19 +4701,46 @@ async def import_onboarding_students(request: Request, file: UploadFile = File(.
             status_code=400,
             detail="CSV must contain roll_no,name,department and no more than 1,000 student rows.",
         )
+    college_id = ACTIVE_COLLEGE_ID.get()
     conn = get_conn()
     accounts = []
     try:
+        existing_rows = db_exec(
+            conn,
+            "SELECT user_id, role, password, division, ble_roll_id FROM users WHERE college_id = ?",
+            (college_id,),
+        ).fetchall()
+        existing_by_uid = {
+            str(r["user_id"]).strip().upper(): dict(r)
+            for r in existing_rows
+        }
+        link_v2 = len(rows) <= 200
         for row_number, raw_row in enumerate(rows, start=2):
             values = {str(key or "").strip().lower(): str(value or "").strip() for key, value in raw_row.items()}
             values["full_name"] = values.get("name", "")
             try:
-                accounts.append(_create_or_update_student_account(conn, values))
+                account = _create_or_update_student_account(
+                    conn,
+                    values,
+                    existing_by_uid=existing_by_uid,
+                    link_v2=link_v2,
+                )
+                existing_by_uid[account["user_id"]] = {
+                    "user_id": account["user_id"],
+                    "role": "Student",
+                    "password": PASSWORD_HASH_PREFIX,
+                    "division": account.get("division", ""),
+                    "ble_roll_id": account.get("ble_roll_id", 0),
+                }
+                accounts.append(account)
             except HTTPException as error:
                 raise HTTPException(
                     status_code=error.status_code,
                     detail=f"CSV row {row_number}: {error.detail}",
                 ) from error
+        if not link_v2:
+            for acc in accounts:
+                _link_attendance_v2_student(conn, acc["user_id"])
         conn.commit()
         return {"success": True, "accounts": accounts}
     except HTTPException:
@@ -4106,6 +4849,14 @@ def issue_requested_student_password(request_id: str, request: Request):
                 request_id,
             ),
         )
+        _record_security_audit(
+            conn,
+            "PASSWORD_RESET_ISSUED",
+            str(request.state.user["user_id"]),
+            target_id=student_id,
+            client_ip=_extract_client_ip(request),
+            details=request_id,
+        )
         conn.commit()
         invalidate_user_cache(student_id)
         return {
@@ -4122,9 +4873,7 @@ def issue_requested_student_password(request_id: str, request: Request):
 
 @app.get("/api/auth/me")
 def get_current_account(request: Request):
-    user = dict(request.state.user)
-    user.pop("password", None)
-    user.pop("dob", None)
+    user = _sanitize_user_dict(request.state.user)
     tenant = request.state.tenant
     return {
         "success": True,
@@ -4158,7 +4907,12 @@ def get_hostels():
 
 @app.get("/api/tenant")
 def get_public_tenant_config():
-    tenant = get_tenant_by_id(ACTIVE_COLLEGE_ID.get())
+    college_id = ACTIVE_COLLEGE_ID.get()
+    cache_key = ("public_tenant", college_id)
+    cached = _HOT_READ_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    tenant = get_tenant_by_id(college_id)
     if not tenant:
         raise HTTPException(status_code=404, detail="This college domain is not configured.")
     conn = get_conn()
@@ -4186,7 +4940,7 @@ def get_public_tenant_config():
             hostels = [row["name"] for row in fallback_rows]
     finally:
         conn.close()
-    return {
+    payload = {
         "college_id": tenant["college_id"],
         "college_name": tenant["college_name"],
         "allowed_email_domain": tenant["allowed_email_domain"],
@@ -4196,6 +4950,8 @@ def get_public_tenant_config():
         "hostels": hostels,
         "hostel_config": hostel_config,
     }
+    _HOT_READ_CACHE.set(cache_key, payload, 15.0)
+    return payload
 
 
 @app.get("/api/hostels/config")
@@ -4287,6 +5043,8 @@ def update_warden_attendance_config(req: AttendanceConfigReq, request: Request):
     warden = request.state.user
     if warden.get("role") != "Warden":
         raise HTTPException(status_code=403, detail="Only wardens can manage hostel attendance settings.")
+    if IS_PRODUCTION and req.test_mode:
+        raise HTTPException(status_code=403, detail="Test mode cannot be enabled in production.")
     start_time = parse_clock_time(req.start_time, "start time")
     end_time = parse_clock_time(req.end_time, "end time")
     if start_time == end_time:
@@ -5571,25 +6329,31 @@ def _face_embedding_session():
         import onnxruntime as ort
     except ImportError as error:
         logger.exception("Could not import onnxruntime for the shared MobileFaceNet model.")
-        raise HTTPException(
-            status_code=503,
-            detail=f"The shared face embedding runtime is unavailable ({type(error).__name__}: {error}).",
-        ) from error
+        detail = (
+            "The shared face embedding runtime is unavailable."
+            if IS_PRODUCTION
+            else f"The shared face embedding runtime is unavailable ({type(error).__name__}: {error})."
+        )
+        raise HTTPException(status_code=503, detail=detail) from error
     model_path = _resolve_face_embedding_model_path()
     if not model_path.is_file():
         logger.error("The shared MobileFaceNet model file is missing at %s", model_path)
-        raise HTTPException(
-            status_code=503,
-            detail=f"The shared MobileFaceNet model is unavailable (FileNotFoundError: missing {model_path}) [path={model_path}].",
+        detail = (
+            "The shared MobileFaceNet model is unavailable."
+            if IS_PRODUCTION
+            else f"The shared MobileFaceNet model is unavailable (FileNotFoundError: missing {model_path}) [path={model_path}]."
         )
+        raise HTTPException(status_code=503, detail=detail)
     try:
         session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
     except Exception as error:
         logger.exception("Could not load the shared MobileFaceNet model at %s", model_path)
-        raise HTTPException(
-            status_code=503,
-            detail=f"The shared MobileFaceNet model is unavailable ({type(error).__name__}: {error}) [path={model_path}].",
-        ) from error
+        detail = (
+            "The shared MobileFaceNet model is unavailable."
+            if IS_PRODUCTION
+            else f"The shared MobileFaceNet model is unavailable ({type(error).__name__}: {error}) [path={model_path}]."
+        )
+        raise HTTPException(status_code=503, detail=detail) from error
     inputs = session.get_inputs()
     outputs = session.get_outputs()
     if (
@@ -5604,10 +6368,12 @@ def _face_embedding_session():
             [(meta.name, meta.shape) for meta in inputs],
             [(meta.name, meta.shape) for meta in outputs],
         )
-        raise HTTPException(
-            status_code=503,
-            detail=f"The shared MobileFaceNet model has an unsupported format [path={model_path}].",
+        detail = (
+            "The shared MobileFaceNet model has an unsupported format."
+            if IS_PRODUCTION
+            else f"The shared MobileFaceNet model has an unsupported format [path={model_path}]."
         )
+        raise HTTPException(status_code=503, detail=detail)
     return session
 
 
@@ -6146,6 +6912,8 @@ def verify_device_beacon(student, req, hostel):
     if not valid_name or not valid_payload:
         raise HTTPException(status_code=403, detail="The beacon signature is invalid or expired.")
     if req.simulated:
+        if IS_PRODUCTION:
+            raise HTTPException(status_code=403, detail="Simulated attendance is disabled in production.")
         conn = get_conn()
         try:
             override = db_fetchone(
@@ -6857,9 +7625,7 @@ def update_student_profile(req: StudentProfileReq, request: Request):
     conn.commit()
     conn.close()
     invalidate_user_cache(uid)
-    user = dict(updated)
-    user.pop("password", None)
-    user.pop("dob", None)
+    user = _sanitize_user_dict(updated)
     return {"success": True, "user": user}
 
 
@@ -7203,16 +7969,6 @@ def delete_founder_tenant_ad(college_id: str, ad_id: str, request: Request):
         conn.close()
 
 
-@app.post("/api/ads/create")
-def create_ad(req: AdCreateReq):
-    raise HTTPException(status_code=410, detail="Advertising has been retired.")
-
-
-@app.post("/api/ads/delete")
-def delete_ad(ad_id: str = Query(...)):
-    raise HTTPException(status_code=410, detail="Advertising has been retired; existing data is retained.")
-
-
 @app.get("/api/departments")
 def get_departments(request: Request, hostel_block: str = "All"):
     account = request.state.user
@@ -7223,19 +7979,23 @@ def get_departments(request: Request, hostel_block: str = "All"):
 
 def list_departments(hostel_block: str = "All"):
     conn = get_conn()
-    if hostel_block and hostel_block not in {"All", "Day Scholar"}:
-        rows = db_exec(
-            conn,
-            "SELECT departments.*, users.email AS login_email FROM departments LEFT JOIN users ON UPPER(users.user_id) = UPPER(departments.id) WHERE departments.type = 'Central' OR LOWER(departments.hostel_block) = LOWER(?)",
-            (hostel_block,)
-        ).fetchall()
-    else:
-        rows = db_exec(
-            conn,
-            "SELECT departments.*, users.email AS login_email FROM departments LEFT JOIN users ON UPPER(users.user_id) = UPPER(departments.id)"
-        ).fetchall()
-    conn.close()
-    return [dict(row) for row in rows]
+    try:
+        college_id = ACTIVE_COLLEGE_ID.get()
+        if hostel_block and hostel_block not in {"All", "Day Scholar"}:
+            rows = db_exec(
+                conn,
+                "SELECT departments.*, users.email AS login_email FROM departments LEFT JOIN users ON users.college_id = departments.college_id AND UPPER(users.user_id) = UPPER(departments.id) WHERE departments.college_id = ? AND (departments.type = 'Central' OR LOWER(departments.hostel_block) = LOWER(?))",
+                (college_id, hostel_block),
+            ).fetchall()
+        else:
+            rows = db_exec(
+                conn,
+                "SELECT departments.*, users.email AS login_email FROM departments LEFT JOIN users ON users.college_id = departments.college_id AND UPPER(users.user_id) = UPPER(departments.id) WHERE departments.college_id = ?",
+                (college_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
 
 
 @app.post("/api/departments")
@@ -7298,16 +8058,15 @@ def get_wardens(request: Request):
     if request.state.user["role"] != "Dean":
         raise HTTPException(status_code=403, detail="Dean access is required.")
     conn = get_conn()
-    rows = db_exec(conn, "SELECT * FROM users WHERE role = 'Warden'").fetchall()
-    conn.close()
-    return [
-        {
-            k: v
-            for k, v in dict(r).items()
-            if k not in {"password", "dob", "biometric_cred_id", "device_hardware_id", "device_token_hash"}
-        }
-        for r in rows
-    ]
+    try:
+        rows = db_exec(
+            conn,
+            "SELECT * FROM users WHERE college_id = ? AND role = 'Warden'",
+            (ACTIVE_COLLEGE_ID.get(),),
+        ).fetchall()
+        return [_sanitize_user_dict(r) for r in rows]
+    finally:
+        conn.close()
 
 
 @app.post("/api/dean/update-warden")
@@ -7385,7 +8144,8 @@ def list_gate_security(request: Request):
     try:
         rows = db_exec(
             conn,
-            "SELECT user_id, full_name, email, phone FROM users WHERE role = 'GateSecurity' ORDER BY full_name",
+            "SELECT user_id, full_name, email, phone FROM users WHERE college_id = ? AND role = 'GateSecurity' ORDER BY full_name",
+            (ACTIVE_COLLEGE_ID.get(),),
         ).fetchall()
         return [dict(row) for row in rows]
     finally:
@@ -7525,37 +8285,37 @@ def create_club(req: ClubCreateReq, request: Request):
 
 
 @app.get("/api/warden/students")
-def get_hostel_students(request: Request, hostel_block: str = "All"):
+def get_hostel_students(
+    request: Request,
+    hostel_block: str = "All",
+    limit: int = 500,
+    offset: int = 0,
+):
     account = request.state.user
     if account["role"] not in {"Warden", "Dean"}:
         raise HTTPException(status_code=403, detail="Warden or Dean access is required.")
     if account["role"] == "Warden":
         hostel_block = account["hostel_block"]
+    safe_limit = max(1, min(int(limit), 2000))
+    safe_offset = max(0, int(offset))
     conn = get_conn()
     try:
         if hostel_block == "All":
             rows = db_exec(
                 conn,
-                "SELECT * FROM users WHERE college_id = ? AND role = 'Student' ORDER BY user_id ASC",
-                (ACTIVE_COLLEGE_ID.get(),),
+                "SELECT * FROM users WHERE college_id = ? AND role = 'Student' ORDER BY user_id ASC LIMIT ? OFFSET ?",
+                (ACTIVE_COLLEGE_ID.get(), safe_limit, safe_offset),
             ).fetchall()
         else:
             rows = db_exec(
                 conn,
                 "SELECT * FROM users WHERE college_id = ? AND role = 'Student' "
-                "AND LOWER(hostel_block) = LOWER(?) ORDER BY user_id ASC",
-                (ACTIVE_COLLEGE_ID.get(), hostel_block),
+                "AND LOWER(hostel_block) = LOWER(?) ORDER BY user_id ASC LIMIT ? OFFSET ?",
+                (ACTIVE_COLLEGE_ID.get(), hostel_block, safe_limit, safe_offset),
             ).fetchall()
     finally:
         conn.close()
-    return [
-        {
-            key: value
-            for key, value in dict(row).items()
-            if key not in {"password", "dob", "biometric_cred_id", "device_hardware_id", "device_token_hash"}
-        }
-        for row in rows
-    ]
+    return [_sanitize_user_dict(row) for row in rows]
 
 
 @app.post("/api/warden/add-student")
@@ -7735,28 +8495,59 @@ def upload_students_bulk(students: List[StudentManualAddReq], request: Request):
 def get_complaints(request: Request, wing: str = "", category: str = ""):
     account = request.state.user
     role = account["role"]
+    college_id = ACTIVE_COLLEGE_ID.get()
     conn = get_conn()
-    base_query = """
-        SELECT complaints.*,
-               COALESCE(NULLIF(complaints.wing, ''), users.wing, '') AS resolved_wing,
-               COALESCE(users.phone, '') AS student_phone
-        FROM complaints
-        LEFT JOIN users ON UPPER(users.user_id) = UPPER(complaints.student_id)
-    """
-    if role == "Student":
-        rows = db_exec(conn, f"{base_query} WHERE UPPER(complaints.student_id) = ? ORDER BY complaints.created_at DESC", (account["user_id"].upper(),)).fetchall()
-    elif role == "Staff":
-        dept_key = (account["department"] or account["user_id"]).strip().upper()
-        dept_row = db_exec(conn, "SELECT * FROM departments WHERE UPPER(id) = ?", (dept_key,)).fetchone()
-        if dept_row:
-            rows = db_exec(conn, f"{base_query} WHERE UPPER(complaints.category) = ? OR LOWER(complaints.routed_to) = LOWER(?) ORDER BY complaints.created_at DESC", (dept_key, dept_row["title"])).fetchall()
+    try:
+        base_query = """
+            SELECT complaints.*,
+                   COALESCE(NULLIF(complaints.wing, ''), users.wing, '') AS resolved_wing,
+                   COALESCE(users.phone, '') AS student_phone
+            FROM complaints
+            LEFT JOIN users
+              ON users.college_id = complaints.college_id
+             AND UPPER(users.user_id) = UPPER(complaints.student_id)
+        """
+        if role == "Student":
+            rows = db_exec(
+                conn,
+                f"{base_query} WHERE complaints.college_id = ? AND UPPER(complaints.student_id) = ? ORDER BY complaints.created_at DESC",
+                (college_id, account["user_id"].upper()),
+            ).fetchall()
+        elif role == "Staff":
+            dept_key = (account["department"] or account["user_id"]).strip().upper()
+            dept_row = db_exec(
+                conn,
+                "SELECT * FROM departments WHERE college_id = ? AND UPPER(id) = ?",
+                (college_id, dept_key),
+            ).fetchone()
+            if dept_row:
+                rows = db_exec(
+                    conn,
+                    f"{base_query} WHERE complaints.college_id = ? AND (UPPER(complaints.category) = ? OR LOWER(complaints.routed_to) = LOWER(?)) ORDER BY complaints.created_at DESC",
+                    (college_id, dept_key, dept_row["title"]),
+                ).fetchall()
+            else:
+                rows = db_exec(
+                    conn,
+                    f"{base_query} WHERE complaints.college_id = ? AND UPPER(complaints.category) = ? ORDER BY complaints.created_at DESC",
+                    (college_id, dept_key),
+                ).fetchall()
+        elif role == "Warden":
+            rows = db_exec(
+                conn,
+                f"{base_query} WHERE complaints.college_id = ? AND LOWER(complaints.hostel_block) = LOWER(?) ORDER BY complaints.created_at DESC",
+                (college_id, account["hostel_block"]),
+            ).fetchall()
+        elif role in {"Dean", "Founder"}:
+            rows = db_exec(
+                conn,
+                f"{base_query} WHERE complaints.college_id = ? ORDER BY complaints.created_at DESC",
+                (college_id,),
+            ).fetchall()
         else:
-            rows = db_exec(conn, f"{base_query} WHERE UPPER(complaints.category) = ? ORDER BY complaints.created_at DESC", (dept_key,)).fetchall()
-    elif role == "Warden":
-        rows = db_exec(conn, f"{base_query} WHERE LOWER(complaints.hostel_block) = LOWER(?) ORDER BY complaints.created_at DESC", (account["hostel_block"],)).fetchall()
-    else:
-        rows = db_exec(conn, f"{base_query} ORDER BY complaints.created_at DESC").fetchall()
-    conn.close()
+            rows = []
+    finally:
+        conn.close()
 
     matched = [dict(r) for r in rows]
     for item in matched:
@@ -7774,51 +8565,102 @@ def get_complaints(request: Request, wing: str = "", category: str = ""):
 
 @app.post("/api/complaints")
 def create_complaint(req: ComplaintCreateReq, request: Request):
+    account = _require_roles(request, "Student")
+    college_id = ACTIVE_COLLEGE_ID.get()
     conn = get_conn()
-    account = request.state.user
-    student = db_exec(conn, "SELECT * FROM users WHERE UPPER(user_id) = ? AND role = 'Student'", (account["user_id"].upper(),)).fetchone()
-    if not student:
+    try:
+        student = db_exec(
+            conn,
+            "SELECT * FROM users WHERE college_id = ? AND UPPER(user_id) = ? AND role = 'Student'",
+            (college_id, account["user_id"].upper()),
+        ).fetchone()
+        if not student:
+            raise HTTPException(status_code=404, detail="Student not found")
+        if (student["hostel_block"] or "").strip().lower() == "day scholar":
+            raise HTTPException(status_code=403, detail="Hostel complaints are only available for Hostel Residents.")
+        dept_obj = db_exec(
+            conn,
+            "SELECT * FROM departments WHERE college_id = ? AND (UPPER(id) = ? OR LOWER(title) = LOWER(?))",
+            (college_id, req.category.upper(), req.category),
+        ).fetchone()
+        routed_title = dept_obj["title"] if dept_obj else req.category
+        cat_id = dept_obj["id"] if dept_obj else req.category.upper()
+        ticket_id = f"TKT-{uuid.uuid4().hex[:12].upper()}"
+        created_at = datetime.now().strftime("%Y-%m-%d, %I:%M %p")
+        db_exec(
+            conn,
+            "INSERT INTO complaints (college_id, ticket_id, student_id, student_name, hostel_block, room, year, department, category, summary, description, status, routed_to, staff_remark, created_at, resolved_at, wing) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                college_id, ticket_id, student["user_id"], student["full_name"], student["hostel_block"],
+                student["room"], student["year"], student["department"], cat_id, req.summary,
+                req.description, "Pending", routed_title, "", created_at, "", student["wing"] or "",
+            ),
+        )
+        conn.commit()
+        return {"success": True, "ticket": {"ticket_id": ticket_id, "summary": req.summary, "status": "Pending"}}
+    finally:
         conn.close()
-        raise HTTPException(status_code=404, detail="Student not found")
-    if (student["hostel_block"] or "").strip().lower() == "day scholar":
-        conn.close()
-        raise HTTPException(status_code=403, detail="Hostel complaints are only available for Hostel Residents.")
-    dept_obj = db_exec(conn, "SELECT * FROM departments WHERE (UPPER(id) = ? OR LOWER(title) = LOWER(?))", (req.category.upper(), req.category)).fetchone()
-    routed_title = dept_obj["title"] if dept_obj else req.category
-    cat_id = dept_obj["id"] if dept_obj else req.category.upper()
-    ticket_id = f"TKT-{random.randint(100, 999)}"
-    created_at = datetime.now().strftime("%Y-%m-%d, %I:%M %p")
-    db_exec(
-        conn,
-        "INSERT INTO complaints (ticket_id, student_id, student_name, hostel_block, room, year, department, category, summary, description, status, routed_to, staff_remark, created_at, resolved_at, wing) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (ticket_id, student["user_id"], student["full_name"], student["hostel_block"], student["room"], student["year"], student["department"], cat_id, req.summary, req.description, "Pending", routed_title, "", created_at, "", student["wing"] or "")
-    )
-    conn.commit()
-    conn.close()
-    return {"success": True, "ticket": {"ticket_id": ticket_id, "summary": req.summary, "status": "Pending"}}
+
+
+_ALLOWED_COMPLAINT_STATUSES = frozenset(
+    {"Pending", "In Progress", "Awaiting Confirmation", "Completed", "Reopened", "Rejected"}
+)
 
 
 @app.post("/api/complaints/update")
 @app.post("/api/complaints/staff-resolve")
-async def staff_resolve(request: Request):
-    if request.state.user.get("role") not in {"Warden", "Dean", "Founder", "Staff"}:
-        raise HTTPException(status_code=403, detail="Staff authorization is required.")
-    body = await request.json()
-    ticket_id = body.get("ticket_id", "")
-    status = body.get("status", "Awaiting Confirmation")
-    remark = body.get("staff_remark") or body.get("remark") or ""
+def staff_resolve(req: StaffResolveReq, request: Request):
+    account = _require_roles(request, "Warden", "Dean", "Founder", "Staff")
+    ticket_id = req.ticket_id.strip()
+    status = (req.status or "Awaiting Confirmation").strip()
+    if status not in _ALLOWED_COMPLAINT_STATUSES:
+        raise HTTPException(status_code=400, detail="Unsupported complaint status.")
+    remark = (req.staff_remark or req.remark or "").strip()
     resolved_at = datetime.now().strftime("%Y-%m-%d, %I:%M %p")
+    college_id = ACTIVE_COLLEGE_ID.get()
 
     conn = get_conn()
-    db_exec(
-        conn,
-        "UPDATE complaints SET status = ?, staff_remark = ?, resolved_at = ? WHERE college_id = ? AND ticket_id = ?",
-        (status, remark, resolved_at, ACTIVE_COLLEGE_ID.get(), ticket_id)
-    )
-    conn.commit()
-    row = db_exec(conn, "SELECT * FROM complaints WHERE college_id = ? AND ticket_id = ?", (ACTIVE_COLLEGE_ID.get(), ticket_id)).fetchone()
-    conn.close()
-    return {"success": True, "ticket": dict(row) if row else {}}
+    try:
+        existing = db_exec(
+            conn,
+            "SELECT * FROM complaints WHERE college_id = ? AND ticket_id = ?",
+            (college_id, ticket_id),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Complaint not found.")
+        role = account.get("role")
+        if role == "Warden":
+            if str(existing["hostel_block"] or "").casefold() != str(account.get("hostel_block") or "").casefold():
+                raise HTTPException(status_code=403, detail="You can only update complaints in your assigned hostel.")
+        elif role == "Staff":
+            dept_key = str(account.get("department") or account.get("user_id") or "").strip().upper()
+            dept_row = db_exec(
+                conn,
+                "SELECT title FROM departments WHERE college_id = ? AND UPPER(id) = ?",
+                (college_id, dept_key),
+            ).fetchone()
+            allowed_titles = {dept_key.casefold()}
+            if dept_row and dept_row["title"]:
+                allowed_titles.add(str(dept_row["title"]).casefold())
+            cat_val = str(existing["category"] or "").strip().casefold()
+            routed_val = str(existing["routed_to"] or "").strip().casefold()
+            if cat_val not in allowed_titles and routed_val not in allowed_titles:
+                raise HTTPException(status_code=403, detail="You can only update complaints routed to your department.")
+
+        db_exec(
+            conn,
+            "UPDATE complaints SET status = ?, staff_remark = ?, resolved_at = ? WHERE college_id = ? AND ticket_id = ?",
+            (status, remark, resolved_at, college_id, ticket_id),
+        )
+        conn.commit()
+        row = db_exec(
+            conn,
+            "SELECT * FROM complaints WHERE college_id = ? AND ticket_id = ?",
+            (college_id, ticket_id),
+        ).fetchone()
+        return {"success": True, "ticket": dict(row) if row else {}}
+    finally:
+        conn.close()
 
 
 @app.post("/api/complaints/student-verify")
@@ -7838,14 +8680,48 @@ def student_verify(req: StudentVerifyReq, request: Request):
 
 @app.get("/api/complaints/export-pdf", response_class=HTMLResponse)
 def export_pdf(hostel_block: str = "All", request: Request = None):
-    if request.state.user.get("role") not in {"Warden", "Dean", "Founder", "Staff"}:
-        raise HTTPException(status_code=403, detail="Staff authorization is required.")
+    account = _require_roles(request, "Warden", "Dean", "Founder", "Staff")
+    role = account.get("role")
+    college_id = ACTIVE_COLLEGE_ID.get()
+    if role == "Warden":
+        hostel_block = account.get("hostel_block") or ""
+        if not hostel_block or hostel_block.casefold() == "all":
+            raise HTTPException(status_code=403, detail="Your Warden account is not assigned to a hostel.")
     conn = get_conn()
-    if hostel_block != "All":
-        rows = db_exec(conn, "SELECT * FROM complaints WHERE college_id = ? AND LOWER(hostel_block) = LOWER(?)", (ACTIVE_COLLEGE_ID.get(), hostel_block)).fetchall()
-    else:
-        rows = db_exec(conn, "SELECT * FROM complaints WHERE college_id = ?", (ACTIVE_COLLEGE_ID.get(),)).fetchall()
-    conn.close()
+    try:
+        if role == "Staff":
+            dept_key = str(account.get("department") or account.get("user_id") or "").strip().upper()
+            dept_row = db_exec(
+                conn,
+                "SELECT title FROM departments WHERE college_id = ? AND UPPER(id) = ?",
+                (college_id, dept_key),
+            ).fetchone()
+            if dept_row and dept_row["title"]:
+                rows = db_exec(
+                    conn,
+                    "SELECT * FROM complaints WHERE college_id = ? AND (UPPER(category) = ? OR LOWER(routed_to) = LOWER(?))",
+                    (college_id, dept_key, dept_row["title"]),
+                ).fetchall()
+            else:
+                rows = db_exec(
+                    conn,
+                    "SELECT * FROM complaints WHERE college_id = ? AND UPPER(category) = ?",
+                    (college_id, dept_key),
+                ).fetchall()
+        elif hostel_block != "All":
+            rows = db_exec(
+                conn,
+                "SELECT * FROM complaints WHERE college_id = ? AND LOWER(hostel_block) = LOWER(?)",
+                (college_id, hostel_block),
+            ).fetchall()
+        else:
+            rows = db_exec(
+                conn,
+                "SELECT * FROM complaints WHERE college_id = ?",
+                (college_id,),
+            ).fetchall()
+    finally:
+        conn.close()
     tr_html = "".join([
         f"<tr><td>{html_escape(str(c['ticket_id'] or ''))}</td><td>{html_escape(str(c['student_name'] or ''))} ({html_escape(str(c['student_id'] or ''))})</td><td>{html_escape(str(c['hostel_block'] or ''))} ({html_escape(str(c['room'] or ''))})</td><td>{html_escape(str(c['routed_to'] or ''))}</td><td>{html_escape(str(c['summary'] or ''))}</td><td>{html_escape(str(c['status'] or ''))}</td><td>{html_escape(str(c['created_at'] or ''))}</td></tr>"
         for c in rows
@@ -7865,28 +8741,38 @@ def export_pdf(hostel_block: str = "All", request: Request = None):
 
 @app.get("/api/unicore/events/export-pdf", response_class=HTMLResponse)
 def export_events_pdf(year: str = "2026", club_id: str = "All", request: Request = None):
-    if request.state.user.get("role") not in {"Dean", "Founder", "Staff"}:
-        raise HTTPException(status_code=403, detail="Dean or staff authorization is required.")
+    _require_roles(request, "Dean", "Founder", "Staff")
+    safe_year = html_escape(year)
+    safe_club_id = html_escape(club_id)
     conn = get_conn()
-    rows = db_exec(conn, "SELECT * FROM events WHERE date LIKE ? AND (status = 'Approved' OR status = 'Completed')", (f"{year}%",)).fetchall()
-    conn.close()
+    try:
+        rows = db_exec(
+            conn,
+            "SELECT * FROM events WHERE college_id = ? AND date LIKE ? AND (status = 'Approved' OR status = 'Completed')",
+            (ACTIVE_COLLEGE_ID.get(), f"{year}%"),
+        ).fetchall()
+    finally:
+        conn.close()
     if club_id != "All":
-        rows = [e for e in rows if e["club_id"].upper() == club_id.upper()]
+        rows = [e for e in rows if str(e["club_id"] or "").upper() == club_id.upper()]
     club_counts = {}
     for e in rows:
         club_counts[e["club_id"]] = club_counts.get(e["club_id"], 0) + 1
-    summary_rows = "".join([f"<tr><td><strong>{cid}</strong></td><td>{cnt} Events Conducted</td></tr>" for cid, cnt in club_counts.items()])
+    summary_rows = "".join([
+        f"<tr><td><strong>{html_escape(str(cid or ''))}</strong></td><td>{cnt} Events Conducted</td></tr>"
+        for cid, cnt in club_counts.items()
+    ])
     event_rows = "".join([
-        f"<tr><td>{e['event_id']}</td><td>{e['club_id']}</td><td>{e['title']}</td><td>{e['date']} ({e['start_time']}-{e['end_time']})</td><td>{e['venue']}</td><td>{len(json.loads(e['rsvps'] or '[]'))}</td><td>{e['status']}</td></tr>"
+        f"<tr><td>{html_escape(str(e['event_id'] or ''))}</td><td>{html_escape(str(e['club_id'] or ''))}</td><td>{html_escape(str(e['title'] or ''))}</td><td>{html_escape(str(e['date'] or ''))} ({html_escape(str(e['start_time'] or ''))}-{html_escape(str(e['end_time'] or ''))})</td><td>{html_escape(str(e['venue'] or ''))}</td><td>{len(json.loads(e['rsvps'] or '[]'))}</td><td>{html_escape(str(e['status'] or ''))}</td></tr>"
         for e in rows
     ])
     html = f"""
-    <html><head><title>SVNIT Annual Club Events Report - {year}</title>
+    <html><head><title>SVNIT Annual Club Events Report - {safe_year}</title>
     <style>body{{font-family:'Inter',Arial,sans-serif;padding:30px;color:#111827;}} table{{width:100%;border-collapse:collapse;margin-top:16px;margin-bottom:28px;}} th,td{{border:1px solid #d1d5db;padding:10px;text-align:left;font-size:13px;}} th{{background:#f3f4f6;}}</style>
     </head><body onload="window.print()">
     <h2>Sardar Vallabhbhai National Institute of Technology, Surat</h2>
-    <h3>Office of the Dean Student Welfare — Annual Events Report ({year})</h3>
-    <p><strong>Total Approved / Completed Events in {year}:</strong> {len(rows)} Events | <strong>Club Filter:</strong> {club_id}</p>
+    <h3>Office of the Dean Student Welfare — Annual Events Report ({safe_year})</h3>
+    <p><strong>Total Approved / Completed Events in {safe_year}:</strong> {len(rows)} Events | <strong>Club Filter:</strong> {safe_club_id}</p>
     <h4>1. Club-Wise Event Breakdown</h4>
     <table><thead><tr><th>Club Chapter</th><th>Total Events Conducted</th></tr></thead><tbody>{summary_rows}</tbody></table>
     <h4>2. Complete Event Ledger</h4>
@@ -7896,11 +8782,35 @@ def export_events_pdf(year: str = "2026", club_id: str = "All", request: Request
     return HTMLResponse(content=html)
 
 
+def _require_club_owner_or_admin(request: Request, club_id: str) -> dict:
+    account = _require_roles(request, "ClubOrganizer", "Dean", "Founder")
+    target_club = (club_id or "").strip().upper()
+    if account["role"] == "ClubOrganizer" and target_club != str(account["user_id"]).upper():
+        raise HTTPException(status_code=403, detail="You can only manage your own club.")
+    return account
+
+
+def _require_https_url_if_present(value: Optional[str], label: str) -> str:
+    cleaned = (value or "").strip()
+    if cleaned and not _is_valid_https_url(cleaned):
+        raise HTTPException(status_code=400, detail=f"{label} must be a valid https:// URL.")
+    return cleaned
+
+
+_ALLOWED_APPROVAL_ACTIONS = frozenset({"Approved", "Rejected", "Pending Dean Approval", "Completed"})
+
+
 @app.get("/api/unicore/clubs")
 def get_clubs():
     conn = get_conn()
-    rows = db_exec(conn, "SELECT * FROM clubs ORDER BY club_id ASC").fetchall()
-    conn.close()
+    try:
+        rows = db_exec(
+            conn,
+            "SELECT * FROM clubs WHERE college_id = ? ORDER BY club_id ASC",
+            (ACTIVE_COLLEGE_ID.get(),),
+        ).fetchall()
+    finally:
+        conn.close()
     result = []
     for r in rows:
         d = dict(r)
@@ -7911,88 +8821,155 @@ def get_clubs():
 
 
 @app.post("/api/unicore/clubs/update-info")
-def update_club_info(req: ClubUpdateInfoReq):
+def update_club_info(req: ClubUpdateInfoReq, request: Request):
+    _require_club_owner_or_admin(request, req.club_id)
+    college_id = ACTIVE_COLLEGE_ID.get()
+    club_key = req.club_id.strip().upper()
+    _require_https_url_if_present(req.banner_url, "Banner URL")
+    _require_https_url_if_present(req.logo_url, "Logo URL")
     conn = get_conn()
-    db_exec(
-        conn,
-        "UPDATE clubs SET mission = ?, extra_dean_info = ?, faculty_advisor = COALESCE(?, faculty_advisor), head_coordinator = COALESCE(?, head_coordinator) WHERE UPPER(club_id) = ?",
-        (req.mission, req.extra_dean_info, req.faculty_advisor, req.head_coordinator, req.club_id.upper())
-    )
-    conn.commit()
-    row = db_exec(conn, "SELECT * FROM clubs WHERE UPPER(club_id) = ?", (req.club_id.upper(),)).fetchone()
-    conn.close()
-    res = dict(row)
-    res["members"] = json.loads(res["members"] or "[]")
-    res["gallery"] = json.loads(res["gallery"] or "[]")
-    return {"success": True, "club": res}
+    try:
+        existing = db_exec(
+            conn,
+            "SELECT 1 FROM clubs WHERE college_id = ? AND UPPER(club_id) = ?",
+            (college_id, club_key),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Club not found.")
+        db_exec(
+            conn,
+            "UPDATE clubs SET mission = ?, extra_dean_info = ?, faculty_advisor = COALESCE(?, faculty_advisor), head_coordinator = COALESCE(?, head_coordinator) WHERE college_id = ? AND UPPER(club_id) = ?",
+            (req.mission, req.extra_dean_info, req.faculty_advisor, req.head_coordinator, college_id, club_key),
+        )
+        conn.commit()
+        row = db_exec(
+            conn,
+            "SELECT * FROM clubs WHERE college_id = ? AND UPPER(club_id) = ?",
+            (college_id, club_key),
+        ).fetchone()
+        res = dict(row)
+        res["members"] = json.loads(res["members"] or "[]")
+        res["gallery"] = json.loads(res["gallery"] or "[]")
+        return {"success": True, "club": res}
+    finally:
+        conn.close()
 
 
 @app.post("/api/unicore/clubs/add-member")
-def add_club_member(req: ClubMemberAddReq):
+def add_club_member(req: ClubMemberAddReq, request: Request):
+    _require_club_owner_or_admin(request, req.club_id)
+    college_id = ACTIVE_COLLEGE_ID.get()
+    club_key = req.club_id.strip().upper()
     conn = get_conn()
-    row = db_exec(conn, "SELECT * FROM clubs WHERE UPPER(club_id) = ?", (req.club_id.upper(),)).fetchone()
-    if not row:
+    try:
+        row = db_exec(
+            conn,
+            "SELECT * FROM clubs WHERE college_id = ? AND UPPER(club_id) = ?",
+            (college_id, club_key),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Club not found")
+        members = json.loads(row["members"] or "[]")
+        members.append({
+            "name": req.name.strip(),
+            "roll": req.roll.strip().upper(),
+            "position": req.position.strip(),
+            "phone": (req.phone or "").strip(),
+            "year": (req.year or "").strip(),
+            "department": (req.department or "").strip(),
+        })
+        db_exec(
+            conn,
+            "UPDATE clubs SET members = ? WHERE college_id = ? AND UPPER(club_id) = ?",
+            (json.dumps(members), college_id, club_key),
+        )
+        conn.commit()
+        return {"success": True}
+    finally:
         conn.close()
-        raise HTTPException(status_code=404, detail="Club not found")
-    members = json.loads(row["members"] or "[]")
-    members.append({
-        "name": req.name.strip(),
-        "roll": req.roll.strip().upper(),
-        "position": req.position.strip(),
-        "phone": (req.phone or "").strip(),
-        "year": (req.year or "").strip(),
-        "department": (req.department or "").strip()
-    })
-    db_exec(conn, "UPDATE clubs SET members = ? WHERE UPPER(club_id) = ?", (json.dumps(members), req.club_id.upper()))
-    conn.commit()
-    conn.close()
-    return {"success": True}
 
 
 @app.post("/api/unicore/clubs/remove-member")
-def remove_club_member(req: ClubMemberRemoveReq):
+def remove_club_member(req: ClubMemberRemoveReq, request: Request):
+    _require_club_owner_or_admin(request, req.club_id)
+    college_id = ACTIVE_COLLEGE_ID.get()
+    club_key = req.club_id.strip().upper()
     conn = get_conn()
-    row = db_exec(conn, "SELECT * FROM clubs WHERE UPPER(club_id) = ?", (req.club_id.upper(),)).fetchone()
-    if not row:
+    try:
+        row = db_exec(
+            conn,
+            "SELECT * FROM clubs WHERE college_id = ? AND UPPER(club_id) = ?",
+            (college_id, club_key),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Club not found")
+        members = json.loads(row["members"] or "[]")
+        if 0 <= req.index < len(members):
+            members.pop(req.index)
+        db_exec(
+            conn,
+            "UPDATE clubs SET members = ? WHERE college_id = ? AND UPPER(club_id) = ?",
+            (json.dumps(members), college_id, club_key),
+        )
+        conn.commit()
+        return {"success": True}
+    finally:
         conn.close()
-        raise HTTPException(status_code=404, detail="Club not found")
-    members = json.loads(row["members"] or "[]")
-    if 0 <= req.index < len(members):
-        members.pop(req.index)
-    db_exec(conn, "UPDATE clubs SET members = ? WHERE UPPER(club_id) = ?", (json.dumps(members), req.club_id.upper()))
-    conn.commit()
-    conn.close()
-    return {"success": True}
 
 
 @app.post("/api/unicore/clubs/add-gallery")
-def add_club_gallery(req: ClubGalleryAddReq):
+def add_club_gallery(req: ClubGalleryAddReq, request: Request):
+    _require_club_owner_or_admin(request, req.club_id)
+    media_url = _require_https_url_if_present(req.media_url, "Media URL")
+    if not media_url:
+        raise HTTPException(status_code=400, detail="Media URL is required.")
+    college_id = ACTIVE_COLLEGE_ID.get()
+    club_key = req.club_id.strip().upper()
     conn = get_conn()
-    row = db_exec(conn, "SELECT * FROM clubs WHERE UPPER(club_id) = ?", (req.club_id.upper(),)).fetchone()
-    if not row:
+    try:
+        row = db_exec(
+            conn,
+            "SELECT * FROM clubs WHERE college_id = ? AND UPPER(club_id) = ?",
+            (college_id, club_key),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Club not found")
+        gallery = json.loads(row["gallery"] or "[]")
+        gallery.insert(0, {
+            "media_type": req.media_type,
+            "media_url": media_url,
+            "caption": req.caption.strip(),
+            "timestamp": datetime.now().strftime("%Y-%m-%d"),
+        })
+        db_exec(
+            conn,
+            "UPDATE clubs SET gallery = ? WHERE college_id = ? AND UPPER(club_id) = ?",
+            (json.dumps(gallery), college_id, club_key),
+        )
+        conn.commit()
+        return {"success": True}
+    finally:
         conn.close()
-        raise HTTPException(status_code=404, detail="Club not found")
-    gallery = json.loads(row["gallery"] or "[]")
-    gallery.insert(0, {
-        "media_type": req.media_type,
-        "media_url": req.media_url.strip(),
-        "caption": req.caption.strip(),
-        "timestamp": datetime.now().strftime("%Y-%m-%d")
-    })
-    db_exec(conn, "UPDATE clubs SET gallery = ? WHERE UPPER(club_id) = ?", (json.dumps(gallery), req.club_id.upper()))
-    conn.commit()
-    conn.close()
-    return {"success": True}
 
 
 @app.get("/api/unicore/events")
 def get_events():
+    college_id = ACTIVE_COLLEGE_ID.get()
+    cache_key = ("events", college_id)
+    cached = _HOT_READ_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     conn = get_conn()
     try:
-        rows = db_exec(conn, "SELECT * FROM events ORDER BY date DESC").fetchall()
+        rows = db_exec(
+            conn,
+            "SELECT * FROM events WHERE college_id = ? ORDER BY date DESC",
+            (college_id,),
+        ).fetchall()
         album_rows = db_exec(
             conn,
-            "SELECT album_id, event_id, album_url, caption, created_at FROM event_photo_albums ORDER BY created_at DESC"
+            "SELECT album_id, event_id, album_url, caption, created_at FROM event_photo_albums WHERE college_id = ? ORDER BY created_at DESC",
+            (college_id,),
         ).fetchall()
     finally:
         conn.close()
@@ -8011,104 +8988,147 @@ def get_events():
         d["photo_albums"] = albums_by_event.get(d["event_id"], [])
         d["ai_audit"] = json.loads(d["ai_audit"] or "{}") if d["ai_audit"] else None
         result.append(d)
+    _HOT_READ_CACHE.set(cache_key, result, 10.0)
     return result
 
 
 @app.post("/api/unicore/events/propose")
 def propose_event(req: EventRequisitionReq, request: Request):
+    account = _require_club_owner_or_admin(request, req.club_id)
+    image_url = _require_https_url_if_present(req.image_url, "Image URL")
+    registration_link = _require_https_url_if_present(req.registration_link, "Registration URL")
+    college_id = ACTIVE_COLLEGE_ID.get()
+    club_key = str(account["user_id"]).upper() if account["role"] == "ClubOrganizer" else req.club_id.strip().upper()
     conn = get_conn()
-    event_id = f"EVT-{random.randint(100, 999)}"
-    db_exec(
-        conn,
-        """
-        INSERT INTO events
-            (event_id, club_id, title, date, start_time, end_time, venue, status, submitted_by,
-             description, budget, funding_source, chief_guest, expected_attendance, logistics_needs,
-             image_url, registration_link, custom_fields, rsvps, feedbacks, ai_audit)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            event_id, req.club_id.upper(), req.title, req.date, req.start_time, req.end_time, req.venue,
-            "Pending Dean Approval", request.state.user["full_name"], req.description or "", req.budget or "Not Specified",
-            req.funding_source or "Institute / Self", req.chief_guest or "None", req.expected_attendance or "100+",
-            req.logistics_needs or "Standard Venue Setup", (req.image_url or "").strip(), (req.registration_link or "").strip(),
-            json.dumps(req.custom_fields or []), json.dumps([]), json.dumps([]), json.dumps({})
+    try:
+        event_id = f"EVT-{uuid.uuid4().hex[:12].upper()}"
+        db_exec(
+            conn,
+            """
+            INSERT INTO events
+                (college_id, event_id, club_id, title, date, start_time, end_time, venue, status, submitted_by,
+                 description, budget, funding_source, chief_guest, expected_attendance, logistics_needs,
+                 image_url, registration_link, custom_fields, rsvps, feedbacks, ai_audit)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                college_id, event_id, club_key, req.title, req.date, req.start_time, req.end_time, req.venue,
+                "Pending Dean Approval", account["full_name"], req.description or "", req.budget or "Not Specified",
+                req.funding_source or "Institute / Self", req.chief_guest or "None", req.expected_attendance or "100+",
+                req.logistics_needs or "Standard Venue Setup", image_url, registration_link,
+                json.dumps(req.custom_fields or []), json.dumps([]), json.dumps([]), json.dumps({}),
+            ),
         )
-    )
-    conn.commit()
-    conn.close()
-    return {"success": True, "message": "Event proposal submitted to Dean for approval!"}
+        conn.commit()
+        _HOT_READ_CACHE.invalidate_prefix(("events", college_id))
+        return {"success": True, "event_id": event_id, "message": "Event proposal submitted to Dean for approval!"}
+    finally:
+        conn.close()
 
 
 @app.post("/api/unicore/events/approve")
 def approve_event(event_id: str = Query(...), action: str = Query(...), request: Request = None):
-    if request.state.user.get("role") not in {"Dean", "Founder"}:
-        raise HTTPException(status_code=403, detail="Dean authorization is required.")
+    _require_roles(request, "Dean", "Founder")
+    if action not in _ALLOWED_APPROVAL_ACTIONS:
+        raise HTTPException(status_code=400, detail="Unsupported event approval status.")
     conn = get_conn()
-    db_exec(conn, "UPDATE events SET status = ? WHERE event_id = ?", (action, event_id))
-    conn.commit()
-    conn.close()
-    return {"success": True}
+    college_id = ACTIVE_COLLEGE_ID.get()
+    try:
+        result = db_exec(
+            conn,
+            "UPDATE events SET status = ? WHERE college_id = ? AND event_id = ?",
+            (action, college_id, event_id),
+        )
+        if result.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Event not found.")
+        conn.commit()
+        _HOT_READ_CACHE.invalidate_prefix(("events", college_id))
+        return {"success": True}
+    finally:
+        conn.close()
 
 
 @app.post("/api/unicore/events/delete")
 def delete_event(request: Request, event_id: str = Query(...)):
-    account = request.state.user
+    account = _require_roles(request, "ClubOrganizer", "Dean", "Founder")
+    college_id = ACTIVE_COLLEGE_ID.get()
     conn = get_conn()
-    row = db_exec(conn, "SELECT * FROM events WHERE event_id = ?", (event_id,)).fetchone()
-    if not row:
+    try:
+        row = db_exec(
+            conn,
+            "SELECT * FROM events WHERE college_id = ? AND event_id = ?",
+            (college_id, event_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Event not found.")
+        if account["role"] == "ClubOrganizer" and str(row["club_id"]).upper() != str(account["user_id"]).upper():
+            raise HTTPException(status_code=403, detail="You can only delete your own club's events.")
+        db_exec(conn, "DELETE FROM event_photo_albums WHERE college_id = ? AND event_id = ?", (college_id, event_id))
+        db_exec(conn, "DELETE FROM events WHERE college_id = ? AND event_id = ?", (college_id, event_id))
+        conn.commit()
+        _HOT_READ_CACHE.invalidate_prefix(("events", college_id))
+        return {"success": True, "message": "Event permanently deleted from everywhere."}
+    finally:
         conn.close()
-        raise HTTPException(status_code=404, detail="Event not found.")
-    if account["role"] == "ClubOrganizer" and row["club_id"].upper() != account["user_id"].upper():
-        conn.close()
-        raise HTTPException(status_code=403, detail="You can only delete your own club's events.")
-    db_exec(conn, "DELETE FROM event_photo_albums WHERE event_id = ?", (event_id,))
-    db_exec(conn, "DELETE FROM events WHERE event_id = ?", (event_id,))
-    conn.commit()
-    conn.close()
-    return {"success": True, "message": "Event permanently deleted from everywhere."}
 
 
 @app.post("/api/unicore/events/rsvp")
 def rsvp_event(req: EventRsvpReq, request: Request):
-    uid = request.state.user["user_id"].strip().upper()
+    account = _require_roles(request, "Student")
+    uid = account["user_id"].strip().upper()
+    college_id = ACTIVE_COLLEGE_ID.get()
     conn = get_conn()
-    row = db_exec(conn, "SELECT * FROM events WHERE event_id = ?", (req.event_id,)).fetchone()
-    if not row:
+    try:
+        row = db_exec(
+            conn,
+            "SELECT * FROM events WHERE college_id = ? AND event_id = ?",
+            (college_id, req.event_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Event not found")
+        if str(row["status"] or "").strip() not in {"Approved", "Completed"}:
+            raise HTTPException(status_code=409, detail="RSVP is only open for approved events.")
+        rsvps = json.loads(row["rsvps"] or "[]")
+        if uid in [x.upper() for x in rsvps]:
+            rsvps = [x for x in rsvps if x.upper() != uid]
+            attending = False
+        else:
+            rsvps.append(uid)
+            attending = True
+        db_exec(
+            conn,
+            "UPDATE events SET rsvps = ? WHERE college_id = ? AND event_id = ?",
+            (json.dumps(rsvps), college_id, req.event_id),
+        )
+        conn.commit()
+        _HOT_READ_CACHE.invalidate_prefix(("events", college_id))
+        return {
+            "success": True,
+            "attending": attending,
+            "rsvps": rsvps,
+            "message": "RSVP Confirmed! You are marked as attending." if attending else "RSVP Cancelled.",
+        }
+    finally:
         conn.close()
-        raise HTTPException(status_code=404, detail="Event not found")
-    rsvps = json.loads(row["rsvps"] or "[]")
-    if uid in [x.upper() for x in rsvps]:
-        rsvps = [x for x in rsvps if x.upper() != uid]
-        attending = False
-    else:
-        rsvps.append(uid)
-        attending = True
-    db_exec(conn, "UPDATE events SET rsvps = ? WHERE event_id = ?", (json.dumps(rsvps), req.event_id))
-    conn.commit()
-    conn.close()
-    return {
-        "success": True,
-        "attending": attending,
-        "rsvps": rsvps,
-        "message": "RSVP Confirmed! You are marked as attending." if attending else "RSVP Cancelled."
-    }
 
 
 @app.post("/api/unicore/events/feedback")
 def submit_event_feedback(req: EventFeedbackReq, request: Request):
-    account = request.state.user
-    if account["role"] != "Student":
-        raise HTTPException(status_code=403, detail="Only students can submit event feedback.")
+    account = _require_roles(request, "Student")
     if req.rating < 1 or req.rating > 5:
         raise HTTPException(status_code=400, detail="Choose a rating from 1 to 5.")
     review = req.review.strip()
     if not review or len(review) > 2000:
         raise HTTPException(status_code=400, detail="Feedback must be between 1 and 2,000 characters.")
+    college_id = ACTIVE_COLLEGE_ID.get()
 
     conn = get_conn()
     try:
-        row = db_exec(conn, "SELECT * FROM events WHERE event_id = ?", (req.event_id,)).fetchone()
+        row = db_exec(
+            conn,
+            "SELECT * FROM events WHERE college_id = ? AND event_id = ?",
+            (college_id, req.event_id),
+        ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Event not found")
         if not _is_event_completed(row):
@@ -8122,14 +9142,23 @@ def submit_event_feedback(req: EventFeedbackReq, request: Request):
         avg_r = round(sum(all_r) / len(all_r), 1)
         rsvps = json.loads(row["rsvps"] or "[]")
         ai_audit = {"total_attendees": len(rsvps), "average_rating": avg_r, "sentiment": "Positive" if avg_r >= 4 else "Constructive"}
-        db_exec(conn, "UPDATE events SET feedbacks = ?, ai_audit = ? WHERE event_id = ?", (json.dumps(feedbacks), json.dumps(ai_audit), req.event_id))
+        db_exec(
+            conn,
+            "UPDATE events SET feedbacks = ?, ai_audit = ? WHERE college_id = ? AND event_id = ?",
+            (json.dumps(feedbacks), json.dumps(ai_audit), college_id, req.event_id),
+        )
         conn.commit()
-        row = db_exec(conn, "SELECT * FROM events WHERE event_id = ?", (req.event_id,)).fetchone()
+        row = db_exec(
+            conn,
+            "SELECT * FROM events WHERE college_id = ? AND event_id = ?",
+            (college_id, req.event_id),
+        ).fetchone()
         res = dict(row)
         res["custom_fields"] = json.loads(res["custom_fields"] or "[]")
         res["rsvps"] = json.loads(res["rsvps"] or "[]")
         res["feedbacks"] = _event_feedback_without_identity(json.loads(res["feedbacks"] or "[]"))
         res["ai_audit"] = json.loads(res["ai_audit"] or "{}")
+        _HOT_READ_CACHE.invalidate_prefix(("events", college_id))
         return {"success": True, "event": res}
     finally:
         conn.close()
@@ -8137,9 +9166,7 @@ def submit_event_feedback(req: EventFeedbackReq, request: Request):
 
 @app.post("/api/unicore/events/photo-albums")
 def add_event_photo_album(req: EventPhotoAlbumReq, request: Request):
-    account = request.state.user
-    if account["role"] != "ClubOrganizer":
-        raise HTTPException(status_code=403, detail="Only the event's club organizer can add its photo album.")
+    account = _require_roles(request, "ClubOrganizer")
 
     album_url = req.album_url.strip()
     parsed_url = urlparse(album_url)
@@ -8148,10 +9175,15 @@ def add_event_photo_album(req: EventPhotoAlbumReq, request: Request):
     caption = req.caption.strip()
     if not caption or len(caption) > 120:
         raise HTTPException(status_code=400, detail="Enter an album caption up to 120 characters.")
+    college_id = ACTIVE_COLLEGE_ID.get()
 
     conn = get_conn()
     try:
-        event = db_exec(conn, "SELECT * FROM events WHERE event_id = ?", (req.event_id,)).fetchone()
+        event = db_exec(
+            conn,
+            "SELECT * FROM events WHERE college_id = ? AND event_id = ?",
+            (college_id, req.event_id),
+        ).fetchone()
         if not event:
             raise HTTPException(status_code=404, detail="Event not found.")
         if str(event["club_id"]).upper() != account["user_id"].upper():
@@ -8168,10 +9200,11 @@ def add_event_photo_album(req: EventPhotoAlbumReq, request: Request):
         }
         db_exec(
             conn,
-            "INSERT INTO event_photo_albums (album_id, event_id, club_id, album_url, caption, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (album["album_id"], req.event_id, account["user_id"], album_url, caption, album["created_at"]),
+            "INSERT INTO event_photo_albums (college_id, album_id, event_id, club_id, album_url, caption, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (college_id, album["album_id"], req.event_id, account["user_id"], album_url, caption, album["created_at"]),
         )
         conn.commit()
+        _HOT_READ_CACHE.invalidate_prefix(("events", college_id))
         return {"success": True, "album": album}
     finally:
         conn.close()
@@ -8180,90 +9213,149 @@ def add_event_photo_album(req: EventPhotoAlbumReq, request: Request):
 @app.get("/api/notices")
 def get_notices(request: Request):
     account = request.state.user
-    conn = get_conn()
-    if account["role"] == "Student":
-        rows = db_exec(conn, "SELECT * FROM notices WHERE status = 'Approved' ORDER BY created_at DESC").fetchall()
-    elif account["role"] == "ClubOrganizer":
-        rows = db_exec(conn, "SELECT * FROM notices WHERE UPPER(club_id) = ? ORDER BY created_at DESC", (account["user_id"].upper(),)).fetchall()
+    role = account["role"]
+    college_id = ACTIVE_COLLEGE_ID.get()
+    if role == "ClubOrganizer":
+        scope_key = f"CLUB:{account['user_id'].upper()}"
+    elif role in {"Dean", "Founder"}:
+        scope_key = "ADMIN"
     else:
-        rows = db_exec(conn, "SELECT * FROM notices ORDER BY created_at DESC").fetchall()
-    conn.close()
+        scope_key = "PUBLIC"
+    cache_key = ("notices", college_id, scope_key)
+    cached = _HOT_READ_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    conn = get_conn()
+    try:
+        if role == "ClubOrganizer":
+            rows = db_exec(
+                conn,
+                "SELECT * FROM notices WHERE college_id = ? AND UPPER(club_id) = ? ORDER BY created_at DESC",
+                (college_id, account["user_id"].upper()),
+            ).fetchall()
+        elif role in {"Dean", "Founder"}:
+            rows = db_exec(
+                conn,
+                "SELECT * FROM notices WHERE college_id = ? ORDER BY created_at DESC",
+                (college_id,),
+            ).fetchall()
+        else:
+            rows = db_exec(
+                conn,
+                "SELECT * FROM notices WHERE college_id = ? AND status = 'Approved' ORDER BY created_at DESC",
+                (college_id,),
+            ).fetchall()
+    finally:
+        conn.close()
     result = []
     for r in rows:
         d = dict(r)
         d["custom_fields"] = json.loads(d["custom_fields"] or "[]")
         result.append(d)
+    _HOT_READ_CACHE.set(cache_key, result, 10.0)
     return result
 
 
 @app.post("/api/notices/propose")
 def propose_notice(req: NoticeCreateReq, request: Request):
-    notice_id = f"NOT-{random.randint(500, 999)}"
+    account = _require_roles(request, "ClubOrganizer", "Dean", "Founder")
+    image_url = _require_https_url_if_present(req.image_url, "Image URL")
+    registration_link = _require_https_url_if_present(req.registration_link, "Registration URL")
+    notice_id = f"NOT-{uuid.uuid4().hex[:12].upper()}"
     created_at = datetime.now().strftime("%Y-%m-%d")
+    college_id = ACTIVE_COLLEGE_ID.get()
     conn = get_conn()
-    db_exec(
-        conn,
-        """
-        INSERT INTO notices
-            (notice_id, club_id, title, message, target_branch, target_year, image_url,
-             registration_link, custom_fields, status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            notice_id, request.state.user["user_id"].upper(), req.title, req.message,
-            req.target_branch, req.target_year, (req.image_url or "").strip(),
-            (req.registration_link or "").strip(), json.dumps(req.custom_fields or []),
-            "Pending Dean Approval", created_at
+    try:
+        db_exec(
+            conn,
+            """
+            INSERT INTO notices
+                (college_id, notice_id, club_id, title, message, target_branch, target_year, image_url,
+                 registration_link, custom_fields, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                college_id, notice_id, str(account["user_id"]).upper(), req.title, req.message,
+                req.target_branch, req.target_year, image_url,
+                registration_link, json.dumps(req.custom_fields or []),
+                "Pending Dean Approval", created_at,
+            ),
         )
-    )
-    conn.commit()
-    conn.close()
-    return {"success": True, "message": "Notice submitted to Dean for approval!"}
+        conn.commit()
+        _HOT_READ_CACHE.invalidate_prefix(("notices", college_id))
+        return {"success": True, "notice_id": notice_id, "message": "Notice submitted to Dean for approval!"}
+    finally:
+        conn.close()
 
 
 @app.post("/api/notices/approve")
 def approve_notice(notice_id: str = Query(...), action: str = Query(...), request: Request = None):
-    if request.state.user.get("role") not in {"Dean", "Founder"}:
-        raise HTTPException(status_code=403, detail="Dean authorization is required.")
+    _require_roles(request, "Dean", "Founder")
+    if action not in _ALLOWED_APPROVAL_ACTIONS:
+        raise HTTPException(status_code=400, detail="Unsupported notice approval status.")
     conn = get_conn()
-    db_exec(conn, "UPDATE notices SET status = ? WHERE notice_id = ?", (action, notice_id))
-    conn.commit()
-    conn.close()
-    return {"success": True}
+    college_id = ACTIVE_COLLEGE_ID.get()
+    try:
+        result = db_exec(
+            conn,
+            "UPDATE notices SET status = ? WHERE college_id = ? AND notice_id = ?",
+            (action, college_id, notice_id),
+        )
+        if result.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Notice not found.")
+        conn.commit()
+        _HOT_READ_CACHE.invalidate_prefix(("notices", college_id))
+        return {"success": True}
+    finally:
+        conn.close()
 
 
 @app.post("/api/notices/delete")
 def delete_notice(request: Request, notice_id: str = Query(...)):
-    account = request.state.user
+    account = _require_roles(request, "ClubOrganizer", "Dean", "Founder")
+    college_id = ACTIVE_COLLEGE_ID.get()
     conn = get_conn()
-    row = db_exec(conn, "SELECT * FROM notices WHERE notice_id = ?", (notice_id,)).fetchone()
-    if not row:
+    try:
+        row = db_exec(
+            conn,
+            "SELECT * FROM notices WHERE college_id = ? AND notice_id = ?",
+            (college_id, notice_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Notice not found.")
+        if account["role"] == "ClubOrganizer" and str(row["club_id"]).upper() != str(account["user_id"]).upper():
+            raise HTTPException(status_code=403, detail="You can only delete your own club's notices.")
+        db_exec(conn, "DELETE FROM notices WHERE college_id = ? AND notice_id = ?", (college_id, notice_id))
+        conn.commit()
+        _HOT_READ_CACHE.invalidate_prefix(("notices", college_id))
+        return {"success": True, "message": "Notice permanently deleted from everywhere."}
+    finally:
         conn.close()
-        raise HTTPException(status_code=404, detail="Notice not found.")
-    if account["role"] == "ClubOrganizer" and row["club_id"].upper() != account["user_id"].upper():
-        conn.close()
-        raise HTTPException(status_code=403, detail="You can only delete your own club's notices.")
-    db_exec(conn, "DELETE FROM notices WHERE notice_id = ?", (notice_id,))
-    conn.commit()
-    conn.close()
-    return {"success": True, "message": "Notice permanently deleted from everywhere."}
 
 
 @app.post("/api/complaints/delete")
 def delete_complaint(ticket_id: str = Query(...), request: Request = None):
+    account = _require_roles(request, "Student", "Warden", "Dean", "Founder")
+    college_id = ACTIVE_COLLEGE_ID.get()
     conn = get_conn()
-    row = db_exec(conn, "SELECT * FROM complaints WHERE ticket_id = ?", (ticket_id,)).fetchone()
-    if not row:
+    try:
+        row = db_exec(
+            conn,
+            "SELECT * FROM complaints WHERE college_id = ? AND ticket_id = ?",
+            (college_id, ticket_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Complaint not found.")
+        role = account["role"]
+        if role == "Student" and str(row["student_id"]).upper() != str(account["user_id"]).upper():
+            raise HTTPException(status_code=403, detail="You can only delete your own complaints.")
+        if role == "Warden" and str(row["hostel_block"] or "").casefold() != str(account.get("hostel_block") or "").casefold():
+            raise HTTPException(status_code=403, detail="You can only delete complaints in your assigned hostel.")
+        db_exec(conn, "DELETE FROM complaints WHERE college_id = ? AND ticket_id = ?", (college_id, ticket_id))
+        conn.commit()
+        return {"success": True, "message": "Complaint deleted."}
+    finally:
         conn.close()
-        raise HTTPException(status_code=404, detail="Complaint not found.")
-    user = request.state.user
-    if user["role"] == "Student" and row["student_id"].upper() != user["user_id"].upper():
-        conn.close()
-        raise HTTPException(status_code=403, detail="You can only delete your own complaints.")
-    db_exec(conn, "DELETE FROM complaints WHERE ticket_id = ?", (ticket_id,))
-    conn.commit()
-    conn.close()
-    return {"success": True, "message": "Complaint deleted."}
 
 
 import importlib as _importlib

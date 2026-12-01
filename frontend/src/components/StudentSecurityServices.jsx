@@ -832,7 +832,9 @@ export function StudentBiometricAttendancePanel({
       }
     };
     refreshStatus();
-    const timer = window.setInterval(refreshStatus, 10000);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) refreshStatus();
+    }, 10000);
     return () => {
       active = false;
       window.clearInterval(timer);

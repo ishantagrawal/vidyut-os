@@ -5,6 +5,8 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <esp_idf_version.h>
+#include <esp_task_wdt.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <mbedtls/md.h>
@@ -18,8 +20,8 @@
 #define VIDYUT_BEACON_ID ""
 #define VIDYUT_TENANT_DOMAIN ""
 #define VIDYUT_API_BASE_URL "https://vidyut-api-f4fwggave3epbgan.indiasouthcentral-01.azurewebsites.net"
-#define VIDYUT_WIFI_SSID "vivo V20 2021"
-#define VIDYUT_WIFI_PASSWORD "11111111"
+#define VIDYUT_WIFI_SSID ""
+#define VIDYUT_WIFI_PASSWORD ""
 #define VIDYUT_SIGNING_SECRET_HEX ""
 #define VIDYUT_API_ROOT_CA ""
 #endif
@@ -31,10 +33,13 @@ constexpr uint32_t kSessionPollIntervalMs = 5000;
 constexpr uint32_t kPollRetryIntervalMs = 15000;
 constexpr uint32_t kUploadIntervalMs = 3000;
 constexpr uint32_t kUploadRetryIntervalMs = 15000;
-constexpr uint32_t kReconnectIntervalMs = 15000;
+constexpr uint32_t kReconnectMinIntervalMs = 5000;
+constexpr uint32_t kReconnectMaxIntervalMs = 60000;
 constexpr uint32_t kInitialWifiWindowMs = 20000;
-constexpr uint32_t kNtpRetryIntervalMs = 60000;
+constexpr uint32_t kNtpRetryMinIntervalMs = 15000;
+constexpr uint32_t kNtpRetryMaxIntervalMs = 120000;
 constexpr uint32_t kNtpSyncIntervalMs = 3600000;
+constexpr uint32_t kWatchdogTimeoutSeconds = 45;
 constexpr size_t kMaxStudents = 150;
 constexpr int8_t kDefaultRssiThreshold = -78;
 constexpr size_t kMaxProvisioningPayload = 8192;
@@ -209,11 +214,41 @@ unsigned long lastPollAt = 0;
 unsigned long lastUploadAt = 0;
 unsigned long lastReconnectAt = 0;
 unsigned long lastTimeSyncAt = 0;
+uint32_t nextWifiRetryDelayMs = kReconnectMinIntervalMs;
+uint32_t nextNtpRetryDelayMs = kNtpRetryMinIntervalMs;
+uint8_t wifiFailureStreak = 0;
+bool watchdogInitialized = false;
 bool lastPollSucceeded = true;
 bool lastUploadSucceeded = true;
 bool scanning = false;
 bool initialized = false;
 SemaphoreHandle_t recordsMutex = nullptr;
+
+void initWatchdog() {
+  if (watchdogInitialized) return;
+#if defined(ESP_IDF_VERSION) && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+  esp_task_wdt_config_t twdtConfig = {
+      .timeout_ms = kWatchdogTimeoutSeconds * 1000U,
+      .idle_core_mask = 0,
+      .trigger_panic = true,
+  };
+  const esp_err_t initErr = esp_task_wdt_init(&twdtConfig);
+  if (initErr == ESP_ERR_INVALID_STATE) {
+    esp_task_wdt_reconfigure(&twdtConfig);
+  }
+#else
+  esp_task_wdt_init(kWatchdogTimeoutSeconds, true);
+#endif
+  esp_task_wdt_add(nullptr);
+  watchdogInitialized = true;
+  Serial.printf("[WDT] Hardware task watchdog armed (%lus).\n", static_cast<unsigned long>(kWatchdogTimeoutSeconds));
+}
+
+inline void feedWatchdog() {
+  if (watchdogInitialized) {
+    esp_task_wdt_reset();
+  }
+}
 
 bool loadConfig() {
   Preferences preferences;
@@ -492,18 +527,23 @@ String encodeQueryValue(const String &value) {
 
 bool syncClock() {
   lastTimeSyncAt = millis();
+  feedWatchdog();
   configTime(0, 0, "pool.ntp.org", "time.google.com");
   const unsigned long deadline = millis() + 15000;
   while (time(nullptr) < 1700000000 && millis() < deadline) {
+    feedWatchdog();
     processSerialProvisioning();
     delay(250);
   }
   const time_t currentEpoch = time(nullptr);
   if (currentEpoch < 1700000000) {
-    Serial.println("[NTP] Time sync timed out; authenticated session polling is paused.");
+    nextNtpRetryDelayMs = min(nextNtpRetryDelayMs * 2U, kNtpRetryMaxIntervalMs);
+    Serial.printf("[NTP] Time sync timed out; next retry in %lus.\n",
+        static_cast<unsigned long>(nextNtpRetryDelayMs / 1000U));
     return false;
   }
   lastTimeSyncAt = millis();
+  nextNtpRetryDelayMs = kNtpRetryMinIntervalMs;
   Serial.printf("[NTP] Time synced (epoch=%ld)\n", static_cast<long>(currentEpoch));
   return true;
 }
@@ -818,7 +858,9 @@ bool uploadBatch() {
   http.setTimeout(25000);
   http.addHeader("Content-Type", "application/json");
   http.addHeader("X-Campus-Domain", config.tenantDomain);
+  feedWatchdog();
   const int status = http.POST(body);
+  feedWatchdog();
   const bool uploaded = status >= 200 && status < 300;
   if (status >= 0) {
     Serial.printf("[HTTP] POST /api/attendance/esp32-batch -> HTTP %d (%u records)\n",
@@ -843,24 +885,37 @@ void connectCampusWifi() {
   WiFi.begin(config.wifiSsid.c_str(), config.wifiPassword.c_str());
   const unsigned long deadline = millis() + kInitialWifiWindowMs;
   while (WiFi.status() != WL_CONNECTED && millis() < deadline) {
+    feedWatchdog();
     processSerialProvisioning();
     delay(10);
   }
   if (WiFi.status() == WL_CONNECTED) {
+    wifiFailureStreak = 0;
+    nextWifiRetryDelayMs = kReconnectMinIntervalMs;
     Serial.printf("Connected to campus Wi-Fi; IP=%s RSSI=%d dBm.\n",
         WiFi.localIP().toString().c_str(), static_cast<int>(WiFi.RSSI()));
     processSerialProvisioning();
     syncClock();
   } else {
-    Serial.println("Initial Wi-Fi connection window expired; retrying every 15 seconds.");
+    wifiFailureStreak = 1;
+    nextWifiRetryDelayMs = min(kReconnectMinIntervalMs * 2U, kReconnectMaxIntervalMs);
+    Serial.printf("Initial Wi-Fi connection window expired; backing off %lus.\n",
+        static_cast<unsigned long>(nextWifiRetryDelayMs / 1000U));
   }
 }
 
 void retryCampusWifi() {
-  Serial.printf("[WiFi] Retrying saved network; status=%d.\n", WiFi.status());
-  WiFi.disconnect(false, false);
+  feedWatchdog();
+  if (wifiFailureStreak < 255) ++wifiFailureStreak;
+  const bool hardResetSta = (wifiFailureStreak % 4U) == 0;
+  Serial.printf("[WiFi] Retrying saved network (attempt=%u%s); status=%d.\n",
+      static_cast<unsigned>(wifiFailureStreak),
+      hardResetSta ? ", full STA cycle" : "",
+      WiFi.status());
+  WiFi.disconnect(false, hardResetSta);
   delay(100);
   WiFi.begin(config.wifiSsid.c_str(), config.wifiPassword.c_str());
+  nextWifiRetryDelayMs = min(nextWifiRetryDelayMs * 2U, kReconnectMaxIntervalMs);
 }
 }  // namespace
 
@@ -895,10 +950,12 @@ void setup() {
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(false);
+  WiFi.setAutoReconnect(true);
   WiFi.setSleep(false);
   WiFi.setTxPower(WIFI_POWER_15dBm);
   WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t) {
+    wifiFailureStreak = 0;
+    nextWifiRetryDelayMs = kReconnectMinIntervalMs;
     Serial.printf("[WiFi] Connected to %s; IP=%s RSSI=%d dBm.\n",
         config.wifiSsid.c_str(), WiFi.localIP().toString().c_str(), static_cast<int>(WiFi.RSSI()));
   }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
@@ -913,6 +970,7 @@ void setup() {
     Serial.println();
   }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
 
+  initWatchdog();
   connectCampusWifi();
 
   NimBLEDevice::init(config.nodeId.c_str());
@@ -922,6 +980,7 @@ void setup() {
 }
 
 void loop() {
+  feedWatchdog();
   processSerialProvisioning();
   if (!initialized) {
     delay(10);
@@ -930,7 +989,7 @@ void loop() {
 
   const unsigned long now = millis();
   if (WiFi.status() != WL_CONNECTED) {
-    if (now - lastReconnectAt >= kReconnectIntervalMs) {
+    if (now - lastReconnectAt >= nextWifiRetryDelayMs) {
       lastReconnectAt = now;
       retryCampusWifi();
     }
@@ -941,7 +1000,7 @@ void loop() {
   const bool clockValid = time(nullptr) >= 1700000000;
   const bool syncDue = clockValid
       ? now - lastTimeSyncAt >= kNtpSyncIntervalMs
-      : lastTimeSyncAt == 0 || now - lastTimeSyncAt >= kNtpRetryIntervalMs;
+      : lastTimeSyncAt == 0 || now - lastTimeSyncAt >= nextNtpRetryDelayMs;
   if (syncDue) {
     processSerialProvisioning();
     syncClock();
@@ -955,7 +1014,9 @@ void loop() {
       ? kSessionPollIntervalMs : kPollRetryIntervalMs;
   if (now - lastPollAt >= pollInterval) {
     processSerialProvisioning();
+    feedWatchdog();
     lastPollSucceeded = refreshActiveSession();
+    feedWatchdog();
     lastPollAt = millis();
   }
   if (session.active && !scanning) startScanner();
@@ -963,8 +1024,11 @@ void loop() {
       ? kUploadIntervalMs : kUploadRetryIntervalMs;
   if (session.active && now - lastUploadAt >= uploadInterval) {
     processSerialProvisioning();
+    feedWatchdog();
     lastUploadSucceeded = uploadBatch();
+    feedWatchdog();
     lastUploadAt = millis();
   }
+  feedWatchdog();
   delay(10);
 }

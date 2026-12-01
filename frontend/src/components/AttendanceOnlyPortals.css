@@ -461,8 +461,31 @@
   box-shadow: 0 4px 18px rgba(5,150,105,0.35);
 }
 
-.av-ble-diag {
+.av-ble-diag-wrap {
   margin-top: 10px;
+}
+.av-ble-diag-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #f8fafc;
+  color: #475569;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.av-ble-diag-toggle span:last-child {
+  color: #4f46e5;
+  font-weight: 700;
+}
+.av-ble-diag {
+  margin-top: 6px;
   padding: 10px 12px;
   border: 1px solid #e2e8f0;
   border-radius: 12px;

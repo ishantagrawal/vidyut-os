@@ -11,3 +11,7 @@ node_modules/
 *.keystore
 local.properties
 android/app/release/
+*.apk
+*.aab
+AUDIT.md
+

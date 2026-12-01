@@ -21,11 +21,15 @@ import java.security.Signature;
 import java.security.spec.ECGenParameterSpec;
 import java.security.KeyPair;
 
+import android.net.Uri;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends BridgeActivity {
     private PermissionRequest pendingCameraRequest;
@@ -106,12 +110,48 @@ public class MainActivity extends BridgeActivity {
             return KEY_ALIAS_PREFIX + alias.replaceAll("[^a-zA-Z0-9_\\-]", "_");
         }
 
+        private boolean isTrustedWebOrigin() {
+            final AtomicBoolean trusted = new AtomicBoolean(false);
+            final CountDownLatch latch = new CountDownLatch(1);
+            MainActivity.this.runOnUiThread(() -> {
+                try {
+                    if (bridge == null || bridge.getWebView() == null) {
+                        return;
+                    }
+                    String currentUrl = bridge.getWebView().getUrl();
+                    if (currentUrl == null) {
+                        return;
+                    }
+                    Uri uri = Uri.parse(currentUrl);
+                    String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
+                    String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase();
+                    boolean isLocalApp = ("https".equals(scheme) || "http".equals(scheme) || "capacitor".equals(scheme))
+                            && "localhost".equals(host);
+                    boolean isCampusWeb = "https".equals(scheme)
+                            && ("svnitcampus.in".equals(host) || "www.svnitcampus.in".equals(host));
+                    trusted.set(isLocalApp || isCampusWeb);
+                } finally {
+                    latch.countDown();
+                }
+            });
+            try {
+                latch.await(1, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+            return trusted.get();
+        }
+
         /**
          * Generate a new hardware-backed ECDSA secp256r1 key pair for `alias`.
          * Returns a JSON string: { "keyId": "<sha256-hex-prefix>", "publicKeySpkiB64": "<base64>" }
          */
         @JavascriptInterface
         public String enrollKey(String alias) {
+            if (!isTrustedWebOrigin()) {
+                return "{\"error\":\"Untrusted origin\"}";
+            }
             try {
                 String ksAlias = keystoreAlias(alias);
                 KeyPairGenerator kpg = KeyPairGenerator.getInstance(
@@ -149,6 +189,9 @@ public class MainActivity extends BridgeActivity {
          */
         @JavascriptInterface
         public String signChallenge(String alias, String challengeB64) {
+            if (!isTrustedWebOrigin()) {
+                return "{\"error\":\"Untrusted origin\"}";
+            }
             try {
                 String ksAlias = keystoreAlias(alias);
                 KeyStore ks = KeyStore.getInstance(KEYSTORE);
@@ -180,6 +223,9 @@ public class MainActivity extends BridgeActivity {
          */
         @JavascriptInterface
         public String hasKey(String alias) {
+            if (!isTrustedWebOrigin()) {
+                return "{\"exists\":false}";
+            }
             try {
                 String ksAlias = keystoreAlias(alias);
                 KeyStore ks = KeyStore.getInstance(KEYSTORE);

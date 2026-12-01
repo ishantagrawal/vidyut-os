@@ -271,6 +271,18 @@ class ReportEmailVerifyInput(BaseModel):
     code: str = Field(min_length=6, max_length=6)
 
 
+class RollRangeInput(BaseModel):
+    start_roll_no: str = Field(min_length=1, max_length=40)
+    end_roll_no: str = Field(min_length=1, max_length=40)
+
+
+class HostelMemberInput(BaseModel):
+    hostel_block: str = Field(min_length=1, max_length=160)
+    wing_name: str = Field(min_length=1, max_length=80)
+    room_no: str = Field(min_length=1, max_length=40)
+    roll_no: str = Field(min_length=1, max_length=40)
+
+
 class RegistrationInput(BaseModel):
     challenge_id: str
     credential: dict
@@ -589,6 +601,21 @@ def _sync_v2_rls(conn, backend):
             """)
     for statement in INDEXES:
         db_exec(conn, statement)
+    if backend["USE_POSTGRES"]:
+        db_exec(conn, """
+            DO $$
+            BEGIN
+                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+                    EXECUTE 'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon';
+                    EXECUTE 'REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM anon';
+                END IF;
+                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+                    EXECUTE 'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM authenticated';
+                    EXECUTE 'REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM authenticated';
+                END IF;
+            END
+            $$
+        """)
 
 
 def _ensure_column(conn, backend, table_name, column_name, definition):
@@ -930,6 +957,13 @@ def _report_data(conn, backend, session):
     }
 
 
+def _invalidate_esp32_cache(backend, college_id: str):
+    cache = backend.get("_HOT_READ_CACHE")
+    if cache:
+        cache.invalidate_prefix(("esp32_session", college_id))
+        cache.invalidate_prefix(("esp32_beacon", college_id))
+
+
 def _sweep_expired_sessions(backend):
     reports_to_email = []
     tenant_token = backend["ACTIVE_COLLEGE_ID"].set("*")
@@ -949,6 +983,7 @@ def _sweep_expired_sessions(backend):
                     _close_session(conn, backend, session)
                     report = _report_data(conn, backend, session)
                     conn.commit()
+                    _invalidate_esp32_cache(backend, session["college_id"])
                     if report and report.get("report_email_verified") and report.get("report_email"):
                         reports_to_email.append(report)
                 finally:
@@ -1117,6 +1152,7 @@ def update_beacon(beacon_id: str, body: BeaconInput, request: Request):
             ),
         )
         conn.commit()
+        _invalidate_esp32_cache(backend, backend["ACTIVE_COLLEGE_ID"].get())
         return {"success": True}
     except Exception:
         conn.rollback()
@@ -1141,6 +1177,7 @@ def toggle_beacon(beacon_id: str, request: Request):
             (active, backend["ACTIVE_COLLEGE_ID"].get(), beacon_id),
         )
         conn.commit()
+        _invalidate_esp32_cache(backend, backend["ACTIVE_COLLEGE_ID"].get())
         return {"success": True, "is_active": bool(active)}
     except Exception:
         conn.rollback()
@@ -1174,6 +1211,7 @@ def provision_beacon(beacon_id: str, request: Request):
             (beacon_code, signing_secret_enc, backend["ACTIVE_COLLEGE_ID"].get(), beacon_id),
         )
         conn.commit()
+        _invalidate_esp32_cache(backend, backend["ACTIVE_COLLEGE_ID"].get())
         return {
             "success": True,
             "beacon_id": beacon_id,
@@ -1387,13 +1425,13 @@ def add_course_student(course_id: str, body: StudentInput, request: Request):
 
 
 @router.post("/courses/{course_id}/students/range")
-def add_course_roll_range(course_id: str, body: dict, request: Request):
+def add_course_roll_range(course_id: str, body: RollRangeInput, request: Request):
     _require_feature(request, "class_attendance")
     actor = _require_roles(request, "Faculty", "Dean")
-    start = str(body.get("start_roll_no", "")).strip().upper()
-    end = str(body.get("end_roll_no", "")).strip().upper()
-    match_start = __import__("re").fullmatch(r"(.*?)(\d+)", start)
-    match_end = __import__("re").fullmatch(r"(.*?)(\d+)", end)
+    start = body.start_roll_no.strip().upper()
+    end = body.end_roll_no.strip().upper()
+    match_start = re.fullmatch(r"(.*?)(\d+)", start)
+    match_end = re.fullmatch(r"(.*?)(\d+)", end)
     if not match_start or not match_end or match_start.group(1) != match_end.group(1):
         raise HTTPException(status_code=400, detail="Roll range must share a prefix and end in a number.")
     first, last = int(match_start.group(2)), int(match_end.group(2))
@@ -1428,6 +1466,8 @@ async def import_course_roster(course_id: str, request: Request, file: UploadFil
         raise HTTPException(status_code=400, detail="Upload a valid UTF-8 CSV with roll_no and name columns.") from error
     if not rows or not {"roll_no", "name"}.issubset({str(key).strip().lower() for key in rows[0]}):
         raise HTTPException(status_code=400, detail="CSV header must contain roll_no,name.")
+    if len(rows) > 1000:
+        raise HTTPException(status_code=400, detail="Roster CSV must contain no more than 1,000 student rows.")
     students = [
         {
             "roll_no": next((value for key, value in row.items() if str(key).strip().lower() == "roll_no"), ""),
@@ -1468,16 +1508,16 @@ def get_course_roster(course_id: str, request: Request):
 
 
 @router.post("/hostel/members")
-def add_hostel_member(body: dict, request: Request):
+def add_hostel_member(body: HostelMemberInput, request: Request):
     _require_feature(request, "hostel_attendance")
     _require_roles(request, "StudentOnboarding")
     backend = request.app.state.attendance_v2_backend
-    wing = str(body.get("wing_name", "")).strip()
-    room = str(body.get("room_no", "")).strip()
-    roll = str(body.get("roll_no", "")).strip().upper()
+    wing = body.wing_name.strip()
+    room = body.room_no.strip()
+    roll = body.roll_no.strip().upper()
     if not wing or not room or not roll:
         raise HTTPException(status_code=400, detail="Wing, room number, and roll number are required.")
-    hostel_block = str(body.get("hostel_block") or "").strip()
+    hostel_block = body.hostel_block.strip()
     if not hostel_block:
         raise HTTPException(status_code=400, detail="Hostel block is required.")
     configured_wings = backend["configured_wings"](hostel_block)
@@ -1505,6 +1545,7 @@ def add_hostel_member(body: dict, request: Request):
         )
         link_student_records(conn, backend, backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"])
         conn.commit()
+        _invalidate_esp32_cache(backend, backend["ACTIVE_COLLEGE_ID"].get())
         return {"success": True}
     except Exception:
         conn.rollback()
@@ -1664,6 +1705,7 @@ def start_session(body: SessionInput, request: Request):
                     ),
                 )
         conn.commit()
+        _invalidate_esp32_cache(backend, backend["ACTIVE_COLLEGE_ID"].get())
         return {"id": session_id, "scope": scope, "status": "OPEN", "expires_at": expires_at}
     except Exception:
         conn.rollback()
@@ -1752,7 +1794,9 @@ def _issue_reverse_ble_token(session_id, body, request, ios):
             or roster_entry.get("roll_number")
             or student.get("roll_number")
             or student.get("user_id"),
-            explicit_ble_roll_id=roster_entry.get("ble_roll_id") or student.get("ble_roll_id"),
+            explicit_ble_roll_id=roster_entry.get("ble_roll_id")
+            or student.get("ble_roll_id")
+            or student.get("roll_id"),
         )
 
         ble_nonce = bytes.fromhex(session["ble_nonce"])
@@ -2077,6 +2121,36 @@ def get_esp32_active_session(
         raise HTTPException(status_code=401, detail="The ESP32 request timestamp has expired.")
 
     backend = request.app.state.attendance_v2_backend
+    college_id = backend["ACTIVE_COLLEGE_ID"].get()
+    hot_cache = backend.get("_HOT_READ_CACHE")
+    beacon_cache_key = ("esp32_beacon", college_id, beacon_id)
+    cached_beacon = hot_cache.get(beacon_cache_key) if hot_cache else None
+    if cached_beacon is not None:
+        secret = cached_beacon["secret"]
+        expected_signature = _esp32_session_poll_signature(secret, beacon_id, timestamp)
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", signature) or not hmac.compare_digest(
+            expected_signature, signature.lower()
+        ):
+            raise HTTPException(status_code=401, detail="The ESP32 request signature is invalid.")
+        session_cache_key = ("esp32_session", college_id, beacon_id)
+        cached_session = hot_cache.get(session_cache_key)
+        if cached_session is not None:
+            if not cached_session.get("active"):
+                return {"active": False}
+            _require_feature(
+                request,
+                "class_attendance" if cached_session["scope"] == "CLASS" else "hostel_attendance",
+            )
+            if cached_session["expires_at"] <= int(_now().timestamp()):
+                return {"active": False}
+            return {
+                "active": True,
+                "session_id": cached_session["session_id"],
+                "session_nonce": cached_session["session_nonce"],
+                "expires_at": cached_session["expires_at"],
+                "min_rssi": cached_session["min_rssi"],
+            }
+
     conn = backend["get_conn"]()
     try:
         beacon = _beacon(conn, backend, beacon_id)
@@ -2092,6 +2166,8 @@ def get_esp32_active_session(
             raise HTTPException(status_code=503, detail="The ESP32 signing key could not be loaded.") from error
         if len(secret) != 32:
             raise HTTPException(status_code=503, detail="The ESP32 signing key has an invalid length.")
+        if hot_cache is not None:
+            hot_cache.set(beacon_cache_key, {"secret": secret, "min_rssi": int(beacon["min_rssi"])}, 5.0)
         expected_signature = _esp32_session_poll_signature(secret, beacon_id, timestamp)
         if not re.fullmatch(r"[0-9a-fA-F]{64}", signature) or not hmac.compare_digest(
             expected_signature, signature.lower()
@@ -2105,7 +2181,7 @@ def get_esp32_active_session(
             WHERE college_id = ? AND status = 'OPEN'
             ORDER BY created_at DESC
             """,
-            (backend["ACTIVE_COLLEGE_ID"].get(),),
+            (college_id,),
         ).fetchall()
         matching_sessions = []
         for row in rows:
@@ -2129,6 +2205,8 @@ def get_esp32_active_session(
                 detail="More than one open attendance session is assigned to this beacon.",
             )
         if not matching_sessions:
+            if hot_cache is not None:
+                hot_cache.set(("esp32_session", college_id, beacon_id), {"active": False}, 5.0)
             return {"active": False}
 
         session = matching_sessions[0]
@@ -2142,14 +2220,23 @@ def get_esp32_active_session(
         except (TypeError, ValueError) as error:
             raise HTTPException(status_code=503, detail="The active session BLE nonce is invalid.") from error
         if len(nonce) != 4 or not nonce_expires_at or nonce_expires_at <= _now():
+            if hot_cache is not None:
+                hot_cache.set(("esp32_session", college_id, beacon_id), {"active": False}, 5.0)
             return {"active": False}
-        return {
+        result = {
             "active": True,
             "session_id": session["id"],
             "session_nonce": nonce.hex(),
             "expires_at": int(nonce_expires_at.timestamp()),
             "min_rssi": int(beacon["min_rssi"]),
         }
+        if hot_cache is not None:
+            hot_cache.set(
+                ("esp32_session", college_id, beacon_id),
+                {**result, "scope": session["scope"]},
+                5.0,
+            )
+        return result
     except Exception:
         conn.rollback()
         raise
@@ -2580,6 +2667,8 @@ def close_session(session_id: str, request: Request, background_tasks: Backgroun
             _close_session(conn, backend, session)
         report = _report_data(conn, backend, session)
         conn.commit()
+        if just_closed:
+            _invalidate_esp32_cache(backend, backend["ACTIVE_COLLEGE_ID"].get())
         email_queued = bool(
             just_closed and report and report.get("report_email_verified") and report.get("report_email")
         )
@@ -3666,7 +3755,7 @@ def close_device_enrollment_campaign(campaign_id: str, request: Request):
 
 @router.post("/device/reset/{student_id}")
 def reset_device_lock(student_id: str, request: Request):
-    actor = _require_roles(request, "StudentOnboarding")
+    actor = _require_roles(request, "StudentOnboarding", "Warden", "Dean")
     _require_attendance_enabled(request)
     backend = request.app.state.attendance_v2_backend
     college_id = backend["ACTIVE_COLLEGE_ID"].get()
@@ -3675,11 +3764,16 @@ def reset_device_lock(student_id: str, request: Request):
     try:
         student = backend["db_exec"](
             conn,
-            "SELECT user_id FROM users WHERE college_id = ? AND UPPER(user_id) = ? AND role = 'Student'",
+            "SELECT user_id, hostel_block FROM users WHERE college_id = ? AND UPPER(user_id) = ? AND role = 'Student'",
             (college_id, student_id_upper),
         ).fetchone()
         if not student:
             raise HTTPException(status_code=404, detail="Student account not found.")
+        if str(actor.get("role") or "").strip().casefold() == "warden":
+            warden_hostel = str(actor.get("hostel_block") or "").strip().casefold()
+            student_hostel = str(dict(student).get("hostel_block") or "").strip().casefold()
+            if not warden_hostel or warden_hostel == "all" or student_hostel != warden_hostel:
+                raise HTTPException(status_code=403, detail="Wardens can only reset device bindings for students in their assigned hostel.")
         _clear_student_device_credentials(conn, backend, college_id, student_id_upper)
         campaign = backend["db_exec"](
             conn,
@@ -3720,6 +3814,15 @@ def reset_device_lock(student_id: str, request: Request):
                     int((_parse_time(campaign["expires_at"]) or _now()).timestamp()),
                     college_id, student_id_upper,
                 ),
+            )
+        if backend.get("_record_security_audit"):
+            ip_extractor = backend.get("_extract_client_ip")
+            backend["_record_security_audit"](
+                conn,
+                "DEVICE_LOCK_RESET",
+                str(actor["user_id"]),
+                target_id=student_id_upper,
+                client_ip=ip_extractor(request) if ip_extractor else "",
             )
         conn.commit()
         if backend.get("invalidate_user_cache"):
@@ -4366,6 +4469,8 @@ async def import_approved_staff(request: Request, file: UploadFile = File(...)):
     expected = {"user_id", "name", "email", "role", "department_or_block"}
     if not rows or not expected.issubset({str(key).strip().lower() for key in rows[0]}):
         raise HTTPException(status_code=400, detail="CSV header must be user_id,name,email,role,department_or_block.")
+    if len(rows) > 500:
+        raise HTTPException(status_code=400, detail="Staff CSV must contain no more than 500 rows.")
     backend = request.app.state.attendance_v2_backend
     conn = backend["get_conn"]()
     accounts = []
