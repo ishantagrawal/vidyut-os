@@ -46,14 +46,31 @@ class SecurityAuditFixesTests(unittest.TestCase):
     def tearDown(self):
         main.ACTIVE_COLLEGE_ID.reset(self._ctx)
 
-    def test_extract_client_ip_prefers_azure_header_and_rightmost_xff(self):
-        req_azure = _make_request(
+    def test_extract_client_ip_prefers_cloudflare_then_azure_and_rightmost_xff(self):
+        req_cf_v4 = _make_request(
             headers=[
                 (b"x-forwarded-for", b"1.1.1.1, 203.0.113.10"),
                 (b"x-azure-clientip", b"198.51.100.42"),
+                (b"cf-connecting-ip", b"203.0.113.88"),
             ]
         )
-        self.assertEqual(main._extract_client_ip(req_azure), "198.51.100.42")
+        self.assertEqual(main._extract_client_ip(req_cf_v4), "203.0.113.88")
+
+        req_cf_v6 = _make_request(
+            headers=[
+                (b"x-azure-clientip", b"198.51.100.42"),
+                (b"cf-connecting-ip", b"2001:0db8::1"),
+            ]
+        )
+        self.assertEqual(main._extract_client_ip(req_cf_v6), "2001:db8::1")
+
+        req_bad_cf = _make_request(
+            headers=[
+                (b"cf-connecting-ip", b"not-an-ip;drop table"),
+                (b"x-azure-clientip", b"198.51.100.42"),
+            ]
+        )
+        self.assertEqual(main._extract_client_ip(req_bad_cf), "198.51.100.42")
 
         req_xff = _make_request(
             headers=[(b"x-forwarded-for", b"9.9.9.9, 198.51.100.77")],

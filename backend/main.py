@@ -5,6 +5,7 @@ import base64
 import asyncio
 import csv
 import contextvars
+import ipaddress
 import json
 import logging
 import math
@@ -263,24 +264,38 @@ def _normalize_ip_token(raw_value: str) -> str:
     return candidate if len(candidate) <= 64 else ""
 
 
+def _valid_ip_address(raw_value: str) -> str:
+    candidate = _normalize_ip_token(raw_value)
+    if not candidate:
+        return ""
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return ""
+
+
 def _extract_client_ip(request: Optional[Request]) -> str:
     if request is None:
         return "unknown"
-    azure_ip = _normalize_ip_token(request.headers.get("x-azure-clientip", ""))
+    cf_ip = _valid_ip_address(request.headers.get("cf-connecting-ip", ""))
+    if cf_ip:
+        return cf_ip
+    azure_ip = _valid_ip_address(request.headers.get("x-azure-clientip", ""))
     if azure_ip:
         return azure_ip
     forwarded_for = request.headers.get("x-forwarded-for", "").strip()
     if forwarded_for:
         # Never trust the leftmost client-supplied X-Forwarded-For entry; take the
         # rightmost address appended by the platform proxy.
-        hops = [_normalize_ip_token(part) for part in forwarded_for.split(",")]
+        hops = [_valid_ip_address(part) for part in forwarded_for.split(",")]
         hops = [hop for hop in hops if hop]
         if hops:
             return hops[-1]
-    real_ip = _normalize_ip_token(request.headers.get("x-real-ip", ""))
+    real_ip = _valid_ip_address(request.headers.get("x-real-ip", ""))
     if real_ip:
         return real_ip
-    return request.client.host if request.client and request.client.host else "unknown"
+    client_host = request.client.host if request.client and request.client.host else ""
+    return _valid_ip_address(client_host) or client_host or "unknown"
 
 
 def _rate_limit_rule_for_path(path: str):
