@@ -1044,6 +1044,96 @@ def upsert_club(conn, c: tuple):
             )
 
 
+def _row_field(row, key: str, index: int = 0):
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return row[index]
+
+
+def _ensure_postgres_composite_primary_key(conn, table_name: str, preferred_key_column: str) -> None:
+    """Upgrade a tenant table's primary key to (college_id, <key>) after checking live columns."""
+    column_rows = db_exec(
+        conn,
+        """
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = ?
+        """,
+        (table_name,),
+    ).fetchall()
+    existing_columns = {
+        str(_row_field(row, "column_name", 0) or "").strip()
+        for row in column_rows
+    }
+
+    pk_rows = db_exec(
+        conn,
+        """
+        SELECT tc.constraint_name, kcu.column_name
+        FROM information_schema.table_constraints tc
+        JOIN information_schema.key_column_usage kcu
+          ON tc.constraint_schema = kcu.constraint_schema
+         AND tc.constraint_name = kcu.constraint_name
+         AND tc.table_schema = kcu.table_schema
+         AND tc.table_name = kcu.table_name
+        WHERE tc.table_schema = current_schema()
+          AND tc.table_name = ?
+          AND tc.constraint_type = 'PRIMARY KEY'
+        ORDER BY kcu.ordinal_position
+        """,
+        (table_name,),
+    ).fetchall()
+
+    pk_constraint_name = None
+    existing_pk_columns: List[str] = []
+    for row in pk_rows:
+        constraint_name = _row_field(row, "constraint_name", 0)
+        column_name = _row_field(row, "column_name", 1)
+        if constraint_name and not pk_constraint_name:
+            pk_constraint_name = str(constraint_name)
+        if column_name:
+            existing_pk_columns.append(str(column_name))
+
+    non_tenant_pk_columns = [
+        col for col in existing_pk_columns if col != "college_id" and col in existing_columns
+    ]
+    if preferred_key_column in existing_columns:
+        target_key_columns = [preferred_key_column]
+    elif non_tenant_pk_columns:
+        target_key_columns = non_tenant_pk_columns
+    elif "id" in existing_columns:
+        target_key_columns = ["id"]
+    else:
+        target_key_columns = []
+
+    if (
+        "college_id" not in existing_columns
+        or not target_key_columns
+        or any(col not in existing_columns for col in target_key_columns)
+    ):
+        logger.warning(
+            "Skipping composite primary key migration for %s: college_id_exists=%s target_keys=%s",
+            table_name,
+            "college_id" in existing_columns,
+            target_key_columns or [preferred_key_column],
+        )
+        return
+
+    desired_pk_columns = ["college_id", *target_key_columns]
+    if existing_pk_columns == desired_pk_columns:
+        return
+
+    if pk_constraint_name:
+        escaped_constraint = pk_constraint_name.replace('"', '""')
+        db_exec(conn, f'ALTER TABLE {table_name} DROP CONSTRAINT IF EXISTS "{escaped_constraint}"')
+    else:
+        db_exec(conn, f"ALTER TABLE {table_name} DROP CONSTRAINT IF EXISTS {table_name}_pkey")
+    pk_columns_sql = ", ".join(desired_pk_columns)
+    db_exec(conn, f"ALTER TABLE {table_name} ADD PRIMARY KEY ({pk_columns_sql})")
+
+
 def init_db():
     conn = get_conn()
     db_exec(conn, '''
@@ -1507,8 +1597,7 @@ def init_db():
             db_exec(conn, f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS college_id TEXT")
             db_exec(conn, f"UPDATE {table_name} SET college_id = 'SVNIT' WHERE college_id IS NULL")
             db_exec(conn, f"ALTER TABLE {table_name} ALTER COLUMN college_id SET NOT NULL")
-            db_exec(conn, f"ALTER TABLE {table_name} DROP CONSTRAINT IF EXISTS {table_name}_pkey")
-            db_exec(conn, f"ALTER TABLE {table_name} ADD PRIMARY KEY (college_id, {key_column})")
+            _ensure_postgres_composite_primary_key(conn, table_name, key_column)
             db_exec(
                 conn,
                 f"CREATE INDEX IF NOT EXISTS idx_{table_name}_college_id ON {table_name} (college_id)",

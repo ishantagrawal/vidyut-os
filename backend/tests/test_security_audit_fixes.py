@@ -304,6 +304,73 @@ class SecurityAuditFixesTests(unittest.TestCase):
             self.assertNotIn("[path=", ctx2.exception.detail)
             main._face_embedding_session.cache_clear()
 
+    def test_postgres_composite_pk_migration_detects_existing_pk_column(self):
+        def _run_migration(columns, pk_rows, table_name="security_audit_logs", preferred="log_id"):
+            executed = []
+
+            class _FakeConn:
+                def cursor(self):
+                    class _Cur:
+                        def __init__(self):
+                            self._rows = []
+
+                        def execute(self, query, params=()):
+                            executed.append((query.strip(), params))
+                            if "information_schema.columns" in query:
+                                self._rows = [{"column_name": col} for col in columns]
+                            elif "information_schema.table_constraints" in query:
+                                self._rows = list(pk_rows)
+                            else:
+                                self._rows = []
+
+                        def fetchall(self):
+                            return list(self._rows)
+
+                    return _Cur()
+
+            with patch.object(main, "USE_POSTGRES", True):
+                main._ensure_postgres_composite_primary_key(_FakeConn(), table_name, preferred)
+            return executed
+
+        # Production Supabase security_audit_logs uses id rather than log_id
+        stmts_id = _run_migration(
+            columns=["college_id", "id", "event_type", "created_at"],
+            pk_rows=[{"constraint_name": "security_audit_logs_pkey", "column_name": "id"}],
+        )
+        sql_id = [q for q, _ in stmts_id]
+        self.assertTrue(any("information_schema.columns" in q for q in sql_id))
+        self.assertTrue(any("information_schema.table_constraints" in q for q in sql_id))
+        self.assertIn('ALTER TABLE security_audit_logs DROP CONSTRAINT IF EXISTS "security_audit_logs_pkey"', sql_id)
+        self.assertIn("ALTER TABLE security_audit_logs ADD PRIMARY KEY (college_id, id)", sql_id)
+        self.assertFalse(any("log_id" in q and "PRIMARY KEY" in q for q in sql_id))
+
+        # Already migrated to (college_id, id): no DDL drop/add needed
+        stmts_already = _run_migration(
+            columns=["college_id", "id", "event_type", "created_at"],
+            pk_rows=[
+                {"constraint_name": "security_audit_logs_pkey", "column_name": "college_id"},
+                {"constraint_name": "security_audit_logs_pkey", "column_name": "id"},
+            ],
+        )
+        sql_already = [q for q, _ in stmts_already]
+        self.assertFalse(any("DROP CONSTRAINT" in q or "ADD PRIMARY KEY" in q for q in sql_already))
+
+        # Fresh/legacy table with log_id column migrates to (college_id, log_id)
+        stmts_log_id = _run_migration(
+            columns=["college_id", "log_id", "event_type", "created_at"],
+            pk_rows=[{"constraint_name": "security_audit_logs_pkey", "column_name": "log_id"}],
+        )
+        sql_log_id = [q for q, _ in stmts_log_id]
+        self.assertIn("ALTER TABLE security_audit_logs ADD PRIMARY KEY (college_id, log_id)", sql_log_id)
+
+        # Missing both preferred key and existing PK/id column: skips safely without dropping PK
+        stmts_missing = _run_migration(
+            columns=["college_id", "event_type"],
+            pk_rows=[],
+        )
+        sql_missing = [q for q, _ in stmts_missing]
+        self.assertFalse(any("DROP CONSTRAINT" in q or "ADD PRIMARY KEY" in q for q in sql_missing))
+
 
 if __name__ == "__main__":
     unittest.main()
