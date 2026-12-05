@@ -4,4 +4,4 @@ compatibility_date = "2026-01-01"
 workers_dev = true
 
 [vars]
-UPSTREAM_ORIGIN = "https://vidyut-api.azurewebsites.net"
+UPSTREAM_ORIGIN = "https://vidyut-api-f4fwgqave3epbgan.indiasouthcentral-01.azurewebsites.net"

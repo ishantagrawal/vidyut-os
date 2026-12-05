@@ -191,13 +191,18 @@ def _invalidate_tenant_cache(college_id: str) -> None:
     if hot_cache is not None:
         hot_cache.invalidate_prefix(("public_tenant", normalized_id))
 
-CORS_ORIGINS_DEFAULT = [
+CORS_ORIGINS_REQUIRED = (
     "https://svnitcampus.in",
     "https://www.svnitcampus.in",
-    "https://api.svnitcampus.in",
-    "https://vidyut-api-f4fwggave3epbgan.indiasouthcentral-01.azurewebsites.net",
     "https://localhost",
     "capacitor://localhost",
+)
+CORS_ORIGINS_DEFAULT = [
+    *CORS_ORIGINS_REQUIRED,
+    "https://api.svnitcampus.in",
+    "https://direct-api.svnitcampus.in",
+    "https://vidyut-api-f4fwgqave3epbgan.indiasouthcentral-01.azurewebsites.net",
+    "https://vidyut-api-f4fwggave3epbgan.indiasouthcentral-01.azurewebsites.net",
     "http://localhost:5173",
     "http://127.0.0.1:5173",
 ]
@@ -205,7 +210,7 @@ _configured_cors_origins = os.getenv("CORS_ORIGINS", "").strip()
 CORS_ORIGINS = (
     [origin.strip().rstrip("/") for origin in _configured_cors_origins.split(",") if origin.strip()]
     if _configured_cors_origins
-    else CORS_ORIGINS_DEFAULT
+    else list(CORS_ORIGINS_DEFAULT)
 )
 if IS_PRODUCTION and not _configured_cors_origins:
     raise RuntimeError("CORS_ORIGINS must be configured in production.")
@@ -224,9 +229,19 @@ for _origin in CORS_ORIGINS:
     ):
         raise RuntimeError(f"Invalid CORS origin: {_origin}")
 
+for _required_origin in CORS_ORIGINS_REQUIRED:
+    if _required_origin not in CORS_ORIGINS:
+        CORS_ORIGINS.append(_required_origin)
+
+CORS_ORIGIN_REGEX = (
+    os.getenv("CORS_ORIGIN_REGEX", "").strip()
+    or r"^https://[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.(?:workers\.dev|pages\.dev|vercel\.app)$"
+)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
+    allow_origin_regex=CORS_ORIGIN_REGEX,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],

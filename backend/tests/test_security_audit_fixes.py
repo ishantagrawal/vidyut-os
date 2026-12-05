@@ -371,6 +371,56 @@ class SecurityAuditFixesTests(unittest.TestCase):
         sql_missing = [q for q, _ in stmts_missing]
         self.assertFalse(any("DROP CONSTRAINT" in q or "ADD PRIMARY KEY" in q for q in sql_missing))
 
+    def test_cors_allows_web_capacitor_and_proxy_subdomains(self):
+        import asyncio
+
+        async def _preflight(origin: str):
+            messages = []
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "OPTIONS",
+                "scheme": "https",
+                "path": "/api/tenant",
+                "raw_path": b"/api/tenant",
+                "query_string": b"",
+                "headers": [
+                    (b"host", b"vidyut-api-f4fwgqave3epbgan.indiasouthcentral-01.azurewebsites.net"),
+                    (b"origin", origin.encode("ascii")),
+                    (b"access-control-request-method", b"GET"),
+                    (b"access-control-request-headers", b"Authorization, X-Device-Key, Content-Type"),
+                ],
+            }
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message):
+                messages.append(message)
+
+            await main.app(scope, receive, send)
+            start = next(m for m in messages if m["type"] == "http.response.start")
+            headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in start["headers"]}
+            return start["status"], headers
+
+        allowed_origins = [
+            "https://svnitcampus.in",
+            "https://www.svnitcampus.in",
+            "https://localhost",
+            "capacitor://localhost",
+            "https://vidyut-api-proxy.workers.dev",
+            "https://preview-123.vidyut-os.pages.dev",
+            "https://vidyut-os-git-main.vercel.app",
+        ]
+        for origin in allowed_origins:
+            status, headers = asyncio.run(_preflight(origin))
+            self.assertEqual(status, 200, msg=f"Failed preflight for {origin}")
+            self.assertEqual(headers.get("access-control-allow-origin"), origin)
+
+        _, blocked_headers = asyncio.run(_preflight("https://evil.example.com"))
+        self.assertIsNone(blocked_headers.get("access-control-allow-origin"))
+
 
 if __name__ == "__main__":
     unittest.main()

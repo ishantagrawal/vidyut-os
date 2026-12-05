@@ -1,4 +1,4 @@
-const DEFAULT_UPSTREAM_ORIGIN = 'https://vidyut-api.azurewebsites.net';
+const DEFAULT_UPSTREAM_ORIGIN = 'https://vidyut-api-f4fwgqave3epbgan.indiasouthcentral-01.azurewebsites.net';
 const DEFAULT_ALLOWED_HEADERS = 'Authorization, X-Device-Key, X-Campus-Domain, X-Vidyut-App-Platform, Content-Type';
 
 function buildCorsHeaders(request) {

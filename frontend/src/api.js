@@ -50,7 +50,7 @@ const ALLOWED_API_ORIGINS = new Set(
     'https://vidyut-api-proxy.workers.dev',
     'https://direct-api.svnitcampus.in',
     'https://vidyut-api-f4fwggave3epbgan.indiasouthcentral-01.azurewebsites.net',
-    'https://vidyut-api.azurewebsites.net',
+    'https://vidyut-api-f4fwgqave3epbgan.indiasouthcentral-01.azurewebsites.net',
     'https://hms-enterprise-mqvx.onrender.com',
   ].filter(Boolean),
 );

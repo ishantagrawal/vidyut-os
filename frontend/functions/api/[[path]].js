@@ -1,4 +1,4 @@
-const DEFAULT_UPSTREAM_ORIGIN = 'https://vidyut-api.azurewebsites.net';
+const DEFAULT_UPSTREAM_ORIGIN = 'https://vidyut-api-f4fwgqave3epbgan.indiasouthcentral-01.azurewebsites.net';
 
 export async function onRequest(context) {
   const { request, env } = context;

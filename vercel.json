@@ -6,7 +6,7 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://vidyut-api.azurewebsites.net/api/:path*"
+      "destination": "https://vidyut-api-f4fwgqave3epbgan.indiasouthcentral-01.azurewebsites.net/api/:path*"
     },
     {
       "source": "/:path*",
