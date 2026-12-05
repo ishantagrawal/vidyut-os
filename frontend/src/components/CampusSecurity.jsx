@@ -59,7 +59,7 @@ export function WardenOutpassPanel({ apiUrl }) {
     setError('');
     try {
       const times = timesById[pass.pass_id] || {};
-      await readResponse(
+      const data = await readResponse(
         await apiFetch(`${apiUrl}/api/outpasses/review`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -73,6 +73,9 @@ export function WardenOutpassPanel({ apiUrl }) {
         }),
         'Could not review this outpass.'
       );
+      if (data?.queuedOffline) {
+        setError('');
+      }
       setOutpasses((current) => current.filter((item) => item.pass_id !== pass.pass_id));
     } catch (reviewError) {
       setError(reviewError.message || 'Could not review this outpass.');
@@ -201,7 +204,11 @@ export function WardenLeavePassPanel({
         }),
         'Could not review this leave pass.'
       );
-      const updatedPasses = optimisticPasses.map((item) => item.pass_id === pass.pass_id ? data.leave_pass : item);
+      const updatedPasses = optimisticPasses.map((item) => (
+        item.pass_id === pass.pass_id
+          ? (data.leave_pass || { ...item, queuedOffline: Boolean(data.queuedOffline) })
+          : item
+      ));
       onLeavePassesChange?.(updatedPasses);
       setCached(leaveCacheKey, updatedPasses);
     } catch (reviewError) {
@@ -744,6 +751,11 @@ export function GateSecurityPortal({ user, apiUrl }) {
         }),
         'Gate scan was rejected.'
       );
+      if (data?.queuedOffline) {
+        setResult(data.message || 'Saved offline — will auto-sync');
+        setCode('');
+        return;
+      }
       setResult(`${data.student_id} scanned ${data.direction.toLowerCase()} at ${new Date(data.scanned_at).toLocaleTimeString()}.`);
       setCode('');
       await loadPasses();

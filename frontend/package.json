@@ -21,6 +21,7 @@
     "@capacitor/haptics": "^8.0.2",
     "@capacitor/ios": "^8.6.0",
     "@capacitor/preferences": "^8.0.1",
+    "@capacitor/push-notifications": "^8.1.3",
     "@capgo/capacitor-ibeacon": "^8.1.52",
     "@capgo/capacitor-updater": "^8.54.0",
     "@mediapipe/tasks-vision": "^1.2.0",

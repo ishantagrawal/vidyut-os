@@ -1,5 +1,16 @@
 import { extractErrorMessage } from './utils/errorParser.ts';
 import { Capacitor, registerPlugin } from '@capacitor/core';
+import {
+  clearSwrCacheForCurrentSession,
+  readSwrCache,
+  readSwrCacheAsync,
+  writeSwrCache,
+} from './utils/swrCache';
+import {
+  enqueueOfflineMutation,
+  initOfflineQueueAutoSync,
+  isQueueableOfflineMutation,
+} from './utils/offlineQueue';
 
 const VidyutHttp = registerPlugin('VidyutHttp');
 
@@ -546,6 +557,37 @@ export async function apiFetch(input, init = {}) {
   }
 
   if (!response) {
+    const method = (init.method || 'GET').toUpperCase();
+    const apiPath = canRoute
+      ? buildRouteUrl(rawUrl, '/api')
+      : rawUrl;
+    if (
+      !init.skipOfflineQueue
+      && !init.signal?.aborted
+      && isQueueableOfflineMutation(apiPath, method)
+    ) {
+      const queued = await enqueueOfflineMutation({
+        url: apiPath,
+        method,
+        headers: baseHeaders,
+        body: init.body ?? null,
+      });
+      return new Response(
+        JSON.stringify({
+          success: true,
+          queuedOffline: true,
+          offline_queued: true,
+          idempotency_key: queued.idempotencyKey,
+          message: 'Saved offline — will auto-sync',
+        }),
+        {
+          status: 202,
+          statusText: 'Accepted',
+          headers: { 'Content-Type': 'application/json' },
+        },
+      );
+    }
+
     const routeError = buildRouteFailureError(failedAttempts, lastError);
     lastNetworkFailure = {
       message: routeError.message,
@@ -573,6 +615,7 @@ export async function apiFetch(input, init = {}) {
   }
 
   if (response.status === 401 && credential && ALLOWED_API_ORIGINS.has(effectiveOrigin)) {
+    clearSwrCacheForCurrentSession();
     localStorage.removeItem('vidyut_session_token');
     localStorage.removeItem('vidyut_user');
     sessionStorage.removeItem('vidyut_session_token');
@@ -593,4 +636,38 @@ export async function apiFetch(input, init = {}) {
     }
   }
   return response;
+}
+
+export async function swrApiGet(url, { cacheKey, maxAgeMs = 30000, onData, ...init } = {}) {
+  const key = cacheKey || url;
+  const cached = readSwrCache(key, { maxAgeMs });
+  if (cached) {
+    onData?.(cached.data, { fromCache: true, isStale: cached.isStale });
+  } else {
+    const asyncHit = await readSwrCacheAsync(key, { maxAgeMs });
+    if (asyncHit) {
+      onData?.(asyncHit.data, { fromCache: true, isStale: asyncHit.isStale });
+    }
+  }
+
+  const response = await apiFetch(url, { ...init, method: 'GET' });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = data && typeof data === 'object' && data.detail
+      ? data.detail
+      : `Request failed (${response.status}).`;
+    throw new Error(detail);
+  }
+  writeSwrCache(key, data);
+  onData?.(data, { fromCache: false, isStale: false });
+  return data;
+}
+
+if (typeof window !== 'undefined') {
+  initOfflineQueueAutoSync((entry) => apiFetch(entry.path, {
+    method: entry.method,
+    headers: entry.headers,
+    body: entry.body,
+    skipOfflineQueue: true,
+  }));
 }

@@ -7,4 +7,4 @@ workers_dev = true
 UPSTREAM_ORIGIN = "https://vidyut-api-f4fwgqave3epbgan.indiasouthcentral-01.azurewebsites.net"
 
 [triggers]
-crons = ["*/5 * * * *"]
+crons = ["*/10 * * * *"]

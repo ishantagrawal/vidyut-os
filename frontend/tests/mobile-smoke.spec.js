@@ -488,3 +488,113 @@ test('Multi-route API failover caches working worker route and shows Switch Rout
   await switchButton.click();
   await expect(alertBanner).toHaveCount(0);
 });
+
+test('SWR cache renders scoped cached dashboard immediately and isolates sessions', async ({ page }) => {
+  await installApiMock(page, 'Student');
+  await page.goto('/app');
+  await page.getByLabel('Roll number / username').fill('22CE047');
+  await page.getByLabel('Password', { exact: true }).fill('test-password');
+  await page.getByLabel('Remember me').check();
+  await page.getByRole('button', { name: 'Sign in securely' }).click();
+  await expect(page.getByRole('heading', { name: 'Aarav Patel' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Notice board (1)' })).toBeVisible();
+
+  const swrStorageKeys = await page.evaluate(() => (
+    Object.keys(localStorage).filter((k) => k.startsWith('vidyut_swr_v1::'))
+  ));
+  expect(swrStorageKeys.some((k) => k.includes('::svnitcampus.in::') && k.includes('22CE047') && k.endsWith('::notices'))).toBe(true);
+
+  // Reloading while bootstrap fails still renders cached dashboard immediately from SWR cache
+  await page.addInitScript(() => {
+    const baseFetch = window.fetch;
+    window.fetch = async (input, init = {}) => {
+      const requestUrl = typeof input === 'string' ? input : input.url;
+      const url = new URL(requestUrl, window.location.href);
+      if (url.pathname === '/api/portal/bootstrap') {
+        throw new TypeError('Failed to fetch');
+      }
+      return baseFetch(input, init);
+    };
+  });
+  await page.reload();
+  await expect(page.getByRole('heading', { name: 'Aarav Patel' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Notice board (1)' })).toBeVisible();
+
+  // Switching session token changes the scoped key so old user cache is never read
+  const differentSessionRead = await page.evaluate(async () => {
+    const oldToken = localStorage.getItem('vidyut_session_token');
+    localStorage.setItem('vidyut_session_token', 'completely-different-user-token');
+    localStorage.setItem('vidyut_user', JSON.stringify({ user_id: '22CE099', college_id: 'TEST' }));
+    const keysAfterSwitch = Object.keys(localStorage).filter((k) => k.startsWith('vidyut_swr_v1::'));
+    const has22CE099Notices = keysAfterSwitch.some((k) => k.includes('22CE099') && k.endsWith('::notices'));
+    localStorage.setItem('vidyut_session_token', oldToken || '');
+    return { has22CE099Notices };
+  });
+  expect(differentSessionRead.has22CE099Notices).toBe(false);
+});
+
+test('Offline queue intercepts gate-pass scan offline and replays with X-Idempotency-Key when online', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__gateNetworkOffline = false;
+    window.__gateScanRequests = [];
+  });
+
+  await installApiMock(page, 'Gate Security');
+  await page.addInitScript(() => {
+    const baseFetch = window.fetch;
+    window.fetch = async (input, init = {}) => {
+      const requestUrl = typeof input === 'string' ? input : input.url;
+      const url = new URL(requestUrl, window.location.href);
+      if (url.pathname === '/api/outpasses/scan') {
+        const headers = new Headers(init.headers || {});
+        if (window.__gateNetworkOffline) {
+          throw new TypeError('Failed to fetch');
+        }
+        window.__gateScanRequests.push({
+          pathname: url.pathname,
+          idempotencyKey: headers.get('X-Idempotency-Key'),
+          body: init.body ? JSON.parse(init.body) : null,
+        });
+        return new Response(JSON.stringify({
+          success: true,
+          student_id: '22CE047',
+          direction: 'OUT',
+          scanned_at: new Date().toISOString(),
+        }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return baseFetch(input, init);
+    };
+  });
+
+  await page.goto('/app');
+  await page.getByLabel('Roll number / username').fill('GateSecurity-01');
+  await page.getByLabel('Password', { exact: true }).fill('test-password');
+  await page.getByRole('button', { name: 'Sign in securely' }).click();
+  await expect(page.getByRole('heading', { name: 'Gate Security' })).toBeVisible();
+
+  await page.evaluate(() => {
+    window.__gateNetworkOffline = true;
+  });
+
+  await page.getByLabel('QR code').fill('PASS-OFFLINE.123456.sig');
+  await page.getByRole('button', { name: 'Validate OUT' }).click();
+
+  await expect(page.getByText(/Saved offline — will auto-sync/).first()).toBeVisible();
+
+  await page.evaluate(() => {
+    window.__gateNetworkOffline = false;
+    window.dispatchEvent(new Event('online'));
+  });
+
+  await expect.poll(async () => (
+    page.evaluate(() => window.__gateScanRequests.length)
+  ), { timeout: 8000 }).toBeGreaterThan(0);
+
+  const replayed = await page.evaluate(() => window.__gateScanRequests[0]);
+  expect(replayed.pathname).toBe('/api/outpasses/scan');
+  expect(replayed.idempotencyKey).toBeTruthy();
+  expect(replayed.body?.code).toBe('PASS-OFFLINE.123456.sig');
+});

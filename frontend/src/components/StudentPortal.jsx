@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { apiFetch, getRouteDiagnostics, switchToNextApiRoute } from '../api';
 import { getCached, setCached } from '../cache';
+import { readSwrCache, writeSwrCache } from '../utils/swrCache';
 import { getHostelOptions, inferHostelWing } from '../hostelOptions';
 import { isEventCompleted } from '../eventUtils';
 import { ListRowSkeleton } from './SkeletonLoader';
@@ -109,7 +110,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const [rsvpPending, setRsvpPending] = useState(false);
   const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
   const [syncError, setSyncError] = useState('');
-  const [profileRequests, setProfileRequests] = useState([]);
+  const [profileRequests, setProfileRequests] = useState(() => readSwrCache(`profile_requests_${uid}`)?.data || []);
   const [profileLoading, setProfileLoading] = useState(false);
   const [profileSubmitting, setProfileSubmitting] = useState(false);
   const [profileError, setProfileError] = useState('');
@@ -132,7 +133,8 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
 
   const openProfile = () => {
     if (page === 'profile') return;
-    setProfileLoading(true);
+    const hasProfileCache = Boolean(readSwrCache(`profile_requests_${uid}`));
+    setProfileLoading(!hasProfileCache);
     setProfileError('');
     setPage('profile');
   };
@@ -396,6 +398,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
         if (!res.ok) throw new Error(data.detail || 'Could not load profile change requests.');
         if (!active) return;
         setProfileRequests(data.requests || []);
+        writeSwrCache(`profile_requests_${uid}`, data.requests || []);
         if (data.profile) {
           setProfileDraft({
             hostel_block: data.profile.hostel_block || '',

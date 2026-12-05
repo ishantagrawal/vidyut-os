@@ -25,11 +25,15 @@ from functools import lru_cache
 from html import escape as html_escape
 from pathlib import Path
 from datetime import datetime, time as datetime_time, timedelta, timezone
-from typing import Optional, List, Dict
+from typing import Any, Optional, List, Dict
 from urllib.parse import urlencode, urlparse
 from urllib.error import HTTPError, URLError
 from urllib.request import Request as URLRequest, urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+try:
+    from . import r2_storage
+except ImportError:
+    import r2_storage
 from webauthn import (
     generate_authentication_options,
     generate_registration_options,
@@ -1517,6 +1521,18 @@ def init_db():
         )
     ''')
     db_exec(conn, '''
+        CREATE TABLE IF NOT EXISTS device_push_tokens (
+            college_id TEXT NOT NULL DEFAULT 'SVNIT',
+            token_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            fcm_token TEXT NOT NULL,
+            platform TEXT NOT NULL DEFAULT 'android',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (college_id, token_id),
+            UNIQUE (college_id, user_id, fcm_token)
+        )
+    ''')
+    db_exec(conn, '''
         CREATE TABLE IF NOT EXISTS notification_outbox (
             college_id TEXT NOT NULL DEFAULT 'SVNIT',
             notification_id TEXT NOT NULL,
@@ -1601,6 +1617,7 @@ def init_db():
         "webauthn_credentials": "credential_id",
         "webauthn_challenges": "challenge_id",
         "push_subscriptions": "endpoint",
+        "device_push_tokens": "token_id",
         "notification_outbox": "notification_id",
         "hostels": "hostel_id",
         "academic_year_rollovers": "academic_year",
@@ -2417,8 +2434,22 @@ class NoticeCreateReq(BaseModel):
     target_branch: str = Field(default="All Branches", max_length=120)
     target_year: str = Field(default="All Years", max_length=80)
     image_url: Optional[str] = Field(default="", max_length=2048)
+    attachment_base64: Optional[str] = Field(default="", max_length=8_000_000)
+    attachment_content_type: Optional[str] = Field(default="application/octet-stream", max_length=120)
+    attachment_filename: Optional[str] = Field(default="attachment", max_length=160)
     registration_link: Optional[str] = Field(default="", max_length=2048)
     custom_fields: Optional[List[Dict[str, str]]] = []
+
+
+class DevicePushTokenReq(BaseModel):
+    token: str = Field(min_length=10, max_length=4096)
+    platform: Optional[str] = Field(default="android", max_length=32)
+
+
+class PresignUploadReq(BaseModel):
+    scope: str = Field(min_length=1, max_length=40)
+    filename: str = Field(min_length=1, max_length=160)
+    content_type: Optional[str] = Field(default="application/octet-stream", max_length=120)
 
 class AdCreateReq(BaseModel):
     sponsor_tag: str = Field(min_length=1, max_length=80)
@@ -2799,6 +2830,7 @@ async def require_authentication(request: Request, call_next):
         "/api/hostels",
         "/api/hostels/config",
         "/api/tenant",
+        "/api/app/latest-apk",
         "/api/attendance/esp32-batch",
         "/api/attendance/esp32-active-session",
     }
@@ -5735,6 +5767,13 @@ def action_digital_leave(req: LeaveActionReq, request: Request):
             "SELECT * FROM leave_passes WHERE college_id = ? AND pass_id = ?",
             (ACTIVE_COLLEGE_ID.get(), req.pass_id),
         ).fetchone()
+        send_push_notification(
+            leave_pass["student_id"],
+            f"Leave Pass {final_status}",
+            f"Your leave pass ({req.pass_id}) has been {final_status.lower()}.",
+            data={"type": "leave_pass", "pass_id": req.pass_id, "status": final_status},
+            college_id=ACTIVE_COLLEGE_ID.get(),
+        )
         return {"success": True, "leave_pass": sanitized_pass(row)}
     except DB_INTEGRITY_ERRORS as error:
         conn.rollback()
@@ -6200,6 +6239,13 @@ def review_outpass(req: OutpassReviewReq, request: Request):
             )
         conn.commit()
         updated = db_exec(conn, "SELECT * FROM leave_passes WHERE college_id = ? AND pass_id = ?", (ACTIVE_COLLEGE_ID.get(), req.pass_id)).fetchone()
+        send_push_notification(
+            outpass["student_id"],
+            f"Outpass {status}",
+            f"Your gate outpass ({req.pass_id}) was {status.lower()}.",
+            data={"type": "outpass", "pass_id": req.pass_id, "status": status},
+            college_id=ACTIVE_COLLEGE_ID.get(),
+        )
         return {"success": True, "outpass": sanitized_pass(updated)}
     except DB_INTEGRITY_ERRORS as error:
         conn.rollback()
@@ -6775,6 +6821,15 @@ def register_device_binding(req: DeviceBindingRegisterReq, request: Request):
         )
         conn.commit()
         invalidate_user_cache(account["user_id"])
+        if r2_storage.is_r2_configured():
+            try:
+                r2_storage.upload_object(
+                    f"{ACTIVE_COLLEGE_ID.get()}/student_photos/{account['user_id'].upper()}.enc",
+                    encrypted_reference.encode("ascii"),
+                    content_type="application/octet-stream",
+                )
+            except Exception as r2_err:
+                logger.warning("R2 mirror upload for student biometric photo failed: %s", r2_err)
         return {
             "success": True,
             "biometric_status": "Locked",
@@ -6821,6 +6876,15 @@ def revoke_and_delete_biometric(request: Request):
         )
         conn.commit()
         invalidate_user_cache(account["user_id"])
+        if r2_storage.is_r2_configured():
+            try:
+                r2_storage.upload_object(
+                    f"{ACTIVE_COLLEGE_ID.get()}/student_photos/{account['user_id'].upper()}.enc",
+                    encrypted_reference.encode("ascii"),
+                    content_type="application/octet-stream",
+                )
+            except Exception as r2_err:
+                logger.warning("R2 mirror upload for student biometric photo failed: %s", r2_err)
         return {"success": True, "biometric_status": "Not Enrolled", "consent_withdrawn_at": deleted_at}
     except Exception:
         conn.rollback()
@@ -6963,6 +7027,15 @@ def enroll_student_biometric(req: BiometricEnrollReq, request: Request):
         )
         conn.commit()
         invalidate_user_cache(account["user_id"])
+        if r2_storage.is_r2_configured():
+            try:
+                r2_storage.upload_object(
+                    f"{ACTIVE_COLLEGE_ID.get()}/student_photos/{account['user_id'].upper()}.enc",
+                    encrypted_reference.encode("ascii"),
+                    content_type="application/octet-stream",
+                )
+            except Exception as r2_err:
+                logger.warning("R2 mirror upload for student biometric photo failed: %s", r2_err)
         return {
             "success": True,
             "biometric_status": "Locked",
@@ -8774,6 +8847,13 @@ def create_complaint(req: ComplaintCreateReq, request: Request):
             ),
         )
         conn.commit()
+        send_push_notification(
+            cat_id,
+            "New Complaint Assigned",
+            f"{req.summary[:100]} ({student['hostel_block']} {student['room'] or ''})".strip(),
+            data={"type": "complaint_assigned", "ticket_id": ticket_id, "category": cat_id},
+            college_id=college_id,
+        )
         return {"success": True, "ticket": {"ticket_id": ticket_id, "summary": req.summary, "status": "Pending"}}
     finally:
         conn.close()
@@ -8835,6 +8915,14 @@ def staff_resolve(req: StaffResolveReq, request: Request):
             "SELECT * FROM complaints WHERE college_id = ? AND ticket_id = ?",
             (college_id, ticket_id),
         ).fetchone()
+        if existing["student_id"]:
+            send_push_notification(
+                str(existing["student_id"]),
+                f"Complaint {status}",
+                f"Ticket {ticket_id} is now {status}.",
+                data={"type": "complaint_update", "ticket_id": ticket_id, "status": status},
+                college_id=college_id,
+            )
         return {"success": True, "ticket": dict(row) if row else {}}
     finally:
         conn.close()
@@ -9441,6 +9529,20 @@ def propose_notice(req: NoticeCreateReq, request: Request):
     notice_id = f"NOT-{uuid.uuid4().hex[:12].upper()}"
     created_at = datetime.now().strftime("%Y-%m-%d")
     college_id = ACTIVE_COLLEGE_ID.get()
+    if req.attachment_base64 and r2_storage.is_r2_configured():
+        try:
+            raw_b64 = req.attachment_base64.split(",", 1)[-1].strip()
+            attachment_bytes = base64.b64decode(raw_b64, validate=True)
+            safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", req.attachment_filename or "attachment")[:80]
+            uploaded = r2_storage.upload_object(
+                f"{college_id}/notices/{notice_id}/{safe_name}",
+                attachment_bytes,
+                content_type=req.attachment_content_type or "application/octet-stream",
+            )
+            if uploaded and uploaded.get("url"):
+                image_url = uploaded["url"]
+        except Exception as upload_err:
+            logger.warning("R2 notice attachment upload skipped: %s", upload_err)
     conn = get_conn()
     try:
         db_exec(
@@ -9533,6 +9635,216 @@ def delete_complaint(ticket_id: str = Query(...), request: Request = None):
         return {"success": True, "message": "Complaint deleted."}
     finally:
         conn.close()
+
+
+_FCM_TOKEN_CACHE: Dict[str, Any] = {"access_token": "", "expires_at": 0.0}
+_FCM_TOKEN_LOCK = threading.Lock()
+
+
+def _get_fcm_access_token(service_account: Dict[str, Any]) -> Optional[str]:
+    now = time.time()
+    with _FCM_TOKEN_LOCK:
+        if _FCM_TOKEN_CACHE["access_token"] and now < float(_FCM_TOKEN_CACHE["expires_at"]) - 60:
+            return _FCM_TOKEN_CACHE["access_token"]
+
+    client_email = str(service_account.get("client_email") or "").strip()
+    private_key_pem = str(service_account.get("private_key") or "").strip()
+    token_uri = str(service_account.get("token_uri") or "https://oauth2.googleapis.com/token").strip()
+    if not client_email or not private_key_pem:
+        return None
+
+    from cryptography.hazmat.primitives import hashes as crypto_hashes, serialization as crypto_serialization
+    from cryptography.hazmat.primitives.asymmetric import padding as crypto_padding
+
+    header_b64 = base64.urlsafe_b64encode(
+        json.dumps({"alg": "RS256", "typ": "JWT"}).encode("utf-8")
+    ).decode("ascii").rstrip("=")
+    iat = int(now)
+    claim_b64 = base64.urlsafe_b64encode(
+        json.dumps(
+            {
+                "iss": client_email,
+                "scope": "https://www.googleapis.com/auth/firebase.messaging",
+                "aud": token_uri,
+                "iat": iat,
+                "exp": iat + 3600,
+            }
+        ).encode("utf-8")
+    ).decode("ascii").rstrip("=")
+    signing_input = f"{header_b64}.{claim_b64}".encode("ascii")
+    private_key = crypto_serialization.load_pem_private_key(
+        private_key_pem.encode("utf-8"),
+        password=None,
+    )
+    signature = private_key.sign(signing_input, crypto_padding.PKCS1v15(), crypto_hashes.SHA256())
+    jwt_assertion = f"{header_b64}.{claim_b64}." + base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
+
+    req = URLRequest(
+        token_uri,
+        data=urlencode(
+            {
+                "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                "assertion": jwt_assertion,
+            }
+        ).encode("utf-8"),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with urlopen(req, timeout=5) as resp:
+        token_payload = json.loads(resp.read().decode("utf-8"))
+    access_token = str(token_payload.get("access_token") or "")
+    expires_in = int(token_payload.get("expires_in") or 3600)
+    if access_token:
+        with _FCM_TOKEN_LOCK:
+            _FCM_TOKEN_CACHE["access_token"] = access_token
+            _FCM_TOKEN_CACHE["expires_at"] = now + expires_in
+    return access_token or None
+
+
+def send_push_notification(
+    user_id: str,
+    title: str,
+    body: str,
+    data: Optional[Dict[str, Any]] = None,
+    college_id: Optional[str] = None,
+) -> bool:
+    raw_sa = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+    if not raw_sa:
+        logger.debug("FCM push no-op for %s: FIREBASE_SERVICE_ACCOUNT_JSON is not set.", user_id)
+        return False
+
+    target_college = (college_id or ACTIVE_COLLEGE_ID.get() or "SVNIT").strip().upper()
+    target_user = str(user_id or "").strip().upper()
+    if not target_user:
+        return False
+
+    try:
+        service_account = json.loads(raw_sa)
+        project_id = str(service_account.get("project_id") or "").strip()
+        if not project_id:
+            return False
+
+        conn = get_conn()
+        try:
+            rows = db_exec(
+                conn,
+                "SELECT fcm_token FROM device_push_tokens WHERE college_id = ? AND UPPER(user_id) = ?",
+                (target_college, target_user),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        tokens = [str(r["fcm_token"]).strip() for r in rows if r and r["fcm_token"]]
+        if not tokens:
+            return False
+
+        access_token = _get_fcm_access_token(service_account)
+        if not access_token:
+            return False
+
+        endpoint = f"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"
+        string_data = {str(k): str(v) for k, v in (data or {}).items() if v is not None}
+        delivered = False
+        for token in tokens:
+            message_payload = {
+                "message": {
+                    "token": token,
+                    "notification": {"title": title[:120], "body": body[:400]},
+                    "data": string_data,
+                    "android": {"priority": "high"},
+                }
+            }
+            req = URLRequest(
+                endpoint,
+                data=json.dumps(message_payload).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            with urlopen(req, timeout=5) as resp:
+                if 200 <= getattr(resp, "status", 200) < 300:
+                    delivered = True
+        return delivered
+    except Exception as error:
+        logger.warning("FCM push notification error for %s: %s", target_user, error)
+        return False
+
+
+@app.post("/api/devices/push-token")
+def register_device_push_token(req: DevicePushTokenReq, request: Request):
+    account = request.state.user
+    college_id = ACTIVE_COLLEGE_ID.get()
+    user_id = str(account["user_id"]).strip().upper()
+    fcm_token = req.token.strip()
+    platform = (req.platform or "android").strip().lower()[:32] or "android"
+    if platform not in {"android", "ios", "web"}:
+        platform = "android"
+    token_id = hashlib.sha256(f"{user_id}:{fcm_token}".encode("utf-8")).hexdigest()[:32]
+    updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    conn = get_conn()
+    try:
+        db_exec(
+            conn,
+            """
+            INSERT INTO device_push_tokens (college_id, token_id, user_id, fcm_token, platform, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (college_id, token_id) DO UPDATE SET
+                platform = excluded.platform,
+                updated_at = excluded.updated_at
+            """,
+            (college_id, token_id, user_id, fcm_token, platform, updated_at),
+        )
+        conn.commit()
+        return {"success": True, "token_id": token_id, "platform": platform}
+    finally:
+        conn.close()
+
+
+@app.get("/api/app/latest-apk")
+def get_latest_apk_endpoint():
+    download_url = r2_storage.get_latest_apk_download_url()
+    if not download_url:
+        return {
+            "configured": False,
+            "download_url": None,
+            "detail": "Cloudflare R2 storage is not configured yet.",
+        }
+    return {
+        "configured": True,
+        "download_url": download_url,
+    }
+
+
+@app.post("/api/storage/presign-upload")
+def presign_r2_upload(req: PresignUploadReq, request: Request):
+    account = request.state.user
+    allowed_scopes = {"student_photo", "student_document", "notice_attachment"}
+    scope = req.scope.strip().lower()
+    if scope not in allowed_scopes:
+        raise HTTPException(status_code=400, detail="Unsupported upload scope.")
+    if not r2_storage.is_r2_configured():
+        return {
+            "configured": False,
+            "upload_url": None,
+            "download_url": None,
+            "detail": "Cloudflare R2 storage is not configured; using fallback storage.",
+        }
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", req.filename.strip())[:80] or "upload.bin"
+    college_id = ACTIVE_COLLEGE_ID.get()
+    user_id = str(account["user_id"]).strip().upper()
+    object_key = f"{college_id}/{scope}/{user_id}/{uuid.uuid4().hex[:12]}-{safe_name}"
+    presigned = r2_storage.generate_presigned_put_url(
+        object_key,
+        content_type=req.content_type or "application/octet-stream",
+    )
+    return {
+        "configured": True,
+        **presigned,
+        "download_url": r2_storage.resolve_object_url(object_key),
+    }
 
 
 import importlib as _importlib

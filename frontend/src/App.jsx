@@ -1,9 +1,11 @@
 import React, { Suspense, lazy, useState, useEffect, useCallback } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { apiFetch, API_URL, getRouteDiagnostics, switchToNextApiRoute } from './api';
-import { getCached, setCached } from './cache';
+import { clearCache, getCached, setCached } from './cache';
 import BrandLoadingScreen from './components/BrandLoadingScreen';
 import NetworkErrorBanner from './components/NetworkErrorBanner';
+import OfflineSyncBanner from './components/OfflineSyncBanner';
+import { registerNativePushNotifications, resetPushRegistrationState } from './utils/pushNotifications';
 import { CapacitorUpdater } from '@capgo/capacitor-updater';
 import { Capacitor } from '@capacitor/core';
 import { Preferences } from '@capacitor/preferences';
@@ -200,6 +202,11 @@ function AuthenticatedApp() {
     }, 250);
     return () => window.clearTimeout(timer);
   }, [staffLoginLoading, loginProgress]);
+
+  useEffect(() => {
+    if (!user?.user_id || !isNativeApp) return;
+    void registerNativePushNotifications(user);
+  }, [isNativeApp, user]);
 
   useEffect(() => {
     if (!window.Capacitor?.isNativePlatform?.()) return undefined;
@@ -577,6 +584,11 @@ function AuthenticatedApp() {
   }, []);
 
   useEffect(() => {
+    if (!user?.user_id || !isNativeApp) return;
+    void registerNativePushNotifications(user);
+  }, [isNativeApp, user]);
+
+  useEffect(() => {
     if (!window.Capacitor?.isNativePlatform?.()) return undefined;
     let disposed = false;
     let listenerHandle;
@@ -669,6 +681,8 @@ function AuthenticatedApp() {
     if (activeToken) {
       apiFetch(`${API_URL}/api/auth/logout`, { method: 'POST' }).catch(() => {});
     }
+    clearCache();
+    resetPushRegistrationState();
     localStorage.removeItem('vidyut_user');
     localStorage.removeItem('vidyut_session_token');
     localStorage.removeItem('vidyut_google_credential');
@@ -1089,6 +1103,7 @@ function AuthenticatedApp() {
           </header>
 
           <main className={`ptm-main-container${user.role === 'Student' ? ' ptm-main-container--student' : ''}`}>
+            <OfflineSyncBanner />
             <NetworkErrorBanner
               failure={networkFailure}
               onSwitchRouteAndRetry={handleSwitchRouteAndRetry}
