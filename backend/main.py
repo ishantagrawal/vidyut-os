@@ -2117,14 +2117,44 @@ def normalized_college_email(email: Optional[str], default_local_part: str) -> s
     return normalized
 
 
-def _resolve_college_id_for_domain(domain: str, fallback_domains: tuple = ()) -> str:
-    normalized_domain = domain.strip().lower().rstrip(".")
+_TENANT_HOST_PREFIXES = ("www.", "api.", "edge-api.", "direct-api.")
+_INFRA_HOST_EXACT = frozenset({"localhost", "127.0.0.1", "::1", "hms-enterprise-mqvx.onrender.com"})
+_INFRA_HOST_SUFFIXES = (".azurewebsites.net", ".vercel.app", ".pages.dev", ".workers.dev")
+
+
+def _normalize_tenant_host(raw_host: str) -> str:
+    host = str(raw_host or "").strip().lower().rstrip(".")
+    if not host:
+        return ""
+    if host.startswith("[") and "]" in host:
+        host = host[1:host.index("]")]
+    elif ":" in host and host.count(":") == 1:
+        host = host.split(":", 1)[0].strip()
+    host = host.rstrip(".")
+    for prefix in _TENANT_HOST_PREFIXES:
+        if host.startswith(prefix) and len(host) > len(prefix):
+            host = host[len(prefix):]
+            break
+    return host
+
+
+def _is_infrastructure_tenant_host(host: str) -> bool:
+    normalized = _normalize_tenant_host(host)
+    if not normalized:
+        return False
+    if normalized in _INFRA_HOST_EXACT:
+        return True
+    return any(normalized.endswith(suffix) for suffix in _INFRA_HOST_SUFFIXES)
+
+
+def _lookup_college_id_for_domain(normalized_domain: str) -> Optional[str]:
+    if not normalized_domain:
+        return None
     now = time.time()
-    if normalized_domain:
-        with _TENANT_CACHE_LOCK:
-            cached = _TENANT_DOMAIN_CACHE.get(normalized_domain)
-            if cached and cached[0] > now:
-                return cached[1]
+    with _TENANT_CACHE_LOCK:
+        cached = _TENANT_DOMAIN_CACHE.get(normalized_domain)
+        if cached and cached[0] > now:
+            return cached[1]
     conn = get_conn()
     try:
         row = db_exec(
@@ -2134,34 +2164,62 @@ def _resolve_college_id_for_domain(domain: str, fallback_domains: tuple = ()) ->
         ).fetchone()
         if row:
             college_id = str(row["college_id"]).upper()
-            if normalized_domain:
-                with _TENANT_CACHE_LOCK:
-                    _TENANT_DOMAIN_CACHE[normalized_domain] = (now + TENANT_CACHE_TTL, college_id)
-            return college_id
-        if normalized_domain in fallback_domains:
             with _TENANT_CACHE_LOCK:
-                _TENANT_DOMAIN_CACHE[normalized_domain] = (now + TENANT_CACHE_TTL, "SVNIT")
-            return "SVNIT"
+                _TENANT_DOMAIN_CACHE[normalized_domain] = (now + TENANT_CACHE_TTL, college_id)
+            return college_id
     finally:
         conn.close()
+    return None
+
+
+def _resolve_college_id_for_domain(domain: str, fallback_domains: tuple = ()) -> str:
+    normalized_domain = _normalize_tenant_host(domain)
+    if _is_infrastructure_tenant_host(normalized_domain):
+        normalized_domain = "svnitcampus.in"
+    college_id = _lookup_college_id_for_domain(normalized_domain)
+    if college_id:
+        return college_id
+    if normalized_domain in fallback_domains:
+        now = time.time()
+        with _TENANT_CACHE_LOCK:
+            _TENANT_DOMAIN_CACHE[normalized_domain] = (now + TENANT_CACHE_TTL, "SVNIT")
+        return "SVNIT"
     raise HTTPException(status_code=404, detail="This college domain is not configured.")
 
 
 def resolve_tenant_id(request: Request) -> str:
-    origin = request.headers.get("origin", "").strip()
-    origin_host = (urlparse(origin).hostname or "").lower() if origin else ""
-    request_host = (request.url.hostname or "").lower()
-    candidate_host = origin_host or request_host
-    if candidate_host in {"localhost", "127.0.0.1", "::1"}:
-        selected_domain = request.headers.get("x-campus-domain", "").strip().lower().rstrip(".")
-        if selected_domain:
-            return _resolve_college_id_for_domain(selected_domain)
-        return "SVNIT"
-
-    return _resolve_college_id_for_domain(
-        candidate_host,
-        fallback_domains=("api.svnitcampus.in", "hms-enterprise-mqvx.onrender.com"),
+    fallback_domains = ("svnitcampus.in", "api.svnitcampus.in", "hms-enterprise-mqvx.onrender.com")
+    x_campus_domain = _normalize_tenant_host(request.headers.get("x-campus-domain", ""))
+    x_forwarded_host = _normalize_tenant_host(
+        request.headers.get("x-forwarded-host", "").split(",")[0]
     )
+    origin = request.headers.get("origin", "").strip()
+    origin_host = _normalize_tenant_host(urlparse(origin).hostname or "") if origin else ""
+    referer = request.headers.get("referer", "").strip()
+    referer_host = _normalize_tenant_host(urlparse(referer).hostname or "") if referer else ""
+    host_header = _normalize_tenant_host(
+        request.headers.get("host", "") or (request.url.hostname or "")
+    )
+
+    if origin_host and not _is_infrastructure_tenant_host(origin_host):
+        registered_origin_college = _lookup_college_id_for_domain(origin_host)
+        if registered_origin_college:
+            return registered_origin_college
+
+    if x_campus_domain:
+        return _resolve_college_id_for_domain(x_campus_domain, fallback_domains=fallback_domains)
+
+    candidates = [
+        host
+        for host in (x_forwarded_host, origin_host, referer_host, host_header)
+        if host
+    ]
+    for candidate in candidates:
+        if not _is_infrastructure_tenant_host(candidate):
+            return _resolve_college_id_for_domain(candidate, fallback_domains=fallback_domains)
+    for candidate in candidates:
+        return _resolve_college_id_for_domain(candidate, fallback_domains=fallback_domains)
+    return _resolve_college_id_for_domain("svnitcampus.in", fallback_domains=fallback_domains)
 
 
 class PasswordLoginReq(BaseModel):

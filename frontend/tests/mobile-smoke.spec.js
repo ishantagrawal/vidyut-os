@@ -411,6 +411,7 @@ test('Bind this device modal surfaces real camera errors and mounts video previe
 test('Multi-route API failover caches working worker route and shows Switch Route & Retry on failure', async ({ page }) => {
   await page.addInitScript(() => {
     window.__routeAttempts = [];
+    window.__capturedCampusDomains = [];
     window.__failAllRoutes = false;
 
     const json = (data, status = 200) => new Response(JSON.stringify(data), {
@@ -418,13 +419,15 @@ test('Multi-route API failover caches working worker route and shows Switch Rout
       headers: { 'content-type': 'application/json' },
     });
 
-    window.fetch = async (input) => {
+    window.fetch = async (input, init = {}) => {
       const requestUrl = typeof input === 'string' ? input : input.url;
       const url = new URL(requestUrl, window.location.href);
       if (!url.pathname.startsWith('/api/')) {
         return json({});
       }
       window.__routeAttempts.push(requestUrl);
+      const headers = new Headers(init.headers || {});
+      window.__capturedCampusDomains.push(headers.get('X-Campus-Domain'));
 
       if (window.__failAllRoutes) {
         throw new TypeError('Failed to fetch');
@@ -434,7 +437,7 @@ test('Multi-route API failover caches working worker route and shows Switch Rout
         throw new TypeError('Failed to fetch');
       }
 
-      if (url.hostname === 'vidyut-api-proxy.workers.dev') {
+      if (url.hostname === 'edge-api.svnitcampus.in') {
         if (url.pathname === '/api/tenant') {
           return json({
             college_name: 'Worker Fallback College',
@@ -454,12 +457,16 @@ test('Multi-route API failover caches working worker route and shows Switch Rout
   await expect(page.getByText('Worker Fallback College').first()).toBeVisible();
 
   const cachedRoute = await page.evaluate(() => JSON.parse(localStorage.getItem('vidyut_working_api_route_v1') || 'null'));
-  expect(cachedRoute?.baseUrl).toBe('https://vidyut-api-proxy.workers.dev/api');
+  expect(cachedRoute?.baseUrl).toBe('https://edge-api.svnitcampus.in/api');
+
+  const campusDomains = await page.evaluate(() => window.__capturedCampusDomains);
+  expect(campusDomains.length).toBeGreaterThan(0);
+  expect(campusDomains.every((domain) => domain === 'svnitcampus.in')).toBe(true);
 
   const attempts = await page.evaluate(() => window.__routeAttempts);
   expect(attempts.some((u) => u.startsWith('/api/tenant'))).toBe(true);
   expect(attempts.some((u) => u.startsWith('https://api.svnitcampus.in/api/tenant'))).toBe(true);
-  expect(attempts.some((u) => u.startsWith('https://vidyut-api-proxy.workers.dev/api/tenant'))).toBe(true);
+  expect(attempts.some((u) => u.startsWith('https://edge-api.svnitcampus.in/api/tenant'))).toBe(true);
 
   await page.evaluate(() => {
     window.__failAllRoutes = true;
@@ -471,7 +478,7 @@ test('Multi-route API failover caches working worker route and shows Switch Rout
   const alertBanner = page.locator('[role="alert"]');
   await expect(alertBanner).toBeVisible();
   await expect(alertBanner).toContainText('Network / Route Unreachable');
-  await expect(alertBanner).toContainText('Cloudflare Worker proxy');
+  await expect(alertBanner).toContainText('edge-api.svnitcampus.in');
   const switchButton = page.getByRole('button', { name: 'Switch Route & Retry' });
   await expect(switchButton).toBeVisible();
 

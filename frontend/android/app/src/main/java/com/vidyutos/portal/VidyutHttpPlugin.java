@@ -35,13 +35,15 @@ import okhttp3.dnsoverhttps.DnsOverHttps;
 import okhttp3.internal.http.HttpMethod;
 
 /**
- * Native HTTP bridge backed by OkHttp + Cloudflare DNS-over-HTTPS (1.1.1.1)
- * with IPv4-first address sorting so Indian carrier DNS / broken IPv6 NAT64
- * cannot stall API requests inside Android WebView.
+ * Native HTTP bridge backed by OkHttp with fast-timeout Google DoH (8.8.8.8),
+ * Cloudflare DoH (1.1.1.1) fallback, immediate system DNS fallback, and IPv4-first
+ * address sorting so carrier DNS / broken IPv6 NAT64 / blocked 1.1.1.1 never stall requests.
  */
 @CapacitorPlugin(name = "VidyutHttp")
 public class VidyutHttpPlugin extends Plugin {
-    private static final String DOH_URL = "https://1.1.1.1/dns-query";
+    private static final String GOOGLE_DOH_URL = "https://dns.google/dns-query";
+    private static final String CLOUDFLARE_DOH_URL = "https://1.1.1.1/dns-query";
+    private static final long DOH_TIMEOUT_MS = 1500L;
     private static final int DEFAULT_TIMEOUT_MS = 10000;
     private static final ExecutorService EXECUTOR = Executors.newCachedThreadPool();
     private static volatile OkHttpClient sharedClient;
@@ -62,6 +64,21 @@ public class VidyutHttpPlugin extends Plugin {
         return ordered;
     }
 
+    private static List<InetAddress> tryDohLookup(DnsOverHttps resolver, String hostname) {
+        if (resolver == null) {
+            return null;
+        }
+        try {
+            List<InetAddress> resolved = resolver.lookup(hostname);
+            if (resolved != null && !resolved.isEmpty()) {
+                return resolved;
+            }
+        } catch (UnknownHostException ignored) {
+            // Fall through to next resolver on DoH timeout or failure.
+        }
+        return null;
+    }
+
     private static OkHttpClient getSharedClient() {
         OkHttpClient existing = sharedClient;
         if (existing != null) {
@@ -71,43 +88,60 @@ public class VidyutHttpPlugin extends Plugin {
             if (sharedClient != null) {
                 return sharedClient;
             }
-            OkHttpClient bootstrapClient = new OkHttpClient.Builder()
+            OkHttpClient dohBootstrapClient = new OkHttpClient.Builder()
+                    .connectTimeout(DOH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .readTimeout(DOH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .writeTimeout(DOH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .callTimeout(DOH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .build();
+
+            DnsOverHttps googleDohTemp = null;
+            DnsOverHttps cloudflareDohTemp = null;
+            try {
+                googleDohTemp = new DnsOverHttps.Builder()
+                        .client(dohBootstrapClient)
+                        .url(HttpUrl.get(GOOGLE_DOH_URL))
+                        .bootstrapDnsHosts(
+                                InetAddress.getByName("8.8.8.8"),
+                                InetAddress.getByName("8.8.4.4")
+                        )
+                        .build();
+            } catch (Exception ignored) {
+                googleDohTemp = null;
+            }
+            try {
+                cloudflareDohTemp = new DnsOverHttps.Builder()
+                        .client(dohBootstrapClient)
+                        .url(HttpUrl.get(CLOUDFLARE_DOH_URL))
+                        .bootstrapDnsHosts(
+                                InetAddress.getByName("1.1.1.1"),
+                                InetAddress.getByName("1.0.0.1")
+                        )
+                        .build();
+            } catch (Exception ignored) {
+                cloudflareDohTemp = null;
+            }
+
+            final DnsOverHttps googleDoh = googleDohTemp;
+            final DnsOverHttps cloudflareDoh = cloudflareDohTemp;
+
+            Dns customDns = hostname -> {
+                List<InetAddress> resolved = tryDohLookup(googleDoh, hostname);
+                if (resolved == null) {
+                    resolved = tryDohLookup(cloudflareDoh, hostname);
+                }
+                if (resolved == null || resolved.isEmpty()) {
+                    resolved = Dns.SYSTEM.lookup(hostname);
+                }
+                return sortIpv4First(resolved);
+            };
+
+            sharedClient = new OkHttpClient.Builder()
+                    .dns(customDns)
                     .connectTimeout(4, TimeUnit.SECONDS)
                     .readTimeout(10, TimeUnit.SECONDS)
                     .writeTimeout(10, TimeUnit.SECONDS)
                     .callTimeout(15, TimeUnit.SECONDS)
-                    .build();
-
-            Dns customDns;
-            try {
-                DnsOverHttps dohDns = new DnsOverHttps.Builder()
-                        .client(bootstrapClient)
-                        .url(HttpUrl.get(DOH_URL))
-                        .bootstrapDnsHosts(
-                                InetAddress.getByName("1.1.1.1"),
-                                InetAddress.getByName("1.0.0.1"),
-                                InetAddress.getByName("8.8.8.8")
-                        )
-                        .build();
-
-                customDns = hostname -> {
-                    List<InetAddress> resolved = null;
-                    try {
-                        resolved = dohDns.lookup(hostname);
-                    } catch (UnknownHostException ignored) {
-                        // Fall back to system resolver when DoH cannot resolve (e.g. local/captive host).
-                    }
-                    if (resolved == null || resolved.isEmpty()) {
-                        resolved = Dns.SYSTEM.lookup(hostname);
-                    }
-                    return sortIpv4First(resolved);
-                };
-            } catch (Exception ignored) {
-                customDns = hostname -> sortIpv4First(Dns.SYSTEM.lookup(hostname));
-            }
-
-            sharedClient = bootstrapClient.newBuilder()
-                    .dns(customDns)
                     .retryOnConnectionFailure(true)
                     .build();
             return sharedClient;

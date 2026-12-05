@@ -29,6 +29,9 @@ export async function onRequest(context) {
     headers.set(key, value);
   }
   headers.set('Host', upstreamUrl.host);
+  if (!headers.get('X-Campus-Domain')) {
+    headers.set('X-Campus-Domain', 'svnitcampus.in');
+  }
   const clientIp = request.headers.get('CF-Connecting-IP');
   if (clientIp) {
     const existing = headers.get('X-Forwarded-For');

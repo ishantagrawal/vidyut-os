@@ -21,17 +21,26 @@ function originOf(url) {
   }
 }
 
+const DEFAULT_CAMPUS_DOMAIN = stripTrailingSlashes(
+  import.meta.env.VITE_CAMPUS_DOMAIN || 'svnitcampus.in',
+)
+  .toLowerCase()
+  .replace(/^www\./, '') || 'svnitcampus.in';
+
 export const PRIMARY_API_URL = stripTrailingSlashes(
   import.meta.env.VITE_API_URL || 'https://api.svnitcampus.in',
 ).replace(/\/api$/, '');
 export const WORKER_API_URL = normalizeApiBase(
-  import.meta.env.VITE_API_WORKER_URL || 'https://vidyut-api-proxy.workers.dev/api',
+  import.meta.env.VITE_API_WORKER_URL || 'https://edge-api.svnitcampus.in/api',
+);
+export const SECONDARY_WORKER_API_URL = normalizeApiBase(
+  import.meta.env.VITE_API_SECONDARY_WORKER_URL || 'https://vidyut-api-proxy.svnitcampus.workers.dev/api',
 );
 export const DIRECT_API_URL = normalizeApiBase(
   import.meta.env.VITE_API_DIRECT_URL || 'https://direct-api.svnitcampus.in/api',
 );
 export const FALLBACK_API_URL = stripTrailingSlashes(DIRECT_API_URL).replace(/\/api$/, '')
-  || 'https://vidyut-api-f4fwggave3epbgan.indiasouthcentral-01.azurewebsites.net';
+  || 'https://vidyut-api-f4fwgqave3epbgan.indiasouthcentral-01.azurewebsites.net';
 export const API_URL = PRIMARY_API_URL;
 
 const ROUTE_TIMEOUT_MS = 4000;
@@ -44,9 +53,12 @@ const ALLOWED_API_ORIGINS = new Set(
     typeof window !== 'undefined' ? window.location.origin : '',
     originOf(PRIMARY_API_URL),
     originOf(WORKER_API_URL),
+    originOf(SECONDARY_WORKER_API_URL),
     originOf(DIRECT_API_URL),
     originOf(FALLBACK_API_URL),
     'https://api.svnitcampus.in',
+    'https://edge-api.svnitcampus.in',
+    'https://vidyut-api-proxy.svnitcampus.workers.dev',
     'https://vidyut-api-proxy.workers.dev',
     'https://direct-api.svnitcampus.in',
     'https://vidyut-api-f4fwggave3epbgan.indiasouthcentral-01.azurewebsites.net',
@@ -57,6 +69,45 @@ const ALLOWED_API_ORIGINS = new Set(
 
 let lastNetworkFailure = null;
 let lastSuccessfulRoute = null;
+
+function isInfrastructureHostname(hostname) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+  return (
+    !host
+    || host === 'localhost'
+    || host === '127.0.0.1'
+    || host === '::1'
+    || host.endsWith('.vercel.app')
+    || host.endsWith('.pages.dev')
+    || host.endsWith('.workers.dev')
+    || host.endsWith('.azurewebsites.net')
+  );
+}
+
+export function resolveCampusDomain() {
+  try {
+    const stored = String(localStorage.getItem('vidyut_tenant_domain') || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^www\./, '')
+      .replace(/\.+$/, '');
+    if (stored && !isInfrastructureHostname(stored)) {
+      return stored;
+    }
+  } catch {
+    // ignore storage failures
+  }
+  if (Capacitor.isNativePlatform?.()) {
+    return DEFAULT_CAMPUS_DOMAIN;
+  }
+  const hostname = typeof window !== 'undefined'
+    ? String(window.location.hostname || '').trim().toLowerCase().replace(/^www\./, '').replace(/\.+$/, '')
+    : '';
+  if (!hostname || isInfrastructureHostname(hostname)) {
+    return DEFAULT_CAMPUS_DOMAIN;
+  }
+  return hostname;
+}
 
 export function getApiRoutes() {
   const isNative = Boolean(Capacitor.isNativePlatform?.());
@@ -76,8 +127,13 @@ export function getApiRoutes() {
     },
     {
       id: 'worker',
-      label: 'Cloudflare Worker proxy',
+      label: 'Cloudflare Worker (edge-api.svnitcampus.in)',
       baseUrl: WORKER_API_URL,
+    },
+    {
+      id: 'worker-secondary',
+      label: 'Secondary Worker (workers.dev)',
+      baseUrl: SECONDARY_WORKER_API_URL,
     },
     {
       id: 'direct',
@@ -421,7 +477,7 @@ function buildRouteFailureError(attempts, lastError) {
 
 export async function apiFetch(input, init = {}) {
   const baseHeaders = new Headers(init.headers || {});
-  const tenantDomain = localStorage.getItem('vidyut_tenant_domain');
+  const tenantDomain = resolveCampusDomain();
   const credential = localStorage.getItem('vidyut_session_token')
     || sessionStorage.getItem('vidyut_session_token');
   const rawUrl = typeof input === 'string' ? input : input.url;

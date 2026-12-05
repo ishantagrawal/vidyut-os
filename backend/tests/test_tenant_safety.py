@@ -1322,6 +1322,35 @@ class TenantSafetyTests(unittest.TestCase):
 
         self.assertEqual(main.resolve_tenant_id(request), "TESTCOLLEGE")
 
+    def test_proxy_and_infrastructure_hosts_and_prefixes_resolve_tenant(self):
+        # X-Campus-Domain takes precedence over proxy hosts and strips subdomain prefixes
+        self.assertEqual(
+            main.resolve_tenant_id(
+                build_request([
+                    (b"host", b"vidyut-api-f4fwgqave3epbgan.indiasouthcentral-01.azurewebsites.net"),
+                    (b"origin", b"https://vidyut-os.vercel.app"),
+                    (b"x-campus-domain", b"www.portal.example.edu"),
+                ])
+            ),
+            "TESTCOLLEGE",
+        )
+        # Same-origin Vercel rewrite / Azure / Cloudflare Workers / Pages hostnames map to svnitcampus.in -> SVNIT
+        for headers in (
+            [
+                (b"host", b"vidyut-api-f4fwgqave3epbgan.indiasouthcentral-01.azurewebsites.net"),
+                (b"x-forwarded-host", b"svnitcampus.in"),
+                (b"origin", b"https://svnitcampus.in"),
+            ],
+            [(b"host", b"vidyut-api-f4fwgqave3epbgan.indiasouthcentral-01.azurewebsites.net")],
+            [(b"host", b"preview-123.vidyut-os.vercel.app")],
+            [(b"host", b"vidyut-os.pages.dev")],
+            [(b"host", b"vidyut-api-proxy.svnitcampus.workers.dev")],
+            [(b"host", b"edge-api.svnitcampus.in")],
+            [(b"host", b"direct-api.svnitcampus.in")],
+            [(b"referer", b"https://www.svnitcampus.in/app")],
+        ):
+            self.assertEqual(main.resolve_tenant_id(build_request(headers)), "SVNIT", msg=f"Failed for {headers}")
+
     def test_unassigned_warden_cannot_use_bootstrap_to_read_all_hostels(self):
         context_token = main.ACTIVE_COLLEGE_ID.set("TESTCOLLEGE")
         try:
