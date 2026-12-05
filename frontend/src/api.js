@@ -44,7 +44,7 @@ export const FALLBACK_API_URL = stripTrailingSlashes(DIRECT_API_URL).replace(/\/
 export const API_URL = PRIMARY_API_URL;
 
 const ROUTE_TIMEOUT_MS = 4000;
-const FINAL_ROUTE_TIMEOUT_MS = 15000;
+const FINAL_ROUTE_TIMEOUT_MS = 30000;
 const ROUTE_CACHE_STORAGE_KEY = 'vidyut_working_api_route_v1';
 const ROUTE_CACHE_TTL_MS = 10 * 60 * 1000;
 

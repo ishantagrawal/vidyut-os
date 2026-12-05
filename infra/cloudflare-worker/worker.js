@@ -81,4 +81,22 @@ export default {
       );
     }
   },
+
+  async scheduled(event, env, ctx) {
+    const upstreamOrigin = (env?.UPSTREAM_ORIGIN || DEFAULT_UPSTREAM_ORIGIN).replace(/\/+$/, '');
+    const warmUrl = `${upstreamOrigin}/api/hostels`;
+    ctx.waitUntil(
+      fetch(warmUrl, {
+        method: 'GET',
+        headers: {
+          'X-Campus-Domain': 'svnitcampus.in',
+          'User-Agent': 'vidyut-keep-warm-cron/1.0',
+        },
+      })
+        .then(async (response) => {
+          await response.body?.cancel?.();
+        })
+        .catch(() => {}),
+    );
+  },
 };
