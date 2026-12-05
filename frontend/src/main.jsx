@@ -5,6 +5,16 @@ import './index.css'
 import './design-tokens.css'
 import App from './App.jsx'
 
+if (
+  typeof window !== 'undefined'
+  && 'serviceWorker' in navigator
+  && !window.Capacitor?.isNativePlatform?.()
+) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  });
+}
+
 createRoot(document.getElementById('root')).render(
   <StrictMode>
     <BrowserRouter>

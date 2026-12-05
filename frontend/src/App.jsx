@@ -1,8 +1,9 @@
 import React, { Suspense, lazy, useState, useEffect, useCallback } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
-import { apiFetch, API_URL } from './api';
+import { apiFetch, API_URL, getRouteDiagnostics, switchToNextApiRoute } from './api';
 import { getCached, setCached } from './cache';
 import BrandLoadingScreen from './components/BrandLoadingScreen';
+import NetworkErrorBanner from './components/NetworkErrorBanner';
 import { CapacitorUpdater } from '@capgo/capacitor-updater';
 import { Capacitor } from '@capacitor/core';
 import { Preferences } from '@capacitor/preferences';
@@ -158,6 +159,8 @@ function AuthenticatedApp() {
 
   const [deferredPrompt, setDeferredPrompt] = useState(null);
   const [showInstallHelp, setShowInstallHelp] = useState(false);
+  const [networkFailure, setNetworkFailure] = useState(() => getRouteDiagnostics().lastFailure);
+  const [routeSwitching, setRouteSwitching] = useState(false);
   const overlayBackHandlerRef = React.useRef(() => false);
   overlayBackHandlerRef.current = () => {
     if (showInstallHelp) {
@@ -294,13 +297,64 @@ function AuthenticatedApp() {
       if (!document.hidden) loadTenantConfig();
     }, 30_000);
     window.addEventListener('focus', loadTenantConfig);
+    window.addEventListener('vidyut-route-retry', loadTenantConfig);
     return () => {
       active = false;
       window.clearInterval(refreshInterval);
       window.removeEventListener('focus', loadTenantConfig);
+      window.removeEventListener('vidyut-route-retry', loadTenantConfig);
       activeController?.abort();
     };
   }, [isNativeApp]);
+
+  useEffect(() => {
+    const handleNetworkError = (event) => {
+      setNetworkFailure(event?.detail || getRouteDiagnostics().lastFailure);
+    };
+    const handleNetworkRecovered = () => {
+      setNetworkFailure(null);
+      setLoginError((current) => (
+        current && /Could not reach Vidyut servers|Failed routes|timed out|offline|Campus Wi-Fi/i.test(current)
+          ? null
+          : current
+      ));
+    };
+    window.addEventListener('vidyut-network-error', handleNetworkError);
+    window.addEventListener('vidyut-network-recovered', handleNetworkRecovered);
+    return () => {
+      window.removeEventListener('vidyut-network-error', handleNetworkError);
+      window.removeEventListener('vidyut-network-recovered', handleNetworkRecovered);
+    };
+  }, []);
+
+  const handleSwitchRouteAndRetry = useCallback(async () => {
+    if (routeSwitching) return;
+    setRouteSwitching(true);
+    try {
+      switchToNextApiRoute();
+      window.dispatchEvent(new Event('vidyut-route-retry'));
+      const selectedDomain = localStorage.getItem(TENANT_DOMAIN_STORAGE_KEY)
+        || (isNativeApp ? DEFAULT_CAMPUS_DOMAIN : '');
+      const headers = selectedDomain ? { 'X-Campus-Domain': selectedDomain } : undefined;
+      const response = await apiFetch(`${API_URL}/api/tenant`, { headers });
+      if (response.ok) {
+        const tenantConfig = await response.json().catch(() => null);
+        if (tenantConfig) {
+          setTenant(tenantConfig);
+          if (isNativeApp && selectedDomain) setTenantDomainConnected(true);
+        }
+        setNetworkFailure(null);
+        setLoginError(null);
+      }
+    } catch (error) {
+      setNetworkFailure(getRouteDiagnostics().lastFailure || {
+        message: extractErrorMessage(error, 'Route retry failed.'),
+        failedRoutes: error?.failedRoutes || [],
+      });
+    } finally {
+      setRouteSwitching(false);
+    }
+  }, [isNativeApp, routeSwitching]);
 
   const handleStaffLogin = async (event) => {
     event.preventDefault();
@@ -480,7 +534,14 @@ function AuthenticatedApp() {
             setProfileDraft(profileDraftFromUser(data.user));
             setUser(data.user);
           })
-          .catch(() => {
+          .catch((error) => {
+            if (
+              error?.code === 'NETWORK_BLOCKED'
+              || error?.code === 'TIMEOUT'
+              || error?.code === 'CAPTIVE_PORTAL'
+            ) {
+              return;
+            }
             localStorage.removeItem('vidyut_session_token');
             localStorage.removeItem('vidyut_google_credential');
             localStorage.removeItem('vidyut_user');
@@ -871,7 +932,13 @@ function AuthenticatedApp() {
               </form>
             )}
 
-            {loginError && <div className="ptm-alert-error" role="alert">{loginError}</div>}
+            <NetworkErrorBanner
+              failure={networkFailure}
+              onSwitchRouteAndRetry={handleSwitchRouteAndRetry}
+              switching={routeSwitching}
+              onDismiss={() => setNetworkFailure(null)}
+            />
+            {loginError && !networkFailure && <div className="ptm-alert-error" role="alert">{loginError}</div>}
             {loginNotice && <div className="ptm-alert-success" role="status">{loginNotice}</div>}
 
             {forgotPassword ? (
@@ -1022,6 +1089,12 @@ function AuthenticatedApp() {
           </header>
 
           <main className={`ptm-main-container${user.role === 'Student' ? ' ptm-main-container--student' : ''}`}>
+            <NetworkErrorBanner
+              failure={networkFailure}
+              onSwitchRouteAndRetry={handleSwitchRouteAndRetry}
+              switching={routeSwitching}
+              onDismiss={() => setNetworkFailure(null)}
+            />
             {user.role === 'Student' && !studentProfileIncomplete && (
               <StudentEnrollmentWindowPrompt apiUrl={API_URL} modules={modules} />
             )}

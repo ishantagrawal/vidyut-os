@@ -1,41 +1,183 @@
 import { extractErrorMessage } from './utils/errorParser.ts';
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 
-export const PRIMARY_API_URL = import.meta.env.VITE_API_URL || 'https://api.svnitcampus.in';
-export const FALLBACK_API_URL = 'https://vidyut-api-f4fwggave3epbgan.indiasouthcentral-01.azurewebsites.net';
-export const API_URL = PRIMARY_API_URL;
-const DEFAULT_REQUEST_TIMEOUT_MS = 10000;
-const FALLBACK_STICKY_MS = 5 * 60 * 1000;
+const VidyutHttp = registerPlugin('VidyutHttp');
 
-const ALLOWED_API_ORIGINS = new Set([
-  new URL(PRIMARY_API_URL, window.location.origin).origin,
-  new URL(FALLBACK_API_URL, window.location.origin).origin,
-  'https://api.svnitcampus.in',
-  'https://vidyut-api-f4fwggave3epbgan.indiasouthcentral-01.azurewebsites.net',
-  'https://hms-enterprise-mqvx.onrender.com',
-]);
-
-let fallbackPreferredUntil = 0;
-
-export function getActiveApiBaseUrl() {
-  if (
-    Date.now() < fallbackPreferredUntil
-    && PRIMARY_API_URL !== FALLBACK_API_URL
-  ) {
-    return FALLBACK_API_URL;
-  }
-  return PRIMARY_API_URL;
+function stripTrailingSlashes(value) {
+  return String(value || '').trim().replace(/\/+$/, '');
 }
 
-function rewriteToFallbackUrl(requestUrl) {
-  if (!requestUrl || PRIMARY_API_URL === FALLBACK_API_URL) return null;
-  if (requestUrl.startsWith(PRIMARY_API_URL)) {
-    return FALLBACK_API_URL + requestUrl.slice(PRIMARY_API_URL.length);
+function normalizeApiBase(value) {
+  const cleaned = stripTrailingSlashes(value);
+  if (!cleaned) return '';
+  return cleaned.endsWith('/api') ? cleaned : `${cleaned}/api`;
+}
+
+function originOf(url) {
+  try {
+    return new URL(url, window.location.origin).origin;
+  } catch {
+    return '';
   }
-  if (requestUrl.startsWith('/')) {
-    return FALLBACK_API_URL + requestUrl;
+}
+
+export const PRIMARY_API_URL = stripTrailingSlashes(
+  import.meta.env.VITE_API_URL || 'https://api.svnitcampus.in',
+).replace(/\/api$/, '');
+export const WORKER_API_URL = normalizeApiBase(
+  import.meta.env.VITE_API_WORKER_URL || 'https://vidyut-api-proxy.workers.dev/api',
+);
+export const DIRECT_API_URL = normalizeApiBase(
+  import.meta.env.VITE_API_DIRECT_URL || 'https://direct-api.svnitcampus.in/api',
+);
+export const FALLBACK_API_URL = stripTrailingSlashes(DIRECT_API_URL).replace(/\/api$/, '')
+  || 'https://vidyut-api-f4fwggave3epbgan.indiasouthcentral-01.azurewebsites.net';
+export const API_URL = PRIMARY_API_URL;
+
+const ROUTE_TIMEOUT_MS = 4000;
+const FINAL_ROUTE_TIMEOUT_MS = 15000;
+const ROUTE_CACHE_STORAGE_KEY = 'vidyut_working_api_route_v1';
+const ROUTE_CACHE_TTL_MS = 10 * 60 * 1000;
+
+const ALLOWED_API_ORIGINS = new Set(
+  [
+    typeof window !== 'undefined' ? window.location.origin : '',
+    originOf(PRIMARY_API_URL),
+    originOf(WORKER_API_URL),
+    originOf(DIRECT_API_URL),
+    originOf(FALLBACK_API_URL),
+    'https://api.svnitcampus.in',
+    'https://vidyut-api-proxy.workers.dev',
+    'https://direct-api.svnitcampus.in',
+    'https://vidyut-api-f4fwggave3epbgan.indiasouthcentral-01.azurewebsites.net',
+    'https://vidyut-api.azurewebsites.net',
+    'https://hms-enterprise-mqvx.onrender.com',
+  ].filter(Boolean),
+);
+
+let lastNetworkFailure = null;
+let lastSuccessfulRoute = null;
+
+export function getApiRoutes() {
+  const isNative = Boolean(Capacitor.isNativePlatform?.());
+  const routes = [];
+  if (!isNative) {
+    routes.push({
+      id: 'same-origin',
+      label: 'Same-origin /api',
+      baseUrl: '/api',
+    });
+  }
+  const candidates = [
+    {
+      id: 'primary',
+      label: 'Primary (api.svnitcampus.in)',
+      baseUrl: normalizeApiBase(PRIMARY_API_URL),
+    },
+    {
+      id: 'worker',
+      label: 'Cloudflare Worker proxy',
+      baseUrl: WORKER_API_URL,
+    },
+    {
+      id: 'direct',
+      label: 'Direct Azure fallback',
+      baseUrl: DIRECT_API_URL,
+    },
+  ];
+  const seen = new Set(routes.map((route) => route.baseUrl));
+  for (const candidate of candidates) {
+    if (candidate.baseUrl && !seen.has(candidate.baseUrl)) {
+      seen.add(candidate.baseUrl);
+      routes.push(candidate);
+    }
+  }
+  return routes;
+}
+
+function readCachedRouteBase() {
+  try {
+    const raw = localStorage.getItem(ROUTE_CACHE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      parsed
+      && typeof parsed.baseUrl === 'string'
+      && Number(parsed.expiresAt) > Date.now()
+    ) {
+      return parsed.baseUrl;
+    }
+    localStorage.removeItem(ROUTE_CACHE_STORAGE_KEY);
+  } catch {
+    // ignore storage failures
   }
   return null;
+}
+
+function writeCachedRouteBase(baseUrl) {
+  try {
+    localStorage.setItem(
+      ROUTE_CACHE_STORAGE_KEY,
+      JSON.stringify({
+        baseUrl,
+        expiresAt: Date.now() + ROUTE_CACHE_TTL_MS,
+      }),
+    );
+  } catch {
+    // ignore storage failures
+  }
+}
+
+export function clearCachedApiRoute() {
+  try {
+    localStorage.removeItem(ROUTE_CACHE_STORAGE_KEY);
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function getOrderedApiRoutes() {
+  const routes = getApiRoutes();
+  const cachedBase = readCachedRouteBase();
+  if (!cachedBase) return routes;
+  const cachedRoute = routes.find((route) => route.baseUrl === cachedBase);
+  if (!cachedRoute) return routes;
+  return [cachedRoute, ...routes.filter((route) => route.baseUrl !== cachedBase)];
+}
+
+export function getActiveApiBaseUrl() {
+  const ordered = getOrderedApiRoutes();
+  return ordered[0]?.baseUrl || normalizeApiBase(PRIMARY_API_URL);
+}
+
+export function switchToNextApiRoute() {
+  const routes = getApiRoutes();
+  if (routes.length === 0) return null;
+  const currentBase = readCachedRouteBase() || lastSuccessfulRoute?.baseUrl || routes[0].baseUrl;
+  const currentIndex = routes.findIndex((route) => route.baseUrl === currentBase);
+  const nextRoute = routes[(currentIndex + 1) % routes.length];
+  writeCachedRouteBase(nextRoute.baseUrl);
+  return nextRoute;
+}
+
+export function getRouteDiagnostics() {
+  return {
+    activeRoute: getOrderedApiRoutes()[0] || null,
+    routes: getApiRoutes(),
+    lastSuccess: lastSuccessfulRoute,
+    lastFailure: lastNetworkFailure,
+  };
+}
+
+function buildRouteUrl(rawUrl, routeBaseUrl) {
+  if (!rawUrl) return null;
+  const parsed = new URL(rawUrl, window.location.origin);
+  const pathname = parsed.pathname || '';
+  if (pathname !== '/api' && !pathname.startsWith('/api/')) {
+    return null;
+  }
+  const suffix = pathname.slice(4) + (parsed.search || '');
+  return `${stripTrailingSlashes(routeBaseUrl)}${suffix}`;
 }
 
 function createCombinedSignal(callerSignal, timeoutMs) {
@@ -72,11 +214,12 @@ function createCombinedSignal(callerSignal, timeoutMs) {
   };
 }
 
-function isCaptivePortalResponse(response, expectedOrigin) {
+function isCaptivePortalResponse(response, expectedOrigin, resolvedUrl = '') {
   if (response.type === 'opaqueredirect') return true;
-  if (response.url) {
+  const finalUrl = resolvedUrl || response.url;
+  if (finalUrl) {
     try {
-      const responseOrigin = new URL(response.url).origin;
+      const responseOrigin = new URL(finalUrl, window.location.origin).origin;
       if (responseOrigin !== expectedOrigin && !ALLOWED_API_ORIGINS.has(responseOrigin)) {
         return true;
       }
@@ -91,37 +234,163 @@ function isCaptivePortalResponse(response, expectedOrigin) {
   return false;
 }
 
-async function performSingleFetch(url, init, headers, timeoutMs) {
+function isUnhealthyProxyResponse(response, route) {
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('application/json')) {
+    return false;
+  }
+  if (route?.id === 'same-origin' && (response.status === 404 || response.status === 405)) {
+    return true;
+  }
+  return response.status === 502 || response.status === 503 || response.status === 504 || response.status >= 520;
+}
+
+function bytesToBase64(bytes) {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(base64) {
+  if (!base64) return new Uint8Array(0);
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
+}
+
+async function serializeNativeBody(url, init, headers) {
+  if (init.body == null) {
+    return { body: null, bodyEncoding: 'none' };
+  }
+  if (typeof init.body === 'string') {
+    return { body: init.body, bodyEncoding: 'utf8' };
+  }
+  const tempRequest = new Request(url, { method: init.method || 'POST', body: init.body });
+  const contentType = tempRequest.headers.get('content-type');
+  if (contentType && !headers.has('Content-Type')) {
+    headers.set('Content-Type', contentType);
+  }
+  const buffer = await tempRequest.arrayBuffer();
+  return {
+    body: bytesToBase64(new Uint8Array(buffer)),
+    bodyEncoding: 'base64',
+  };
+}
+
+function shouldUseNativeHttpBridge() {
+  return Boolean(
+    Capacitor.isNativePlatform?.()
+    && Capacitor.getPlatform?.() === 'android'
+    && Capacitor.isPluginAvailable?.('VidyutHttp'),
+  );
+}
+
+async function performNativeBridgeFetch(url, init, headers, timeoutMs, signal) {
+  if (signal.aborted) {
+    throw signal.reason || new DOMException('Request aborted.', 'AbortError');
+  }
+  const nativeHeaders = {};
+  headers.forEach((value, key) => {
+    nativeHeaders[key] = value;
+  });
+  const { body, bodyEncoding } = await serializeNativeBody(url, init, headers);
+  if (headers.has('Content-Type') && !nativeHeaders['Content-Type'] && !nativeHeaders['content-type']) {
+    nativeHeaders['Content-Type'] = headers.get('Content-Type');
+  }
+
+  const nativeCall = VidyutHttp.request({
+    url,
+    method: (init.method || 'GET').toUpperCase(),
+    headers: nativeHeaders,
+    body,
+    bodyEncoding,
+    timeoutMs,
+  });
+
+  let onAbort;
+  const abortPromise = new Promise((_, reject) => {
+    onAbort = () => {
+      reject(signal.reason || new DOMException('Request aborted.', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+
+  try {
+    const result = await Promise.race([nativeCall, abortPromise]);
+    const status = Number(result?.status || 0);
+    const responseBytes = base64ToBytes(result?.bodyBase64 || '');
+    const responseHeaders = new Headers(result?.headers || {});
+    const bodyArg = status === 204 || status === 304 || status === 205 ? null : responseBytes;
+    const response = new Response(bodyArg, {
+      status,
+      statusText: result?.statusText || '',
+      headers: responseHeaders,
+    });
+    return { response, resolvedUrl: result?.url || url };
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function performSingleFetch(url, init, headers, timeoutMs, route) {
   const expectedOrigin = new URL(url, window.location.origin).origin;
   const combo = createCombinedSignal(init.signal, timeoutMs);
   try {
-    const response = await fetch(url, { ...init, headers, signal: combo.signal });
-    if (isCaptivePortalResponse(response, expectedOrigin)) {
+    let response;
+    let resolvedUrl = '';
+    if (shouldUseNativeHttpBridge()) {
+      const nativeResult = await performNativeBridgeFetch(url, init, headers, timeoutMs, combo.signal);
+      response = nativeResult.response;
+      resolvedUrl = nativeResult.resolvedUrl;
+    } else {
+      response = await fetch(url, { ...init, headers, signal: combo.signal });
+    }
+    if (isCaptivePortalResponse(response, expectedOrigin, resolvedUrl)) {
       const err = new Error(
         'Captive portal login needed. Connect or sign in to your campus Wi-Fi in a browser and try again.',
       );
       err.code = 'CAPTIVE_PORTAL';
+      err.routeReason = 'Captive portal or HTML intercept';
+      throw err;
+    }
+    if (isUnhealthyProxyResponse(response, route)) {
+      const err = new Error(`Route ${route?.label || expectedOrigin} returned HTTP ${response.status}.`);
+      err.code = 'NETWORK_BLOCKED';
+      err.routeReason = `HTTP ${response.status}`;
       throw err;
     }
     return response;
   } catch (error) {
-    if (combo.didTimeOut() || error?.name === 'TimeoutError') {
-      const err = new Error('Request timed out. Your campus Wi-Fi may be slow or blocking the connection.');
+    if (combo.didTimeOut() || error?.name === 'TimeoutError' || error?.code === 'TIMEOUT') {
+      const seconds = Math.round(timeoutMs / 1000);
+      const err = new Error(`Timed out after ${seconds}s on ${route?.label || expectedOrigin}.`);
       err.code = 'TIMEOUT';
+      err.routeReason = `Timed out after ${seconds}s`;
       throw err;
     }
     if (error?.name === 'AbortError' && init.signal?.aborted) {
       throw error;
     }
-    if (error?.code === 'CAPTIVE_PORTAL') {
+    if (error?.code === 'CAPTIVE_PORTAL' || error?.code === 'NETWORK_BLOCKED') {
       throw error;
     }
+    const isDnsError = error?.code === 'DNS_ERROR'
+      || /dns|unknownhost|err_name_not_resolved/i.test(String(error?.message || ''));
     const err = new Error(
       typeof navigator !== 'undefined' && navigator.onLine === false
         ? 'You appear to be offline. Check your Wi-Fi or mobile data and try again.'
-        : 'Campus Wi-Fi blocked API access or the server is unreachable. Try switching to mobile data or reconnecting.',
+        : 'Campus Wi-Fi or mobile carrier blocked API access or the server is unreachable.',
     );
     err.code = 'NETWORK_BLOCKED';
+    err.routeReason = isDnsError
+      ? 'DNS resolution failed'
+      : (typeof navigator !== 'undefined' && navigator.onLine === false ? 'Device offline' : 'Network/connection error');
     err.cause = error;
     throw err;
   } finally {
@@ -129,57 +398,121 @@ async function performSingleFetch(url, init, headers, timeoutMs) {
   }
 }
 
+function buildRouteFailureError(attempts, lastError) {
+  const summary = attempts
+    .map((attempt) => `${attempt.label}: ${attempt.reason}`)
+    .join(' · ');
+  const primaryAttempt = attempts[0];
+  const baseMessage = lastError?.code === 'CAPTIVE_PORTAL'
+    ? lastError.message
+    : typeof navigator !== 'undefined' && navigator.onLine === false
+      ? 'You appear to be offline. Check your Wi-Fi or mobile data and try again.'
+      : 'Could not reach Vidyut servers across any route. Check your mobile data/Wi-Fi or switch route and retry.';
+  const finalError = new Error(
+    summary ? `${baseMessage} (Failed routes: ${summary})` : baseMessage,
+  );
+  finalError.code = lastError?.code || 'NETWORK_BLOCKED';
+  finalError.failedRoutes = attempts;
+  finalError.failedRoute = primaryAttempt ? `${primaryAttempt.label} (${primaryAttempt.baseUrl})` : '';
+  finalError.routeSummary = summary;
+  finalError.cause = lastError;
+  return finalError;
+}
+
 export async function apiFetch(input, init = {}) {
-  const headers = new Headers(init.headers || {});
+  const baseHeaders = new Headers(init.headers || {});
   const tenantDomain = localStorage.getItem('vidyut_tenant_domain');
   const credential = localStorage.getItem('vidyut_session_token')
     || sessionStorage.getItem('vidyut_session_token');
   const rawUrl = typeof input === 'string' ? input : input.url;
 
-  const preferFallback = Date.now() < fallbackPreferredUntil && !init.noFallback;
-  const primaryCandidate = preferFallback && typeof input === 'string'
-    ? (rewriteToFallbackUrl(rawUrl) || rawUrl)
-    : rawUrl;
-  const requestTarget = typeof input === 'string' ? primaryCandidate : input;
-  const targetOrigin = new URL(
-    typeof requestTarget === 'string' ? requestTarget : requestTarget.url,
-    window.location.origin,
-  ).origin;
-
-  if (tenantDomain && !headers.has('X-Campus-Domain')) {
-    headers.set('X-Campus-Domain', tenantDomain);
+  if (tenantDomain && !baseHeaders.has('X-Campus-Domain')) {
+    baseHeaders.set('X-Campus-Domain', tenantDomain);
   }
   if (Capacitor.getPlatform() === 'android') {
-    headers.set('X-Vidyut-App-Platform', 'android');
-  }
-  if (credential && ALLOWED_API_ORIGINS.has(targetOrigin) && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${credential}`);
+    baseHeaders.set('X-Vidyut-App-Platform', 'android');
   }
 
-  const timeoutMs = init.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-  let response;
-  let effectiveOrigin = targetOrigin;
-  try {
-    response = await performSingleFetch(requestTarget, init, headers, timeoutMs);
-  } catch (primaryError) {
-    if (init.signal?.aborted || init.noFallback || typeof input !== 'string') {
-      throw primaryError;
+  const orderedRoutes = getOrderedApiRoutes();
+  const canRoute = typeof input === 'string'
+    && !init.noFallback
+    && Boolean(buildRouteUrl(rawUrl, orderedRoutes[0]?.baseUrl || '/api'));
+
+  const attemptPlans = canRoute
+    ? orderedRoutes.map((route, index) => ({
+      route,
+      url: buildRouteUrl(rawUrl, route.baseUrl),
+      timeoutMs: index === orderedRoutes.length - 1
+        ? Math.max(FINAL_ROUTE_TIMEOUT_MS, init.timeoutMs || 0)
+        : ROUTE_TIMEOUT_MS,
+    }))
+    : [{
+      route: { id: 'direct-url', label: originOf(rawUrl) || 'Direct', baseUrl: originOf(rawUrl) },
+      url: typeof input === 'string' ? rawUrl : input.url,
+      timeoutMs: init.timeoutMs ?? FINAL_ROUTE_TIMEOUT_MS,
+    }];
+
+  let response = null;
+  let effectiveOrigin = window.location.origin;
+  let winningRoute = null;
+  const failedAttempts = [];
+  let lastError = null;
+
+  for (const plan of attemptPlans) {
+    if (init.signal?.aborted) {
+      throw init.signal.reason || new DOMException('Request aborted.', 'AbortError');
     }
-    const fallbackUrl = preferFallback
-      ? (rawUrl.startsWith(PRIMARY_API_URL) ? rawUrl : null)
-      : rewriteToFallbackUrl(rawUrl);
-    if (!fallbackUrl || fallbackUrl === primaryCandidate) {
-      throw primaryError;
+    const targetOrigin = originOf(plan.url) || window.location.origin;
+    const attemptHeaders = new Headers(baseHeaders);
+    if (credential && ALLOWED_API_ORIGINS.has(targetOrigin) && !attemptHeaders.has('Authorization')) {
+      attemptHeaders.set('Authorization', `Bearer ${credential}`);
     }
-    const fallbackOrigin = new URL(fallbackUrl, window.location.origin).origin;
-    const fallbackHeaders = new Headers(headers);
-    if (credential && ALLOWED_API_ORIGINS.has(fallbackOrigin) && !fallbackHeaders.has('Authorization')) {
-      fallbackHeaders.set('Authorization', `Bearer ${credential}`);
+    const target = typeof input === 'string' ? plan.url : input;
+    try {
+      response = await performSingleFetch(target, init, attemptHeaders, plan.timeoutMs, plan.route);
+      effectiveOrigin = targetOrigin;
+      winningRoute = plan.route;
+      break;
+    } catch (error) {
+      if (error?.name === 'AbortError' && init.signal?.aborted) {
+        throw error;
+      }
+      lastError = error;
+      failedAttempts.push({
+        id: plan.route.id,
+        label: plan.route.label,
+        baseUrl: plan.route.baseUrl,
+        url: plan.url,
+        reason: error?.routeReason || error?.message || 'Request failed',
+        code: error?.code || 'NETWORK_BLOCKED',
+      });
     }
-    response = await performSingleFetch(fallbackUrl, init, fallbackHeaders, timeoutMs);
-    effectiveOrigin = fallbackOrigin;
-    if (!preferFallback && fallbackUrl.startsWith(FALLBACK_API_URL)) {
-      fallbackPreferredUntil = Date.now() + FALLBACK_STICKY_MS;
+  }
+
+  if (!response) {
+    const routeError = buildRouteFailureError(failedAttempts, lastError);
+    lastNetworkFailure = {
+      message: routeError.message,
+      code: routeError.code,
+      failedRoutes: failedAttempts,
+      failedRoute: routeError.failedRoute,
+      routeSummary: routeError.routeSummary,
+      timestamp: Date.now(),
+    };
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('vidyut-network-error', { detail: lastNetworkFailure }));
+    }
+    throw routeError;
+  }
+
+  if (winningRoute && canRoute) {
+    writeCachedRouteBase(winningRoute.baseUrl);
+    lastSuccessfulRoute = winningRoute;
+  }
+  if (lastNetworkFailure !== null) {
+    lastNetworkFailure = null;
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('vidyut-network-recovered', { detail: { route: winningRoute } }));
     }
   }
 

@@ -407,3 +407,77 @@ test('Bind this device modal surfaces real camera errors and mounts video previe
   await page.getByRole('button', { name: 'Close enrollment' }).click();
   await expect.poll(() => page.evaluate(() => window.__stoppedTrackCount)).toBeGreaterThan(0);
 });
+
+test('Multi-route API failover caches working worker route and shows Switch Route & Retry on failure', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__routeAttempts = [];
+    window.__failAllRoutes = false;
+
+    const json = (data, status = 200) => new Response(JSON.stringify(data), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    });
+
+    window.fetch = async (input) => {
+      const requestUrl = typeof input === 'string' ? input : input.url;
+      const url = new URL(requestUrl, window.location.href);
+      if (!url.pathname.startsWith('/api/')) {
+        return json({});
+      }
+      window.__routeAttempts.push(requestUrl);
+
+      if (window.__failAllRoutes) {
+        throw new TypeError('Failed to fetch');
+      }
+
+      if (url.origin === window.location.origin || url.hostname === 'api.svnitcampus.in') {
+        throw new TypeError('Failed to fetch');
+      }
+
+      if (url.hostname === 'vidyut-api-proxy.workers.dev') {
+        if (url.pathname === '/api/tenant') {
+          return json({
+            college_name: 'Worker Fallback College',
+            college_id: 'TEST',
+            modules: { attendance: true },
+            hostels: [],
+          });
+        }
+        return json({ success: true });
+      }
+
+      throw new TypeError('Failed to fetch');
+    };
+  });
+
+  await page.goto('/app');
+  await expect(page.getByText('Worker Fallback College').first()).toBeVisible();
+
+  const cachedRoute = await page.evaluate(() => JSON.parse(localStorage.getItem('vidyut_working_api_route_v1') || 'null'));
+  expect(cachedRoute?.baseUrl).toBe('https://vidyut-api-proxy.workers.dev/api');
+
+  const attempts = await page.evaluate(() => window.__routeAttempts);
+  expect(attempts.some((u) => u.startsWith('/api/tenant'))).toBe(true);
+  expect(attempts.some((u) => u.startsWith('https://api.svnitcampus.in/api/tenant'))).toBe(true);
+  expect(attempts.some((u) => u.startsWith('https://vidyut-api-proxy.workers.dev/api/tenant'))).toBe(true);
+
+  await page.evaluate(() => {
+    window.__failAllRoutes = true;
+  });
+  await page.getByLabel('Roll number / username').fill('22CE047');
+  await page.getByLabel('Password', { exact: true }).fill('test-password');
+  await page.getByRole('button', { name: 'Sign in securely' }).click();
+
+  const alertBanner = page.locator('[role="alert"]');
+  await expect(alertBanner).toBeVisible();
+  await expect(alertBanner).toContainText('Network / Route Unreachable');
+  await expect(alertBanner).toContainText('Cloudflare Worker proxy');
+  const switchButton = page.getByRole('button', { name: 'Switch Route & Retry' });
+  await expect(switchButton).toBeVisible();
+
+  await page.evaluate(() => {
+    window.__failAllRoutes = false;
+  });
+  await switchButton.click();
+  await expect(alertBanner).toHaveCount(0);
+});

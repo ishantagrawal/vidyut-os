@@ -16,7 +16,7 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
-import { apiFetch } from '../api';
+import { apiFetch, getRouteDiagnostics, switchToNextApiRoute } from '../api';
 import { getCached, setCached } from '../cache';
 import { getHostelOptions, inferHostelWing } from '../hostelOptions';
 import { isEventCompleted } from '../eventUtils';
@@ -365,7 +365,8 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
       }
     } catch (error) {
       console.error('Student bootstrap sync error:', error);
-      setSyncError('Could not refresh campus data. You can keep using saved information and retry.');
+      const routeInfo = error?.failedRoute ? ` Failed route: ${error.failedRoute}.` : '';
+      setSyncError(`Could not refresh campus data.${routeInfo} You can keep using saved information, retry, or switch route.`);
     } finally {
       setDataLoading(false);
     }
@@ -373,7 +374,11 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
 
   useEffect(() => {
     const timer = window.setTimeout(loadStudentData, 0);
-    return () => window.clearTimeout(timer);
+    window.addEventListener('vidyut-route-retry', loadStudentData);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('vidyut-route-retry', loadStudentData);
+    };
   }, [loadStudentData]);
 
   useEffect(() => {
@@ -754,8 +759,23 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
         )}
         {syncError && (
           <div className="ptm-sync-note error" role="status">
-            <span>{syncError}</span>
-            <button type="button" className="ptm-sync-retry" onClick={loadStudentData}>Retry</button>
+            <span>
+              {syncError}
+              {getRouteDiagnostics().lastFailure?.routeSummary ? ` (${getRouteDiagnostics().lastFailure.routeSummary})` : ''}
+            </span>
+            <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
+              <button
+                type="button"
+                className="ptm-sync-retry"
+                onClick={() => {
+                  switchToNextApiRoute();
+                  loadStudentData();
+                }}
+              >
+                Switch Route &amp; Retry
+              </button>
+              <button type="button" className="ptm-sync-retry" onClick={loadStudentData}>Retry</button>
+            </div>
           </div>
         )}
         <>

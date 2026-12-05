@@ -241,6 +241,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(android.os.Bundle savedInstanceState) {
         registerPlugin(HardwareAuthPlugin.class);
+        registerPlugin(VidyutHttpPlugin.class);
         super.onCreate(savedInstanceState);
         if (bridge == null || bridge.getWebView() == null) {
             android.util.Log.e("VidyutOS", "Device key bridge could not access the app WebView.");
