@@ -14,4 +14,6 @@ android/app/release/
 *.apk
 *.aab
 AUDIT.md
+firmware/classroom_ble_node/.pio/
+firmware/classroom_ble_node/web_bundle/
 

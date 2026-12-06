@@ -1,0 +1,94 @@
+name: Build Classroom BLE Firmware
+
+on:
+  push:
+    paths:
+      - "firmware/**"
+      - ".github/workflows/build-classroom-firmware.yml"
+  pull_request:
+    paths:
+      - "firmware/**"
+      - ".github/workflows/build-classroom-firmware.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - env: esp32dev
+            expected_bootloader_offset: "0x1000"
+          - env: esp32c3
+            expected_bootloader_offset: "0x0"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache PlatformIO packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            firmware/classroom_ble_node/.pio
+          key: ${{ runner.os }}-pio-${{ matrix.env }}-${{ hashFiles('firmware/classroom_ble_node/platformio.ini') }}
+          restore-keys: |
+            ${{ runner.os }}-pio-${{ matrix.env }}-
+
+      - name: Install PlatformIO
+        run: python -m pip install --upgrade pip platformio
+
+      - name: Build ${{ matrix.env }} firmware and export web_bundle
+        run: pio run -d firmware/classroom_ble_node -e ${{ matrix.env }}
+
+      - name: Verify 5-file web_bundle
+        env:
+          EXPECTED_OFFSET: ${{ matrix.expected_bootloader_offset }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          bundle = Path("firmware/classroom_ble_node/web_bundle")
+          expected_files = sorted([
+              "bootloader.bin",
+              "partitions.bin",
+              "boot_app0.bin",
+              "firmware.bin",
+              "manifest.json",
+          ])
+          actual_files = sorted(p.name for p in bundle.iterdir())
+          assert actual_files == expected_files, f"Unexpected bundle contents: {actual_files}"
+
+          manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+          expected_offsets = {
+              "bootloader.bin": os.environ["EXPECTED_OFFSET"],
+              "partitions.bin": "0x8000",
+              "boot_app0.bin": "0xe000",
+              "firmware.bin": "0x10000",
+          }
+          for filename, offset in expected_offsets.items():
+              entry = manifest["files"][filename]
+              assert entry["address"] == offset, f"{filename}: expected {offset}, got {entry['address']}"
+              assert entry["size_bytes"] > 0
+              assert len(entry["sha256"]) == 64
+
+          print("Verified web_bundle:", json.dumps(manifest, indent=2))
+          PY
+
+      - name: Upload 5-file web_bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: classroom-ble-web-bundle-${{ matrix.env }}-${{ github.sha }}
+          path: firmware/classroom_ble_node/web_bundle/
+          if-no-files-found: error
