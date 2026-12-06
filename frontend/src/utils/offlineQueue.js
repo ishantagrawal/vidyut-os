@@ -40,6 +40,7 @@ export function isQueueableOfflineMutation(urlOrPath, method) {
     || /^\/api\/attendance-v2\/sessions\/[^/]+\/(override|close)$/.test(pathname)
     || pathname === '/api/attendance/verify-identity'
     || pathname === '/api/attendance/mark'
+    || pathname === '/api/classroom-attendance/sync-batch'
   );
 }
 

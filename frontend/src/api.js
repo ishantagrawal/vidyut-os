@@ -556,6 +556,46 @@ export async function apiFetch(input, init = {}) {
     }
   }
 
+  if (
+    !response
+    && canRoute
+    && failedAttempts.length > 0
+    && failedAttempts.every((attempt) => attempt.code === 'TIMEOUT')
+    && !init.signal?.aborted
+  ) {
+    const recoveryPlans = [
+      { id: 'same-origin-cold-start', label: 'Cold-start recovery (same-origin /api)', baseUrl: '/api' },
+      { id: 'worker-cold-start', label: 'Cold-start recovery (Cloudflare Worker)', baseUrl: WORKER_API_URL },
+    ];
+    for (const route of recoveryPlans) {
+      if (route.id === 'same-origin' && Capacitor.isNativePlatform?.()) continue;
+      const url = buildRouteUrl(rawUrl, route.baseUrl);
+      if (!url) continue;
+      const targetOrigin = originOf(url) || window.location.origin;
+      const attemptHeaders = new Headers(baseHeaders);
+      if (credential && ALLOWED_API_ORIGINS.has(targetOrigin) && !attemptHeaders.has('Authorization')) {
+        attemptHeaders.set('Authorization', `Bearer ${credential}`);
+      }
+      try {
+        response = await performSingleFetch(url, init, attemptHeaders, 25000, route);
+        effectiveOrigin = targetOrigin;
+        winningRoute = route;
+        break;
+      } catch (error) {
+        if (error?.name === 'AbortError' && init.signal?.aborted) throw error;
+        lastError = error;
+        failedAttempts.push({
+          id: route.id,
+          label: route.label,
+          baseUrl: route.baseUrl,
+          url,
+          reason: error?.routeReason || error?.message || 'Request failed',
+          code: error?.code || 'NETWORK_BLOCKED',
+        });
+      }
+    }
+  }
+
   if (!response) {
     const method = (init.method || 'GET').toUpperCase();
     const apiPath = canRoute

@@ -31,6 +31,7 @@ function installApiMock(page, role = 'Student', startLive = false, deviceResetTe
         enrollment_window_expires_at: new Date(Date.now() + 120000).toISOString()
       };
     window.__deviceStatusReads = 0;
+    window.__classroomSyncBatches = [];
     window.__setDeviceStatus = (status) => { deviceStatus = status; };
     const classSession = {
       id: 'CLASS-SESSION',
@@ -109,6 +110,22 @@ function installApiMock(page, role = 'Student', startLive = false, deviceResetTe
         data = [{ summary_id: 'S1', course_code: 'CE101', course_title: 'Civil Systems', faculty_name: 'Test Faculty', department: 'Civil', year: 2, division: 'A', percentage: 90, present_count: 9, total_sessions: 10, sessions: [] }];
       } else if (url.pathname === '/api/attendance-v2/student/hostel-history') {
         data = { wing_name: 'Gajjar - Wing A', room_no: 'A-101', monthly_percentage: 100, records: [] };
+      } else if (url.pathname === '/api/faculty/beacon-ticket') {
+        data = {
+          faculty_id: activeUser.user_id,
+          issued_at: Math.floor(Date.now() / 1000),
+          expires_at: Math.floor(Date.now() / 1000) + 3600,
+          faculty_hmac_ticket: 'a'.repeat(64),
+          assigned_courses: [{ course_code: 'CE101', title: 'Civil Systems' }],
+          assigned_sections: ['A']
+        };
+      } else if (url.pathname === '/api/faculty/classroom-sessions') {
+        data = { sessions: [] };
+      } else if (url.pathname === '/api/classroom-attendance/sync-batch' && method === 'POST') {
+        window.__classroomSyncBatches.push(body);
+        data = { success: true, session_id: body.session_id, verified_count: body.records?.length || 0 };
+      } else if (url.pathname === '/api/student/classroom-attendance') {
+        data = { records: [], summary: { verified_count: 0, course_count: 0 } };
       } else if (url.pathname === '/api/attendance-v2/device/status') {
         window.__deviceStatusReads += 1;
         data = deviceStatus;
@@ -268,6 +285,83 @@ test('Faculty can start class attendance and manually override an absent student
   await page.getByRole('button', { name: /Start attendance/ }).click();
   await expect(page.getByText('Attendance is live')).toBeVisible();
   await expectNoHorizontalOverflow(page);
+});
+
+test('Faculty BLE simulator offloads a session and the offline queue replays its sync batch', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await signIn(page, 'Faculty');
+  await page.getByLabel('Course code').fill('CE101');
+  await page.getByRole('button', { name: 'Scan classroom beacons' }).click();
+  await page.getByRole('button', { name: /Start Attendance/ }).click();
+  await expect(page.getByText(/Attendance active · LHC-101/)).toBeVisible();
+  await page.getByRole('button', { name: 'End & Offload from Beacon' }).click();
+  await expect(page.getByText(/Browser simulator offloaded/)).toBeVisible();
+
+  const replay = await page.evaluate(async () => {
+    const dumpKey = Object.keys(localStorage).find((key) => key.startsWith('classroom_ble_simulator_dump_'));
+    const dump = JSON.parse(localStorage.getItem(dumpKey));
+    const { enqueueOfflineMutation, replayOfflineQueue } = await import('/src/utils/offlineQueue.js');
+    await enqueueOfflineMutation({
+      url: '/api/classroom-attendance/sync-batch',
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...dump, simulated: false, records: [] })
+    });
+    return replayOfflineQueue((entry) => window.fetch(entry.path, {
+      method: entry.method,
+      headers: entry.headers,
+      body: entry.body
+    }));
+  });
+  expect(replay.synced).toBe(1);
+  await expect.poll(() => page.evaluate(() => window.__classroomSyncBatches.length)).toBe(1);
+});
+
+test('Student classroom BLE check-in stores the signed receipt in local cache', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.addInitScript(() => {
+    localStorage.setItem('vidyut_classroom_ble_simulator_v1', JSON.stringify({
+      beacon: {
+        deviceAddress: 'SIMULATOR:CLASSROOM-01',
+        room_id: 'LHC-101',
+        state: 'ACTIVE',
+        sessionId: '0123456789abcdef',
+        rollingNonce: 'a1b2c3d4',
+        checkedInCount: 3
+      },
+      records: []
+    }));
+  });
+  await signIn(page, 'Student');
+  await page.getByRole('button', { name: 'Classroom', exact: true }).click();
+  await page.getByRole('button', { name: 'Scan active classroom beacons' }).click();
+  await page.getByRole('button', { name: 'Mark classroom attendance' }).click();
+  await expect(page.getByText(/Attendance receipt saved on this device/)).toBeVisible();
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('classroom_ble_receipts_22CE047') || '[]'));
+  expect(saved).toHaveLength(1);
+  expect(saved[0].receipt).toMatch(/^[a-f0-9]{64}$/);
+});
+
+test('Cold-start recovery retries same-origin and worker routes after route timeouts', async ({ page }) => {
+  await page.goto('/app');
+  const calls = await page.evaluate(async () => {
+    window.__timeoutRouteCalls = [];
+    window.fetch = (input) => {
+      window.__timeoutRouteCalls.push(String(input));
+      return Promise.reject(new DOMException('Simulated route timeout', 'TimeoutError'));
+    };
+    const { apiFetch } = await import('/src/api.js');
+    try {
+      await apiFetch('/api/health');
+    } catch {
+      return window.__timeoutRouteCalls;
+    }
+    return window.__timeoutRouteCalls;
+  });
+  const sameOriginCalls = calls.filter((url) => url === '/api/health');
+  const workerCalls = calls.filter((url) => url.includes('edge-api.svnitcampus.in'));
+  expect(sameOriginCalls).toHaveLength(2);
+  expect(workerCalls).toHaveLength(2);
 });
 
 test('Faculty manual override and Warden roll-call controls are reachable on mobile', async ({ page }) => {

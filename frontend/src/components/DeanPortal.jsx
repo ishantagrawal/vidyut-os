@@ -26,6 +26,7 @@ import AcademicSetupPanel from './AcademicSetupPanel';
 import DeanStaffManager from './DeanStaffManager';
 import DeanStudentDirectory from './DeanStudentDirectory';
 import { DeanAttendanceOverview } from './AttendanceOnlyPortals';
+import FacultyAttendancePortal from './FacultyAttendancePortal';
 import { GridCardSkeleton } from './SkeletonLoader';
 import usePortalBackNavigation from '../hooks/usePortalBackNavigation';
 import { escapeHtml, safeExternalUrl } from '../utils/html';
@@ -626,6 +627,7 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
     { id: 'wardens', label: 'Hostel wardens', icon: 'users' },
     { id: 'student_onboarding', label: 'Students & CSV', icon: 'users', count: studentsCount },
     { id: 'academic_setup', label: 'Academic setup', icon: 'building' },
+    { id: 'classroom_ble', label: 'Academics / Classroom BLE', icon: 'attendance' },
     { id: 'staff_accounts', label: 'Staff accounts', icon: 'lock' },
     ...(showGateSecurity ? [{ id: 'gate_security', label: 'Gate security', icon: 'shield' }] : []),
     ...(showAttendance ? [{ id: 'attendance_reports', label: 'Attendance reports', icon: 'attendance' }] : []),
@@ -642,6 +644,7 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
     ...(showCampusLife ? [{ id: 'event_approvals', label: 'Events', icon: 'calendar' }] : []),
     ...(showCampusLife ? [{ id: 'notice_approvals', label: 'Notices', icon: 'file' }] : []),
     { id: 'student_onboarding', label: 'Students', icon: 'users' },
+    { id: 'classroom_ble', label: 'Classroom BLE', icon: 'attendance' },
     { id: 'staff_accounts', label: 'Staff', icon: 'lock' },
     ...((showGrievances || showCampusLife) ? [{ id: 'reports', label: 'Reports', icon: 'file' }] : [])
   ];
@@ -650,11 +653,16 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
       : ['event_approvals', 'event_detail'].includes(page) ? 'event_approvals'
       : page === 'clubs_list' || page === 'club_detail' ? 'clubs_list'
         : page === 'student_onboarding' ? 'student_onboarding'
+          : page === 'classroom_ble' ? 'classroom_ble'
         : ['reports', 'attendance_reports'].includes(page) ? 'reports'
           : ['staff_accounts', 'wardens'].includes(page) ? 'staff_accounts'
             : 'home'
   );
   const handleDeanBack = useCallback(() => {
+    if (page === 'classroom_ble') {
+      setPage('home');
+      return true;
+    }
     if (page === 'club_detail' && clubSubView !== 'hub') {
       setClubSubView('hub');
       return true;
@@ -781,6 +789,9 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                       ))}
                       {!pendingEvents.length && !pendingNotices.length && <p className="ptm-empty-state">All caught up. There are no pending approvals.</p>}
                     </section>
+                  )}
+                  {page === 'classroom_ble' && (
+                    <FacultyAttendancePortal user={user} apiUrl={apiUrl} adminView />
                   )}
 
                   {showCampusLife && (

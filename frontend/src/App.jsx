@@ -25,6 +25,7 @@ const WardenPortal = lazy(() => import('./components/WardenPortal'));
 const ClubPortal = lazy(() => import('./components/ClubPortal'));
 const StaffPortal = lazy(() => import('./components/StaffPortal'));
 const FounderPortal = lazy(() => import('./components/FounderPortal'));
+const FacultyAttendancePortal = lazy(() => import('./components/FacultyAttendancePortal'));
 const GateSecurityPortal = lazy(() => import('./components/CampusSecurity').then((module) => ({ default: module.GateSecurityPortal })));
 const loadStudentPortal = () => import('./components/StudentPortal');
 const StudentPortal = lazy(loadStudentPortal);
@@ -1117,7 +1118,7 @@ function AuthenticatedApp() {
               <BrandLoadingScreen />
             }>
               {isFounder && <FounderPortal user={user} apiUrl={API_URL} onLogout={handleLogout} tenantName={tenant?.college_name} />}
-              {user.role === 'Dean' && (
+              {['admin', 'dean'].includes(String(user.role || '').toLowerCase()) && (
                 <DeanPortal
                   user={user}
                   apiUrl={API_URL}
@@ -1130,6 +1131,9 @@ function AuthenticatedApp() {
               {user.role === 'Warden' && <WardenPortal user={user} apiUrl={API_URL} modules={modules} />}
               {user.role === 'Faculty' && modules.class_attendance === true && <AttendanceOnlyPortals user={user} apiUrl={API_URL} modules={modules} />}
               {user.role === 'Faculty' && modules.class_attendance !== true && <ModuleUnavailableNotice />}
+              {String(user.role || '').toLowerCase() === 'faculty' && (
+                <FacultyAttendancePortal user={user} apiUrl={API_URL} />
+              )}
               {user.role === 'BeaconManager' && (modules.class_attendance === true || modules.hostel_attendance === true) && <AttendanceOnlyPortals user={user} apiUrl={API_URL} modules={modules} />}
               {user.role === 'BeaconManager' && modules.class_attendance !== true && modules.hostel_attendance !== true && <ModuleUnavailableNotice />}
               {(user.role === 'Gate Security' || user.role === 'GateSecurity') && tenant?.modules?.gate_outpass === true && <GateSecurityPortal user={user} apiUrl={API_URL} />}

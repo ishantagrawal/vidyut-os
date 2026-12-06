@@ -118,6 +118,11 @@ if AUTH_SECRET and len(AUTH_SECRET) < 32:
 if not AUTH_SECRET and IS_PRODUCTION:
     raise RuntimeError("AUTH_SECRET must be configured when DATABASE_URL is set.")
 AUTH_SECRET = AUTH_SECRET or secrets.token_urlsafe(48)
+CLASSROOM_BEACON_HMAC_SECRET = (
+    os.getenv("CLASSROOM_BEACON_HMAC_SECRET", "").strip() or AUTH_SECRET
+)
+if len(CLASSROOM_BEACON_HMAC_SECRET) < 32:
+    raise RuntimeError("CLASSROOM_BEACON_HMAC_SECRET must contain at least 32 characters.")
 FACE_ENCRYPTION_KEY = os.getenv("FACE_ENCRYPTION_KEY", "").strip()
 BEACON_HMAC_SECRETS_JSON = os.getenv("BEACON_HMAC_SECRETS_JSON", "").strip()
 try:
@@ -157,6 +162,9 @@ STAFF_LOGIN_ROLES = {
     "Dean",
     "Founder",
     "Faculty",
+    "faculty",
+    "admin",
+    "Admin",
     "Warden",
     "ClubOrganizer",
     "Staff",
@@ -1176,6 +1184,42 @@ def init_db():
             guardian_whatsapp_consent INTEGER NOT NULL DEFAULT 0
         )
     ''')
+    db_exec(conn, '''
+        CREATE TABLE IF NOT EXISTS classroom_sessions (
+            id TEXT PRIMARY KEY,
+            college_id TEXT NOT NULL,
+            session_id TEXT NOT NULL UNIQUE,
+            room_id TEXT NOT NULL,
+            course_code TEXT NOT NULL,
+            section TEXT NOT NULL DEFAULT '',
+            faculty_id TEXT NOT NULL,
+            faculty_name TEXT NOT NULL DEFAULT '',
+            started_at TEXT NOT NULL,
+            ended_at TEXT,
+            status TEXT NOT NULL DEFAULT 'active',
+            total_packets INTEGER NOT NULL DEFAULT 0,
+            verified_count INTEGER NOT NULL DEFAULT 0,
+            flagged_count INTEGER NOT NULL DEFAULT 0,
+            synced_at TEXT
+        )
+    ''')
+    db_exec(conn, '''
+        CREATE TABLE IF NOT EXISTS classroom_attendance (
+            id TEXT PRIMARY KEY,
+            college_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            roll_no TEXT NOT NULL,
+            device_key_hash TEXT NOT NULL,
+            rssi INTEGER NOT NULL,
+            beacon_sig TEXT NOT NULL,
+            verified INTEGER NOT NULL DEFAULT 0,
+            flag_reason TEXT NOT NULL DEFAULT '',
+            recorded_at TEXT NOT NULL,
+            UNIQUE(session_id, roll_no)
+        )
+    ''')
+    db_exec(conn, "CREATE INDEX IF NOT EXISTS idx_classroom_sessions_college_started ON classroom_sessions (college_id, started_at)")
+    db_exec(conn, "CREATE INDEX IF NOT EXISTS idx_classroom_attendance_college_session ON classroom_attendance (college_id, session_id)")
     db_exec(conn, '''
         CREATE TABLE IF NOT EXISTS departments (
             id TEXT PRIMARY KEY,
@@ -9864,3 +9908,323 @@ _attendance_v2_provision_approved_staff = (
         conn, globals(), tenant_id, claims
     )
 )
+
+
+def _classroom_record_parts(record: Dict[str, Any], session_id: str) -> tuple:
+    record_session = str(record.get("session_id") or session_id).strip().lower()
+    roll_no = str(record.get("roll_no") or "").strip()
+    device_hash = str(record.get("device_key_hash") or "").strip().lower()
+    nonce = str(record.get("rolling_nonce") or "").strip().lower()
+    signature = str(record.get("beacon_sig") or "").strip().lower()
+    try:
+        session_bytes = bytes.fromhex(record_session)
+        device_bytes = bytes.fromhex(device_hash)
+        nonce_bytes = bytes.fromhex(nonce)
+        signature_bytes = bytes.fromhex(signature)
+        offset_sec = int(record.get("offset_sec", 0))
+        rssi = int(record.get("rssi", -127))
+        flags = int(record.get("flags", 0))
+        roll_bytes = roll_no.encode("ascii")
+    except (TypeError, ValueError, UnicodeEncodeError) as error:
+        raise HTTPException(status_code=400, detail="A classroom attendance record has invalid binary fields.") from error
+    if (
+        len(session_bytes) != 8
+        or session_bytes.hex() != session_id.lower()
+        or not 1 <= len(roll_bytes) <= 16
+        or len(device_bytes) != 16
+        or len(nonce_bytes) != 4
+        or len(signature_bytes) != 16
+        or not 0 <= offset_sec <= 65535
+        or not -128 <= rssi <= 0
+        or not 0 <= flags <= 255
+    ):
+        raise HTTPException(status_code=400, detail="A classroom attendance record has invalid field lengths or ranges.")
+    payload = (
+        roll_bytes.ljust(16, b"\0")
+        + device_bytes
+        + session_bytes
+        + nonce_bytes
+        + offset_sec.to_bytes(2, "little")
+        + rssi.to_bytes(1, "big", signed=True)
+        + flags.to_bytes(1, "big")
+    )
+    supplied_payload = record.get("record_payload")
+    if supplied_payload:
+        try:
+            if bytes.fromhex(str(supplied_payload)) != payload:
+                raise HTTPException(status_code=400, detail="Record fields do not match the binary attendance payload.")
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail="The binary attendance payload is invalid.") from error
+    expected_signature = hmac.new(
+        CLASSROOM_BEACON_HMAC_SECRET.encode("utf-8"), payload, hashlib.sha256
+    ).digest()[:16]
+    if not hmac.compare_digest(signature_bytes, expected_signature):
+        raise HTTPException(status_code=400, detail=f"Invalid beacon signature for roll number {roll_no}.")
+    return roll_no, device_hash, rssi, signature_bytes.hex(), record_session
+
+
+def _classroom_faculty_account(request: Request) -> dict:
+    account = _require_roles(request, "faculty", "admin", "dean")
+    return account
+
+
+@app.get("/api/faculty/beacon-ticket")
+def get_classroom_beacon_ticket(request: Request):
+    account = _classroom_faculty_account(request)
+    faculty_id = str(account.get("user_id") or "").strip().upper()
+    issued_at = int(time.time())
+    expires_at = issued_at + 12 * 60 * 60
+    signature = hmac.new(
+        CLASSROOM_BEACON_HMAC_SECRET.encode("utf-8"),
+        f"{faculty_id}:{expires_at}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    department = str(account.get("department") or "").strip()
+    section = str(account.get("division") or "").strip()
+    conn = get_conn()
+    try:
+        rows = db_exec(
+            conn,
+            """
+            SELECT id, code AS course_code, title
+            FROM attendance_v2_courses
+            WHERE college_id = ? AND UPPER(faculty_id) = ?
+            ORDER BY code
+            """,
+            (ACTIVE_COLLEGE_ID.get(), faculty_id),
+        ).fetchall()
+        assigned_courses = [dict(row) for row in rows]
+    finally:
+        conn.close()
+    return {
+        "faculty_id": faculty_id,
+        "issued_at": issued_at,
+        "expires_at": expires_at,
+        "faculty_hmac_ticket": signature,
+        "assigned_courses": assigned_courses,
+        "assigned_sections": [section] if section else [],
+        "department": department,
+    }
+
+
+@app.post("/api/classroom-attendance/sync-batch")
+def sync_classroom_attendance_batch(payload: Dict[str, Any], request: Request):
+    account = _classroom_faculty_account(request)
+    session_id = str(payload.get("session_id") or "").strip().lower()
+    room_id = str(payload.get("room_id") or "").strip()
+    course_code = str(payload.get("course_code") or "").strip()
+    section = str(payload.get("section") or "").strip()
+    records = payload.get("records")
+    if not re.fullmatch(r"[a-f0-9]{16}", session_id):
+        raise HTTPException(status_code=400, detail="session_id must be an 8-byte hexadecimal token.")
+    if not room_id or len(room_id) > 12 or not course_code or len(course_code) > 80:
+        raise HTTPException(status_code=400, detail="A valid room_id and course_code are required.")
+    if not isinstance(records, list) or len(records) > 2000:
+        raise HTTPException(status_code=400, detail="records must be an array containing at most 2000 entries.")
+    validated = [_classroom_record_parts(item, session_id) for item in records if isinstance(item, dict)]
+    if len(validated) != len(records):
+        raise HTTPException(status_code=400, detail="Every attendance record must be an object.")
+    college_id = ACTIVE_COLLEGE_ID.get()
+    faculty_id = str(account.get("user_id") or "").strip().upper()
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn = get_conn()
+    push_rolls = []
+    try:
+        existing = db_fetchone(
+            conn,
+            "SELECT id, total_packets, verified_count, flagged_count, synced_at FROM classroom_sessions WHERE session_id = ? AND college_id = ?",
+            (session_id, college_id),
+        )
+        if existing and existing["synced_at"]:
+            return {
+                "success": True,
+                "idempotent": True,
+                "session_id": session_id,
+                "total_packets": existing["total_packets"],
+                "verified_count": existing["verified_count"],
+                "flagged_count": existing["flagged_count"],
+            }
+        if existing:
+            raise HTTPException(status_code=409, detail="This classroom session is already being synchronized.")
+
+        flagged_count = 0
+        verified_count = 0
+        seen_rolls = set()
+        seen_devices = {}
+        for roll_no, device_hash, rssi, signature, _ in validated:
+            prior_roll = seen_devices.get(device_hash)
+            prior_device = next((key for key, value in seen_devices.items() if value == roll_no), None)
+            duplicate_device = (
+                (prior_roll is not None and prior_roll != roll_no)
+                or (prior_device is not None and prior_device != device_hash)
+                or roll_no in seen_rolls
+            )
+            cross_session = db_fetchone(
+                conn,
+                """
+                SELECT roll_no, device_key_hash FROM classroom_attendance
+                WHERE college_id = ? AND session_id <> ? AND (device_key_hash = ? OR roll_no = ?)
+                ORDER BY recorded_at DESC LIMIT 1
+                """,
+                (college_id, session_id, device_hash, roll_no),
+            )
+            if cross_session and (
+                str(cross_session["roll_no"]).upper() != roll_no.upper()
+                or str(cross_session["device_key_hash"]).lower() != device_hash
+            ):
+                duplicate_device = True
+            if duplicate_device:
+                flagged_count += 1
+            else:
+                verified_count += 1
+            seen_rolls.add(roll_no)
+            seen_devices[device_hash] = roll_no
+            db_exec(
+                conn,
+                """
+                INSERT INTO classroom_attendance
+                    (id, college_id, session_id, roll_no, device_key_hash, rssi, beacon_sig, verified, flag_reason, recorded_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    uuid.uuid4().hex,
+                    college_id,
+                    session_id,
+                    roll_no,
+                    device_hash,
+                    rssi,
+                    signature,
+                    0 if duplicate_device else 1,
+                    "duplicate_device" if duplicate_device else "",
+                    now,
+                ),
+            )
+            if not duplicate_device:
+                push_rolls.append(roll_no)
+        ended_at = str(payload.get("ended_at") or now)
+        started_at = str(payload.get("started_at") or ended_at)
+        db_exec(
+            conn,
+            """
+            INSERT INTO classroom_sessions
+                (id, college_id, session_id, room_id, course_code, section, faculty_id, faculty_name,
+                 started_at, ended_at, status, total_packets, verified_count, flagged_count, synced_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?, ?, ?, ?)
+            """,
+            (
+                uuid.uuid4().hex,
+                college_id,
+                session_id,
+                room_id,
+                course_code,
+                section,
+                faculty_id,
+                str(account.get("full_name") or ""),
+                started_at,
+                ended_at,
+                len(validated),
+                verified_count,
+                flagged_count,
+                now,
+            ),
+        )
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    except DB_INTEGRITY_ERRORS as error:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail="The classroom attendance batch conflicts with previously synchronized data.") from error
+    finally:
+        conn.close()
+    for roll_no in push_rolls:
+        send_push_notification(
+            roll_no,
+            "Class attendance confirmed",
+            f"Your attendance for {course_code} in {room_id} was synchronized.",
+            {"type": "classroom_attendance", "session_id": session_id},
+            college_id=college_id,
+        )
+    return {
+        "success": True,
+        "idempotent": False,
+        "session_id": session_id,
+        "total_packets": len(validated),
+        "verified_count": verified_count,
+        "flagged_count": flagged_count,
+    }
+
+
+@app.get("/api/faculty/classroom-sessions")
+def get_faculty_classroom_sessions(request: Request):
+    account = _classroom_faculty_account(request)
+    conn = get_conn()
+    try:
+        rows = db_exec(
+            conn,
+            """
+            SELECT session_id, room_id, course_code, section, faculty_id, faculty_name,
+                   started_at, ended_at, status, total_packets, verified_count, flagged_count, synced_at
+            FROM classroom_sessions WHERE college_id = ? AND UPPER(faculty_id) = ?
+            ORDER BY started_at DESC LIMIT 100
+            """,
+            (ACTIVE_COLLEGE_ID.get(), str(account.get("user_id") or "").upper()),
+        ).fetchall()
+        return {"sessions": [dict(row) for row in rows]}
+    finally:
+        conn.close()
+
+
+@app.get("/api/faculty/classroom-sessions/{session_id}")
+def get_faculty_classroom_session(session_id: str, request: Request):
+    account = _classroom_faculty_account(request)
+    conn = get_conn()
+    try:
+        session = db_fetchone(
+            conn,
+            "SELECT * FROM classroom_sessions WHERE college_id = ? AND session_id = ? AND UPPER(faculty_id) = ?",
+            (ACTIVE_COLLEGE_ID.get(), session_id.lower(), str(account.get("user_id") or "").upper()),
+        )
+        if not session:
+            raise HTTPException(status_code=404, detail="Classroom session not found.")
+        records = db_exec(
+            conn,
+            """
+            SELECT roll_no, device_key_hash, rssi, beacon_sig, verified, flag_reason, recorded_at
+            FROM classroom_attendance WHERE college_id = ? AND session_id = ? ORDER BY roll_no
+            """,
+            (ACTIVE_COLLEGE_ID.get(), session_id.lower()),
+        ).fetchall()
+        return {"session": dict(session), "records": [dict(row) for row in records]}
+    finally:
+        conn.close()
+
+
+@app.get("/api/student/classroom-attendance")
+def get_student_classroom_attendance(request: Request):
+    account = _require_roles(request, "student")
+    roll_no = str(account.get("user_id") or "").strip().upper()
+    conn = get_conn()
+    try:
+        rows = db_exec(
+            conn,
+            """
+            SELECT a.session_id, a.roll_no, a.rssi, a.verified, a.recorded_at,
+                   s.room_id, s.course_code, s.section, s.faculty_name, s.started_at
+            FROM classroom_attendance a
+            JOIN classroom_sessions s ON s.college_id = a.college_id AND s.session_id = a.session_id
+            WHERE a.college_id = ? AND UPPER(a.roll_no) = ? AND a.verified = 1
+            ORDER BY a.recorded_at DESC LIMIT 200
+            """,
+            (ACTIVE_COLLEGE_ID.get(), roll_no),
+        ).fetchall()
+        records = [dict(row) for row in rows]
+        return {
+            "records": records,
+            "summary": {
+                "verified_count": len(records),
+                "course_count": len({row["course_code"] for row in records}),
+            },
+        }
+    finally:
+        conn.close()

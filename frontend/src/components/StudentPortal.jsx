@@ -23,6 +23,7 @@ import { getHostelOptions, inferHostelWing } from '../hostelOptions';
 import { isEventCompleted } from '../eventUtils';
 import { ListRowSkeleton } from './SkeletonLoader';
 import { StudentAttendance as StudentAttendanceV2 } from './AttendanceOnlyPortals';
+import StudentClassroomAttendance from './StudentClassroomAttendance';
 import usePortalBackNavigation from '../hooks/usePortalBackNavigation';
 import { safeExternalUrl } from '../utils/html';
 import { Button, Icon, ProgressBar, Sidebar, StatTile, TabBar } from './ui/DesignSystem';
@@ -77,6 +78,10 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const [selectedNotice, setSelectedNotice] = useState(null);
 
   const handleStudentBack = useCallback(() => {
+    if (page === 'classroom_ble') {
+      setPage('home');
+      return true;
+    }
     if (page === 'ticket_detail') {
       setPage('my_complaints');
       return true;
@@ -681,6 +686,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const daysNum = new Date(calYear, calMonth + 1, 0).getDate();
   const studentNavItems = [
     { id: 'home', label: 'Home', icon: 'home' },
+    { id: 'classroom_ble', label: 'Classroom BLE', icon: 'attendance' },
     ...(showAttendanceV2 ? [{ id: 'attendance_v2', label: 'Class & hostel attendance', icon: 'attendance' }] : []),
     ...(showAttendance ? [{ id: 'attendance', label: 'Night attendance', icon: 'clock' }] : []),
     ...(showEvents ? [
@@ -705,6 +711,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   );
   const mobileNavItems = [
     { id: 'home', label: 'Home', icon: 'home' },
+    { id: 'classroom-shortcut', label: 'Classroom', icon: 'attendance' },
     ...((showAttendanceV2 || showAttendance) ? [{ id: 'attendance-shortcut', label: 'Attendance', icon: 'attendance' }] : []),
     ...(showEvents ? [{ id: 'campus-shortcut', label: 'Campus', icon: 'calendar' }] : []),
     ...(showGrievances && !isDayScholar ? [{ id: 'requests-shortcut', label: 'Requests', icon: 'file' }] : []),
@@ -713,6 +720,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const mobileActive = (
     page === 'home' ? 'home'
       : page === 'profile' ? 'profile'
+        : page === 'classroom_ble' ? 'classroom-shortcut'
         : ['attendance', 'attendance_v2'].includes(page) ? 'attendance-shortcut'
           : ['events_list', 'event_detail', 'clubs_list', 'club_detail', 'calendar', 'notices', 'notice_detail'].includes(page) ? 'campus-shortcut'
             : ['new_complaint', 'my_complaints', 'ticket_detail'].includes(page) ? 'requests-shortcut'
@@ -720,6 +728,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   );
   const handleMobileNav = (tab) => {
     if (tab === 'attendance-shortcut') setPage(showAttendanceV2 ? 'attendance_v2' : 'attendance');
+    else if (tab === 'classroom-shortcut') setPage('classroom_ble');
     else if (tab === 'campus-shortcut') setPage('events_list');
     else if (tab === 'requests-shortcut') setPage('my_complaints');
     else if (tab === 'profile') openProfile();
@@ -814,6 +823,17 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                     </Button>
                   </section>
                 )}
+
+                <section className="ptm-attendance-hero">
+                  <div className="ptm-attendance-hero-copy">
+                    <span className="ptm-live-badge"><i /> Bluetooth · offline ready</span>
+                    <h2>Classroom Attendance (BLE Beacon)</h2>
+                    <p>Check in near an active classroom beacon and keep your signed receipt on this device.</p>
+                  </div>
+                  <Button type="button" onClick={() => setPage('classroom_ble')}>
+                    <Icon name="attendance" /> Open Classroom BLE
+                  </Button>
+                </section>
 
                 <div className="ptm-student-stats">
                   <StatTile label="Class" value={classAttendancePercent === null ? '—' : `${classAttendancePercent}%`} detail={classSessionsTotal ? 'This semester' : 'No sessions yet'} />
@@ -1391,6 +1411,9 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
             )}
             {showAttendanceV2 && page === 'attendance_v2' && (
               <StudentAttendanceV2 apiUrl={apiUrl} modules={modules} user={user} onHome={() => setPage('home')} />
+            )}
+            {page === 'classroom_ble' && (
+              <StudentClassroomAttendance user={safeUser} apiUrl={apiUrl} />
             )}
             {showOutpass && page === 'leave_pass' && !isDayScholar && (
               <Suspense fallback={<ListRowSkeleton count={3} />}>
