@@ -266,6 +266,13 @@ uint8_t bcdToDecimal(uint8_t value) {
 }
 
 bool initializeTrustedClock() {
+  pinMode(RTC_SDA_PIN, INPUT_PULLUP);
+  pinMode(RTC_SCL_PIN, INPUT_PULLUP);
+  delay(5);
+  if (digitalRead(RTC_SDA_PIN) == LOW || digitalRead(RTC_SCL_PIN) == LOW) {
+    return false;
+  }
+
   Wire.begin(RTC_SDA_PIN, RTC_SCL_PIN);
   Wire.setTimeOut(50);
   Wire.beginTransmission(0x68);
@@ -778,7 +785,8 @@ void processSerialInput() {
 
 void setup() {
   Serial.begin(115200);
-  delay(300);
+  delay(500);
+  Serial.println("[BOOT] 1-serial");
   WiFi.mode(WIFI_OFF);
 
   esp_err_t nvsErr = nvs_flash_init();
@@ -792,12 +800,11 @@ void setup() {
   }
 
   filesystemReady = LittleFS.begin(true);
+  delay(10);
   if (!filesystemReady) {
-    Serial.println("[BOOT] fs failed");
     Serial.println("{\"status\":\"ERROR\",\"error\":\"LittleFS mount failed.\"}");
-  } else {
-    Serial.println("[BOOT] fs ok");
   }
+  Serial.println("[BOOT] 2-fs");
 
   if (!configPreferences.begin("beacon", false)) {
     Serial.println("{\"status\":\"ERROR\",\"error\":\"NVS configuration could not be opened.\"}");
@@ -819,6 +826,8 @@ void setup() {
   nonceStartedMs = millis();
 
   if (NimBLEDevice::init("Vidyut Beacon")) {
+    // Cap TX power to +3 dBm (ESP_PWR_LVL_P3) to prevent USB brownout spikes on clone DevKits.
+    NimBLEDevice::setPower(3);
     NimBLEDevice::setMTU(517);
     NimBLEServer *server = NimBLEDevice::createServer();
     NimBLEService *service = server ? server->createService(SERVICE_UUID) : nullptr;
@@ -843,16 +852,16 @@ void setup() {
           advertising->setMinInterval(800);
           advertising->setMaxInterval(800);
           bleReady = true;
-          Serial.println("[BOOT] ble ok");
+          Serial.println("[BOOT] 3-ble");
           updateAdvertisingFrame();
         }
       }
     }
   }
   if (!bleReady) {
-    Serial.println("[BOOT] ble failed");
+    Serial.println("[BOOT] 3-ble failed");
   }
-  Serial.println("[BOOT] ready");
+  Serial.println("[BOOT] 4-ready");
 }
 
 void loop() {
