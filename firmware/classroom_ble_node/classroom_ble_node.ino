@@ -11,6 +11,7 @@ extern "C" {
 }
 #include <esp_system.h>
 #include <esp_random.h>
+#include <nvs_flash.h>
 #include <algorithm>
 #include <time.h>
 #include <vector>
@@ -61,6 +62,7 @@ bool activeSession = false;
 bool dumpStreamed = false;
 bool rtcReady = false;
 bool filesystemReady = false;
+bool bleReady = false;
 String sessionId;
 String facultyId;
 uint64_t sessionStartedMs = 0;
@@ -249,15 +251,31 @@ uint8_t bcdToDecimal(uint8_t value) {
 
 bool initializeTrustedClock() {
   Wire.begin(RTC_SDA_PIN, RTC_SCL_PIN);
+  Wire.setTimeOut(50);
+  Wire.beginTransmission(0x68);
+  if (Wire.endTransmission(true) != 0) {
+    Wire.end();
+    return false;
+  }
+
   Wire.beginTransmission(0x68);
   Wire.write(0x0f);
-  if (Wire.endTransmission(false) != 0 || Wire.requestFrom(0x68, 1) != 1) return false;
+  if (Wire.endTransmission(false) != 0 || Wire.requestFrom(0x68, 1) != 1) {
+    Wire.end();
+    return false;
+  }
   uint8_t status = Wire.read();
-  if ((status & 0x80) != 0) return false;
+  if ((status & 0x80) != 0) {
+    Wire.end();
+    return false;
+  }
 
   Wire.beginTransmission(0x68);
   Wire.write(0x00);
-  if (Wire.endTransmission(false) != 0 || Wire.requestFrom(0x68, 7) != 7) return false;
+  if (Wire.endTransmission(false) != 0 || Wire.requestFrom(0x68, 7) != 7) {
+    Wire.end();
+    return false;
+  }
   uint8_t seconds = bcdToDecimal(Wire.read() & 0x7f);
   uint8_t minutes = bcdToDecimal(Wire.read() & 0x7f);
   uint8_t hours = bcdToDecimal(Wire.read() & 0x3f);
@@ -265,6 +283,7 @@ bool initializeTrustedClock() {
   uint8_t day = bcdToDecimal(Wire.read() & 0x3f);
   uint8_t month = bcdToDecimal(Wire.read() & 0x1f);
   uint8_t year = bcdToDecimal(Wire.read());
+  Wire.end();
   if (year > 99 || month < 1 || month > 12 || day < 1 || day > 31
       || hours > 23 || minutes > 59 || seconds > 59) return false;
 
@@ -368,6 +387,7 @@ void rotateNonceIfNeeded() {
 }
 
 void updateAdvertisingFrame() {
+  if (!bleReady) return;
   NimBLEAdvertisementData scanResponse;
   std::vector<uint8_t> frame;
   String safeRoom = roomId.substring(0, 12);
@@ -742,11 +762,27 @@ void processSerialInput() {
 
 void setup() {
   Serial.begin(115200);
+  delay(300);
   WiFi.mode(WIFI_OFF);
-  filesystemReady = LittleFS.begin(false);
-  if (!filesystemReady) {
-    Serial.println("{\"status\":\"ERROR\",\"error\":\"LittleFS mount failed.\"}");
+
+  esp_err_t nvsErr = nvs_flash_init();
+  if (nvsErr == ESP_ERR_NVS_NO_FREE_PAGES || nvsErr == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+    if (nvs_flash_erase() == ESP_OK) {
+      nvsErr = nvs_flash_init();
+    }
   }
+  if (nvsErr != ESP_OK) {
+    Serial.println("[BOOT] nvs failed");
+  }
+
+  filesystemReady = LittleFS.begin(true);
+  if (!filesystemReady) {
+    Serial.println("[BOOT] fs failed");
+    Serial.println("{\"status\":\"ERROR\",\"error\":\"LittleFS mount failed.\"}");
+  } else {
+    Serial.println("[BOOT] fs ok");
+  }
+
   if (!configPreferences.begin("beacon", false)) {
     Serial.println("{\"status\":\"ERROR\",\"error\":\"NVS configuration could not be opened.\"}");
   } else {
@@ -756,31 +792,47 @@ void setup() {
     nodeMode = configPreferences.getString("mode", "classroom");
     if (!validNodeMode(nodeMode)) nodeMode = "classroom";
   }
+
   rtcReady = initializeTrustedClock();
   restoreSession();
   esp_fill_random(rollingNonce, sizeof(rollingNonce));
   nonceStartedMs = millis();
-  NimBLEDevice::setMTU(517);
-  NimBLEDevice::init("Vidyut Beacon");
-  NimBLEServer *server = NimBLEDevice::createServer();
-  NimBLEService *service = server->createService(SERVICE_UUID);
-  controlCharacteristic = service->createCharacteristic(
-      CTRL_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::INDICATE);
-  checkinCharacteristic = service->createCharacteristic(
-      CHECKIN_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::INDICATE);
-  dumpCharacteristic = service->createCharacteristic(
-      DUMP_UUID, NIMBLE_PROPERTY::NOTIFY);
-  adminCharacteristic = service->createCharacteristic(
-      ADMIN_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::INDICATE);
-  controlCharacteristic->setCallbacks(new ControlCallbacks());
-  checkinCharacteristic->setCallbacks(new CheckInCallbacks());
-  adminCharacteristic->setCallbacks(new AdminCallbacks());
-  server->start();
-  NimBLEAdvertising *advertising = NimBLEDevice::getAdvertising();
-  advertising->addServiceUUID(SERVICE_UUID);
-  advertising->setMinInterval(800);
-  advertising->setMaxInterval(800);
-  updateAdvertisingFrame();
+
+  if (NimBLEDevice::init("Vidyut Beacon")) {
+    NimBLEDevice::setMTU(517);
+    NimBLEServer *server = NimBLEDevice::createServer();
+    NimBLEService *service = server ? server->createService(SERVICE_UUID) : nullptr;
+    if (server && service) {
+      controlCharacteristic = service->createCharacteristic(
+          CTRL_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::INDICATE);
+      checkinCharacteristic = service->createCharacteristic(
+          CHECKIN_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::INDICATE);
+      dumpCharacteristic = service->createCharacteristic(
+          DUMP_UUID, NIMBLE_PROPERTY::NOTIFY);
+      adminCharacteristic = service->createCharacteristic(
+          ADMIN_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::INDICATE);
+      if (controlCharacteristic && checkinCharacteristic && dumpCharacteristic && adminCharacteristic) {
+        controlCharacteristic->setCallbacks(new ControlCallbacks());
+        checkinCharacteristic->setCallbacks(new CheckInCallbacks());
+        adminCharacteristic->setCallbacks(new AdminCallbacks());
+        server->start();
+        NimBLEAdvertising *advertising = NimBLEDevice::getAdvertising();
+        if (advertising) {
+          advertising->addServiceUUID(SERVICE_UUID);
+          advertising->enableScanResponse(true);
+          advertising->setMinInterval(800);
+          advertising->setMaxInterval(800);
+          bleReady = true;
+          Serial.println("[BOOT] ble ok");
+          updateAdvertisingFrame();
+        }
+      }
+    }
+  }
+  if (!bleReady) {
+    Serial.println("[BOOT] ble failed");
+  }
+  Serial.println("[BOOT] ready");
 }
 
 void loop() {
