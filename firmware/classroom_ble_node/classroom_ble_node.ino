@@ -6,8 +6,11 @@
 #include <NimBLEDevice.h>
 #include <ArduinoJson.h>
 #include <mbedtls/md.h>
+extern "C" {
+#include <mbedtls/constant_time.h>
+}
 #include <esp_system.h>
-#include <host/ble_hs.h>
+#include <esp_random.h>
 #include <algorithm>
 #include <time.h>
 #include <vector>
@@ -17,12 +20,20 @@
 #define BEACON_COMPANY_ID 0xFFFF
 #endif
 
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+static const uint8_t DEFAULT_RTC_SDA_PIN = SDA;
+static const uint8_t DEFAULT_RTC_SCL_PIN = SCL;
+#else
+static const uint8_t DEFAULT_RTC_SDA_PIN = 21;
+static const uint8_t DEFAULT_RTC_SCL_PIN = 22;
+#endif
+
 #ifndef RTC_SDA_PIN
-#define RTC_SDA_PIN 21
+#define RTC_SDA_PIN DEFAULT_RTC_SDA_PIN
 #endif
 
 #ifndef RTC_SCL_PIN
-#define RTC_SCL_PIN 22
+#define RTC_SCL_PIN DEFAULT_RTC_SCL_PIN
 #endif
 
 static const char *SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
@@ -544,7 +555,7 @@ class CheckInCallbacks : public NimBLECharacteristicCallbacks {
     record[44] = static_cast<uint8_t>(offsetSeconds & 0xff);
     record[45] = static_cast<uint8_t>((offsetSeconds >> 8) & 0xff);
     int8_t peerRssi = -127;
-    ble_hs_conn_rssi(info.getConnHandle(), &peerRssi);
+    ble_gap_conn_rssi(info.getConnHandle(), &peerRssi);
     record[46] = static_cast<uint8_t>(peerRssi);
     record[47] = 0;
     uint8_t digest[32];
@@ -764,7 +775,7 @@ void setup() {
   controlCharacteristic->setCallbacks(new ControlCallbacks());
   checkinCharacteristic->setCallbacks(new CheckInCallbacks());
   adminCharacteristic->setCallbacks(new AdminCallbacks());
-  service->start();
+  server->start();
   NimBLEAdvertising *advertising = NimBLEDevice::getAdvertising();
   advertising->addServiceUUID(SERVICE_UUID);
   advertising->setMinInterval(800);

@@ -53,13 +53,14 @@ jobs:
       - name: Verify 5-file web_bundle
         env:
           EXPECTED_OFFSET: ${{ matrix.expected_bootloader_offset }}
+          PIO_ENV: ${{ matrix.env }}
         run: |
           python - <<'PY'
           import json
           import os
           from pathlib import Path
 
-          bundle = Path("firmware/classroom_ble_node/web_bundle")
+          bundle = Path("firmware/classroom_ble_node/web_bundle") / os.environ["PIO_ENV"]
           expected_files = sorted([
               "bootloader.bin",
               "partitions.bin",
@@ -90,5 +91,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: classroom-ble-web-bundle-${{ matrix.env }}-${{ github.sha }}
-          path: firmware/classroom_ble_node/web_bundle/
+          path: firmware/classroom_ble_node/web_bundle/${{ matrix.env }}/
           if-no-files-found: error

@@ -77,7 +77,8 @@ def _bootloader_offset(env) -> str:
 def export_web_bundle(source, target, env) -> None:
     project_dir = Path(env.subst("$PROJECT_DIR")).resolve()
     build_dir = Path(env.subst("$BUILD_DIR")).resolve()
-    bundle_dir = project_dir / "web_bundle"
+    pio_env = str(env.subst("$PIOENV"))
+    bundle_dir = project_dir / "web_bundle" / pio_env
     bundle_dir.mkdir(parents=True, exist_ok=True)
 
     firmware_src = Path(target[0].get_abspath()).resolve()
