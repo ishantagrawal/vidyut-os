@@ -162,8 +162,12 @@ function AuthenticatedApp() {
 
   const [deferredPrompt, setDeferredPrompt] = useState(null);
   const [showInstallHelp, setShowInstallHelp] = useState(false);
-  const [networkFailure, setNetworkFailure] = useState(() => getRouteDiagnostics().lastFailure);
+  const [networkFailure, setNetworkFailure] = useState(() => {
+    const failure = getRouteDiagnostics().lastFailure;
+    return failure && !failure.suppressed ? failure : null;
+  });
   const [routeSwitching, setRouteSwitching] = useState(false);
+  const [routeRetrying, setRouteRetrying] = useState(false);
   const overlayBackHandlerRef = React.useRef(() => false);
   overlayBackHandlerRef.current = () => {
     if (showInstallHelp) {
@@ -266,7 +270,11 @@ function AuthenticatedApp() {
         localStorage.setItem(TENANT_DOMAIN_STORAGE_KEY, selectedDomain);
       }
       const headers = selectedDomain ? { 'X-Campus-Domain': selectedDomain } : undefined;
-      apiFetch(`${API_URL}/api/tenant`, { headers, signal: controller.signal })
+      apiFetch(`${API_URL}/api/tenant`, {
+        headers,
+        signal: controller.signal,
+        suppressNetworkErrorBanner: true,
+      })
         .then(async (response) => {
           if (!response.ok) throw new Error(`College configuration request failed (${response.status}).`);
           return response.json();
@@ -322,7 +330,7 @@ function AuthenticatedApp() {
     const handleNetworkRecovered = () => {
       setNetworkFailure(null);
       setLoginError((current) => (
-        current && /Could not reach Vidyut servers|Failed routes|timed out|offline|Campus Wi-Fi/i.test(current)
+        current && /Could not reach Vidyut servers|Server unreachable|Failed routes|timed out|offline|Campus Wi-Fi/i.test(current)
           ? null
           : current
       ));
@@ -335,25 +343,32 @@ function AuthenticatedApp() {
     };
   }, []);
 
+  const retryTenantRoute = useCallback(async () => {
+    window.dispatchEvent(new Event('vidyut-route-retry'));
+    const selectedDomain = localStorage.getItem(TENANT_DOMAIN_STORAGE_KEY)
+      || (isNativeApp ? DEFAULT_CAMPUS_DOMAIN : '');
+    const headers = selectedDomain ? { 'X-Campus-Domain': selectedDomain } : undefined;
+    const response = await apiFetch(`${API_URL}/api/tenant`, {
+      headers,
+      suppressNetworkErrorBanner: false,
+    });
+    if (response.ok) {
+      const tenantConfig = await response.json().catch(() => null);
+      if (tenantConfig) {
+        setTenant(tenantConfig);
+        if (isNativeApp && selectedDomain) setTenantDomainConnected(true);
+      }
+      setNetworkFailure(null);
+      setLoginError(null);
+    }
+  }, [isNativeApp]);
+
   const handleSwitchRouteAndRetry = useCallback(async () => {
-    if (routeSwitching) return;
+    if (routeSwitching || routeRetrying) return;
     setRouteSwitching(true);
     try {
       switchToNextApiRoute();
-      window.dispatchEvent(new Event('vidyut-route-retry'));
-      const selectedDomain = localStorage.getItem(TENANT_DOMAIN_STORAGE_KEY)
-        || (isNativeApp ? DEFAULT_CAMPUS_DOMAIN : '');
-      const headers = selectedDomain ? { 'X-Campus-Domain': selectedDomain } : undefined;
-      const response = await apiFetch(`${API_URL}/api/tenant`, { headers });
-      if (response.ok) {
-        const tenantConfig = await response.json().catch(() => null);
-        if (tenantConfig) {
-          setTenant(tenantConfig);
-          if (isNativeApp && selectedDomain) setTenantDomainConnected(true);
-        }
-        setNetworkFailure(null);
-        setLoginError(null);
-      }
+      await retryTenantRoute();
     } catch (error) {
       setNetworkFailure(getRouteDiagnostics().lastFailure || {
         message: extractErrorMessage(error, 'Route retry failed.'),
@@ -362,7 +377,22 @@ function AuthenticatedApp() {
     } finally {
       setRouteSwitching(false);
     }
-  }, [isNativeApp, routeSwitching]);
+  }, [retryTenantRoute, routeRetrying, routeSwitching]);
+
+  const handleRetryNetwork = useCallback(async () => {
+    if (routeSwitching || routeRetrying) return;
+    setRouteRetrying(true);
+    try {
+      await retryTenantRoute();
+    } catch (error) {
+      setNetworkFailure(getRouteDiagnostics().lastFailure || {
+        message: extractErrorMessage(error, 'Route retry failed.'),
+        failedRoutes: error?.failedRoutes || [],
+      });
+    } finally {
+      setRouteRetrying(false);
+    }
+  }, [retryTenantRoute, routeRetrying, routeSwitching]);
 
   const handleStaffLogin = async (event) => {
     event.preventDefault();
@@ -389,7 +419,10 @@ function AuthenticatedApp() {
       setLoginStage('Loading your account');
       const sessionHeaders = new Headers({ Authorization: `Bearer ${data.token}` });
       if (selectedDomain) sessionHeaders.set('X-Campus-Domain', selectedDomain);
-      const accountResponse = await apiFetch(`${API_URL}/api/auth/me`, { headers: sessionHeaders });
+      const accountResponse = await apiFetch(`${API_URL}/api/auth/me`, {
+        headers: sessionHeaders,
+        suppressNetworkErrorBanner: false,
+      });
       const accountData = await accountResponse.json().catch(() => ({}));
       if (!accountResponse.ok || !accountData.user) {
         throw new Error(extractErrorMessage(accountData, 'Your account could not be loaded.'));
@@ -405,7 +438,10 @@ function AuthenticatedApp() {
       if (needsDeviceCheck) {
         setLoginStage('Checking this device');
         try {
-          const deviceResponse = await apiFetch(`${API_URL}/api/attendance-v2/device/status`, { headers: sessionHeaders });
+          const deviceResponse = await apiFetch(`${API_URL}/api/attendance-v2/device/status`, {
+            headers: sessionHeaders,
+            suppressNetworkErrorBanner: true,
+          });
           if (!deviceResponse.ok) {
             const deviceData = await deviceResponse.json().catch(() => ({}));
             console.warn('Student device status will be checked again in the attendance portal:', extractErrorMessage(deviceData));
@@ -493,7 +529,8 @@ function AuthenticatedApp() {
 
     try {
       const response = await apiFetch(`${API_URL}/api/tenant`, {
-        headers: { 'X-Campus-Domain': domain }
+        headers: { 'X-Campus-Domain': domain },
+        suppressNetworkErrorBanner: false,
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(extractErrorMessage(data, 'Could not load this college.'));
@@ -532,7 +569,7 @@ function AuthenticatedApp() {
           credentialStore.removeItem('vidyut_user');
         }
         // Render the cached portal immediately, then validate the session in the background.
-        apiFetch(`${API_URL}/api/auth/me`)
+        apiFetch(`${API_URL}/api/auth/me`, { suppressNetworkErrorBanner: true })
           .then(async (res) => {
             if (!res.ok) throw new Error('Session expired');
             const data = await res.json();
@@ -680,7 +717,10 @@ function AuthenticatedApp() {
     const activeToken = localStorage.getItem('vidyut_session_token')
       || sessionStorage.getItem('vidyut_session_token');
     if (activeToken) {
-      apiFetch(`${API_URL}/api/auth/logout`, { method: 'POST' }).catch(() => {});
+      apiFetch(`${API_URL}/api/auth/logout`, {
+        method: 'POST',
+        suppressNetworkErrorBanner: true,
+      }).catch(() => {});
     }
     clearCache();
     resetPushRegistrationState();
@@ -950,7 +990,9 @@ function AuthenticatedApp() {
             <NetworkErrorBanner
               failure={networkFailure}
               onSwitchRouteAndRetry={handleSwitchRouteAndRetry}
+              onRetry={handleRetryNetwork}
               switching={routeSwitching}
+              retrying={routeRetrying}
               onDismiss={() => setNetworkFailure(null)}
             />
             {loginError && !networkFailure && <div className="ptm-alert-error" role="alert">{loginError}</div>}
@@ -1108,7 +1150,9 @@ function AuthenticatedApp() {
             <NetworkErrorBanner
               failure={networkFailure}
               onSwitchRouteAndRetry={handleSwitchRouteAndRetry}
+              onRetry={handleRetryNetwork}
               switching={routeSwitching}
+              retrying={routeRetrying}
               onDismiss={() => setNetworkFailure(null)}
             />
             {user.role === 'Student' && !studentProfileIncomplete && (

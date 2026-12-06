@@ -16,7 +16,7 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
-import { apiFetch, getRouteDiagnostics, switchToNextApiRoute } from '../api';
+import { apiFetch, switchToNextApiRoute } from '../api';
 import { getCached, setCached } from '../cache';
 import { readSwrCache, writeSwrCache } from '../utils/swrCache';
 import { getHostelOptions, inferHostelWing } from '../hostelOptions';
@@ -229,11 +229,11 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
           const timeoutId = window.setTimeout(() => {
             timedOut = true;
             reqController.abort();
-          }, 20000);
+          }, 75000);
           try {
             const response = await apiFetch(`${apiUrl}/api/attendance-v2${path}`, {
               signal: reqController.signal,
-              suppressNetworkErrorBanner: hasAttendanceCache,
+              suppressNetworkErrorBanner: true,
             });
             const data = await response.json().catch(() => ({}));
             if (!response.ok) {
@@ -244,7 +244,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
             return data;
           } catch (error) {
             if (timedOut) {
-              const timeoutError = new Error('Attendance request timed out after 20 seconds.');
+              const timeoutError = new Error('Attendance request timed out.');
               timeoutError.isTimeout = true;
               throw timeoutError;
             }
@@ -300,7 +300,15 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
       } catch (error) {
         if (!active || controller.signal.aborted || error?.name === 'AbortError') return;
         console.error('Student home attendance sync error:', error);
-        if (hasAttendanceCache) {
+        const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+        const hasFallbackCache = Boolean(
+          hasAttendanceCache
+          || getCached(cKey)
+          || getCached('events')
+          || getCached('notices')
+          || readSwrCache('student_bootstrap')?.data
+        );
+        if (hasFallbackCache || isOffline) {
           setOfflineCached(true);
           if (!retryTimer) {
             retryTimer = window.setTimeout(() => {
@@ -326,7 +334,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
       if (retryTimer) window.clearTimeout(retryTimer);
       activeController?.abort();
     };
-  }, [apiUrl, attHostelKey, attSessionsKey, attSummaryKey, modules?.class_attendance, modules?.hostel_attendance]);
+  }, [apiUrl, attHostelKey, attSessionsKey, attSummaryKey, cKey, modules?.class_attendance, modules?.hostel_attendance]);
   const profileWings = profileHostelOptions.find(
     (hostel) => hostel.name.toLowerCase() === profileDraft.hostel_block.toLowerCase()
   )?.wings || [];
@@ -337,18 +345,25 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const loadStudentDataRef = useRef(null);
 
   // Unified single-call bootstrap loader replacing 6 parallel requests
-  const loadStudentData = useCallback(async () => {
+  const loadStudentData = useCallback(async (options) => {
+    const isManualRetry = Boolean(options && typeof options === 'object' && options.manualRetry === true);
     const complaintVersion = complaintVersionRef.current;
     const eventVersion = eventVersionRef.current;
     const leavePassVersion = leavePassVersionRef.current;
     const attendanceLogVersion = attendanceLogVersionRef.current;
     const hasCache = Boolean(
       getCached(cKey)
+      || getCached(dKey)
       || getCached('events')
+      || getCached('clubs')
+      || getCached('notices')
+      || getCached(leavePassKey)
       || getCached(attSessionsKey)
       || getCached(attSummaryKey)
+      || getCached(attHostelKey)
       || readSwrCache('student_bootstrap')?.data
     );
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
     if (!hasCache) {
       setSyncProgress(0);
       setDataLoading(true);
@@ -358,7 +373,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
     try {
       const res = await apiFetch(
         `${apiUrl}/api/portal/bootstrap?role=Student&user_id=${encodeURIComponent(safeUser.user_id || '')}&hostel_block=${encodeURIComponent(safeUser.hostel_block || 'All')}`,
-        { suppressNetworkErrorBanner: hasCache }
+        { suppressNetworkErrorBanner: !isManualRetry || hasCache || isOffline }
       );
 
       if (res.ok) {
@@ -413,8 +428,9 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
       }
     } catch (error) {
       console.error('Student bootstrap sync error:', error);
-      if (hasCache) {
+      if (hasCache || isOffline) {
         setOfflineCached(true);
+        setSyncError('');
         if (!bootstrapRetryRef.current) {
           bootstrapRetryRef.current = window.setTimeout(() => {
             bootstrapRetryRef.current = null;
@@ -422,25 +438,25 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
           }, 4000);
         }
       } else {
-        const routeInfo = error?.failedRoute ? ` Failed route: ${error.failedRoute}.` : '';
-        setSyncError(`Could not refresh campus data.${routeInfo} You can keep using saved information, retry, or switch route.`);
+        setSyncError('Could not refresh campus data. You can retry or switch route.');
       }
     } finally {
       setDataLoading(false);
     }
-  }, [apiUrl, safeUser.user_id, safeUser.hostel_block, cKey, dKey, attSessionsKey, attSummaryKey, updateComplaints, updateEvents, updateLeavePasses, updateAttendanceLogs, onUserUpdate]);
+  }, [apiUrl, safeUser.user_id, safeUser.hostel_block, cKey, dKey, leavePassKey, attSessionsKey, attSummaryKey, attHostelKey, updateComplaints, updateEvents, updateLeavePasses, updateAttendanceLogs, onUserUpdate]);
 
   useEffect(() => {
     loadStudentDataRef.current = loadStudentData;
-    const timer = window.setTimeout(loadStudentData, 0);
-    window.addEventListener('vidyut-route-retry', loadStudentData);
+    const timer = window.setTimeout(() => void loadStudentData(), 0);
+    const handleRouteRetry = () => void loadStudentData();
+    window.addEventListener('vidyut-route-retry', handleRouteRetry);
     return () => {
       window.clearTimeout(timer);
       if (bootstrapRetryRef.current) {
         window.clearTimeout(bootstrapRetryRef.current);
         bootstrapRetryRef.current = null;
       }
-      window.removeEventListener('vidyut-route-retry', loadStudentData);
+      window.removeEventListener('vidyut-route-retry', handleRouteRetry);
     };
   }, [loadStudentData]);
 
@@ -449,11 +465,16 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
     let active = true;
     const controller = new AbortController();
     let timedOut = false;
+    const hasProfileCache = Boolean(readSwrCache(`profile_requests_${uid}`)?.data);
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
     const timeoutId = window.setTimeout(() => {
       timedOut = true;
       controller.abort();
-    }, 20000);
-    apiFetch(`${apiUrl}/api/profile/requests`, { signal: controller.signal })
+    }, 75000);
+    apiFetch(`${apiUrl}/api/profile/requests`, {
+      signal: controller.signal,
+      suppressNetworkErrorBanner: profileRetry === 0 || hasProfileCache || isOffline,
+    })
       .then(async (res) => {
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.detail || 'Could not load profile change requests.');
@@ -487,7 +508,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
       window.clearTimeout(timeoutId);
       controller.abort();
     };
-  }, [apiUrl, page, safeUser.user_id, onUserUpdate, profileRetry]);
+  }, [apiUrl, page, safeUser.user_id, uid, onUserUpdate, profileRetry]);
 
   const handleProfileRequest = async (e) => {
     e.preventDefault();
@@ -823,24 +844,27 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
             <ProgressBar value={syncProgress} label="Campus sync progress" />
           </div>
         )}
-        {syncError && (
-          <div className="ptm-sync-note error" role="status">
-            <span>
-              {syncError}
-              {getRouteDiagnostics().lastFailure?.routeSummary ? ` (${getRouteDiagnostics().lastFailure.routeSummary})` : ''}
-            </span>
-            <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
+        {syncError && !offlineCached && (
+          <div className="ptm-sync-note error ptm-sync-note--stack" role="status">
+            <span className="ptm-sync-note__text">{syncError}</span>
+            <div className="ptm-sync-note__actions">
               <button
                 type="button"
                 className="ptm-sync-retry"
                 onClick={() => {
                   switchToNextApiRoute();
-                  loadStudentData();
+                  void loadStudentData({ manualRetry: true });
                 }}
               >
                 Switch Route &amp; Retry
               </button>
-              <button type="button" className="ptm-sync-retry" onClick={loadStudentData}>Retry</button>
+              <button
+                type="button"
+                className="ptm-sync-retry"
+                onClick={() => void loadStudentData({ manualRetry: true })}
+              >
+                Retry
+              </button>
             </div>
           </div>
         )}

@@ -1,90 +1,115 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { getRouteDiagnostics } from '../api';
+
+function stripRawUrls(text) {
+  return String(text || '')
+    .replace(/\s*\(Failed routes:[^)]*\)/gi, '')
+    .replace(/https?:\/\/[^\s)]+/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function getCompactAlertMessage(failure) {
+  if (!failure) return '';
+  if (failure.code === 'CAPTIVE_PORTAL') {
+    return 'Campus Wi-Fi sign-in required. Connect in a browser and retry.';
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return 'You appear to be offline. Showing saved campus data.';
+  }
+  const cleaned = stripRawUrls(failure.message);
+  if (!cleaned || /Could not reach Vidyut servers/i.test(cleaned)) {
+    return 'Server unreachable or restarting. Showing saved campus data.';
+  }
+  return cleaned;
+}
 
 export default function NetworkErrorBanner({
   failure,
   onSwitchRouteAndRetry,
+  onRetry,
   switching = false,
+  retrying = false,
   onDismiss,
 }) {
+  const [detailsOpen, setDetailsOpen] = useState(false);
+
   if (!failure) return null;
+
   const diagnostics = getRouteDiagnostics();
   const failedRoutes = Array.isArray(failure.failedRoutes) ? failure.failedRoutes : [];
   const activeRoute = diagnostics.activeRoute;
+  const hasDetails = failedRoutes.length > 0 || Boolean(activeRoute);
+  const busy = switching || retrying;
+  const compactMessage = getCompactAlertMessage(failure);
 
   return (
-    <div
-      className="ptm-alert-error"
-      role="alert"
-      style={{
-        display: 'grid',
-        gap: '8px',
-        marginBottom: '14px',
-      }}
-    >
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
-        <div style={{ fontWeight: 700 }}>
-          Network / Route Unreachable
-        </div>
+    <div className="ptm-alert-error v-net-banner" role="alert">
+      <div className="v-net-banner__head">
+        <div className="v-net-banner__title">Network / Route Unreachable</div>
         {onDismiss && (
           <button
             type="button"
+            className="v-net-banner__dismiss"
             onClick={onDismiss}
             aria-label="Dismiss network error"
-            style={{
-              border: 0,
-              background: 'transparent',
-              color: 'inherit',
-              fontSize: '16px',
-              fontWeight: 700,
-              cursor: 'pointer',
-              lineHeight: 1,
-            }}
           >
             ×
           </button>
         )}
       </div>
 
-      <div style={{ fontWeight: 500, fontSize: '12.5px', lineHeight: 1.45 }}>
-        {failure.message}
-      </div>
+      <p className="v-net-banner__body">{compactMessage}</p>
 
-      {failedRoutes.length > 0 && (
-        <ul
-          style={{
-            margin: 0,
-            paddingLeft: '18px',
-            fontSize: '12px',
-            fontWeight: 500,
-            color: '#991B1B',
-            display: 'grid',
-            gap: '2px',
-          }}
+      {hasDetails && (
+        <button
+          type="button"
+          className="v-net-banner__details-toggle"
+          aria-expanded={detailsOpen}
+          onClick={() => setDetailsOpen((open) => !open)}
         >
-          {failedRoutes.map((route) => (
-            <li key={`${route.id}-${route.baseUrl}`}>
-              <strong>{route.label}</strong> ({route.baseUrl}): {route.reason}
-            </li>
-          ))}
-        </ul>
+          {detailsOpen ? 'Hide details' : 'Details'}
+        </button>
       )}
 
-      {activeRoute && (
-        <div style={{ fontSize: '11.5px', fontWeight: 600, color: '#7F1D1D' }}>
-          Current route: {activeRoute.label} ({activeRoute.baseUrl})
+      {detailsOpen && hasDetails && (
+        <div className="v-net-banner__details">
+          {activeRoute && (
+            <div className="v-net-banner__route-current">
+              Current route: {stripRawUrls(activeRoute.label)}
+            </div>
+          )}
+          {failedRoutes.length > 0 && (
+            <ul className="v-net-banner__details-list">
+              {failedRoutes.map((route, index) => (
+                <li key={`${route.id || 'route'}-${index}`}>
+                  <strong>{stripRawUrls(route.label || route.id)}</strong>: {stripRawUrls(route.reason)}
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
 
-      {onSwitchRouteAndRetry && (
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+      {(onSwitchRouteAndRetry || onRetry) && (
+        <div className="v-net-banner__actions">
+          {onSwitchRouteAndRetry && (
+            <button
+              type="button"
+              className="ptm-btn-secondary v-net-banner__btn"
+              disabled={busy}
+              onClick={onSwitchRouteAndRetry}
+            >
+              {switching ? 'Switching route…' : 'Switch Route & Retry'}
+            </button>
+          )}
           <button
             type="button"
-            className="ptm-btn-secondary"
-            disabled={switching}
-            onClick={onSwitchRouteAndRetry}
+            className="ptm-btn-secondary v-net-banner__btn"
+            disabled={busy}
+            onClick={onRetry || onSwitchRouteAndRetry}
           >
-            {switching ? 'Switching route…' : 'Switch Route & Retry'}
+            {retrying ? 'Retrying…' : 'Retry'}
           </button>
         </div>
       )}

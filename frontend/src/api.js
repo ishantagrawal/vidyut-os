@@ -55,7 +55,8 @@ export const FALLBACK_API_URL = stripTrailingSlashes(DIRECT_API_URL).replace(/\/
 export const API_URL = PRIMARY_API_URL;
 
 const ROUTE_TIMEOUT_MS = 5000;
-const FINAL_ROUTE_TIMEOUT_MS = 30000;
+const FINAL_ROUTE_TIMEOUT_MS = 45000;
+const COLD_START_RECOVERY_TIMEOUT_MS = 45000;
 const ROUTE_CACHE_STORAGE_KEY = 'vidyut_working_api_route_v1';
 const ROUTE_CACHE_TTL_MS = 10 * 60 * 1000;
 
@@ -206,11 +207,13 @@ export function clearCachedApiRoute() {
 
 function getOrderedApiRoutes() {
   const routes = getApiRoutes();
-  if (!Capacitor.isNativePlatform?.() && routes[0]?.baseUrl === '/api') return routes;
   const cachedBase = readCachedRouteBase();
   if (!cachedBase) return routes;
   const cachedRoute = routes.find((route) => route.baseUrl === cachedBase);
   if (!cachedRoute) return routes;
+  if (!Capacitor.isNativePlatform?.() && routes[0]?.baseUrl === '/api') {
+    return [routes[0], cachedRoute, ...routes.filter((route) => route.baseUrl !== '/api' && route.baseUrl !== cachedBase)];
+  }
   return [cachedRoute, ...routes.filter((route) => route.baseUrl !== cachedBase)];
 }
 
@@ -431,6 +434,8 @@ async function performSingleFetch(url, init, headers, timeoutMs, route) {
     if (isUnhealthyProxyResponse(response, route)) {
       const err = new Error(`Route ${route?.label || expectedOrigin} returned HTTP ${response.status}.`);
       err.code = 'NETWORK_BLOCKED';
+      err.status = response.status;
+      err.isColdStartRecoverable = response.status === 502 || response.status === 503 || response.status === 504;
       err.routeReason = `HTTP ${response.status}`;
       throw err;
     }
@@ -449,8 +454,10 @@ async function performSingleFetch(url, init, headers, timeoutMs, route) {
     if (error?.code === 'CAPTIVE_PORTAL' || error?.code === 'NETWORK_BLOCKED') {
       throw error;
     }
+    const rawMsg = String(error?.message || '');
     const isDnsError = error?.code === 'DNS_ERROR'
-      || /dns|unknownhost|err_name_not_resolved/i.test(String(error?.message || ''));
+      || /dns|unknownhost|err_name_not_resolved/i.test(rawMsg);
+    const isTlsError = /ssl|tls|cert|handshake|pkix|err_cert/i.test(rawMsg);
     const err = new Error(
       typeof navigator !== 'undefined' && navigator.onLine === false
         ? 'You appear to be offline. Check your Wi-Fi or mobile data and try again.'
@@ -459,7 +466,9 @@ async function performSingleFetch(url, init, headers, timeoutMs, route) {
     err.code = 'NETWORK_BLOCKED';
     err.routeReason = isDnsError
       ? 'DNS resolution failed'
-      : (typeof navigator !== 'undefined' && navigator.onLine === false ? 'Device offline' : 'Network/connection error');
+      : isTlsError
+        ? 'TLS/certificate error'
+        : (typeof navigator !== 'undefined' && navigator.onLine === false ? 'Device offline' : 'Network/connection error');
     err.cause = error;
     throw err;
   } finally {
@@ -476,13 +485,11 @@ function buildRouteFailureError(attempts, lastError) {
     ? lastError.message
     : typeof navigator !== 'undefined' && navigator.onLine === false
       ? 'You appear to be offline. Check your Wi-Fi or mobile data and try again.'
-      : 'Could not reach Vidyut servers across any route. Check your mobile data/Wi-Fi or switch route and retry.';
-  const finalError = new Error(
-    summary ? `${baseMessage} (Failed routes: ${summary})` : baseMessage,
-  );
+      : 'Server unreachable or restarting. Check your connection or try another route.';
+  const finalError = new Error(baseMessage);
   finalError.code = lastError?.code || 'NETWORK_BLOCKED';
   finalError.failedRoutes = attempts;
-  finalError.failedRoute = primaryAttempt ? `${primaryAttempt.label} (${primaryAttempt.baseUrl})` : '';
+  finalError.failedRoute = primaryAttempt ? primaryAttempt.label : '';
   finalError.routeSummary = summary;
   finalError.cause = lastError;
   return finalError;
@@ -552,23 +559,40 @@ export async function apiFetch(input, init = {}) {
         url: plan.url,
         reason: error?.routeReason || error?.message || 'Request failed',
         code: error?.code || 'NETWORK_BLOCKED',
+        status: error?.status,
+        isColdStartRecoverable: Boolean(error?.isColdStartRecoverable),
       });
     }
   }
 
+  const isColdStartAttempt = (attempt) => attempt.code === 'TIMEOUT' || attempt.isColdStartRecoverable;
+  const nonSameOriginAttempts = failedAttempts.filter((attempt) => attempt.id !== 'same-origin');
+  const coldStartSource = nonSameOriginAttempts.length > 0 ? nonSameOriginAttempts : failedAttempts;
+
   if (
     !response
     && canRoute
-    && failedAttempts.length > 0
-    && failedAttempts.every((attempt) => attempt.code === 'TIMEOUT')
+    && coldStartSource.length > 0
+    && coldStartSource.some(isColdStartAttempt)
+    && (typeof navigator === 'undefined' || navigator.onLine !== false)
     && !init.signal?.aborted
   ) {
-    const recoveryPlans = [
-      { id: 'same-origin-cold-start', label: 'Cold-start recovery (same-origin /api)', baseUrl: '/api' },
+    const isNative = Boolean(Capacitor.isNativePlatform?.());
+    const activeRoute = orderedRoutes[0];
+    const rawRecoveryCandidates = [
+      { id: 'direct-cold-start', label: 'Cold-start recovery (Direct Azure)', baseUrl: DIRECT_API_URL },
+      ...(activeRoute ? [{ id: 'active-cold-start', label: `Cold-start recovery (${activeRoute.label})`, baseUrl: activeRoute.baseUrl }] : []),
+      ...(isNative ? [] : [{ id: 'same-origin-cold-start', label: 'Cold-start recovery (same-origin /api)', baseUrl: '/api' }]),
       { id: 'worker-cold-start', label: 'Cold-start recovery (Cloudflare Worker)', baseUrl: WORKER_API_URL },
     ];
+    const seenRecoveryBases = new Set();
+    const recoveryPlans = rawRecoveryCandidates.filter((candidate) => {
+      if (!candidate.baseUrl || seenRecoveryBases.has(candidate.baseUrl)) return false;
+      seenRecoveryBases.add(candidate.baseUrl);
+      return true;
+    });
     for (const route of recoveryPlans) {
-      if (route.baseUrl === '/api' && Capacitor.isNativePlatform?.()) continue;
+      if (route.baseUrl === '/api' && isNative) continue;
       const url = buildRouteUrl(rawUrl, route.baseUrl);
       if (!url) continue;
       const targetOrigin = originOf(url) || window.location.origin;
@@ -577,7 +601,7 @@ export async function apiFetch(input, init = {}) {
         attemptHeaders.set('Authorization', `Bearer ${credential}`);
       }
       try {
-        response = await performSingleFetch(url, init, attemptHeaders, 25000, route);
+        response = await performSingleFetch(url, init, attemptHeaders, COLD_START_RECOVERY_TIMEOUT_MS, route);
         effectiveOrigin = targetOrigin;
         winningRoute = route;
         break;
@@ -591,6 +615,8 @@ export async function apiFetch(input, init = {}) {
           url,
           reason: error?.routeReason || error?.message || 'Request failed',
           code: error?.code || 'NETWORK_BLOCKED',
+          status: error?.status,
+          isColdStartRecoverable: Boolean(error?.isColdStartRecoverable),
         });
       }
     }
@@ -598,6 +624,10 @@ export async function apiFetch(input, init = {}) {
 
   if (!response) {
     const method = (init.method || 'GET').toUpperCase();
+    const isReadMethod = method === 'GET' || method === 'HEAD';
+    const suppressBanner = init.suppressNetworkErrorBanner !== undefined
+      ? Boolean(init.suppressNetworkErrorBanner)
+      : isReadMethod;
     const apiPath = canRoute
       ? buildRouteUrl(rawUrl, '/api')
       : rawUrl;
@@ -635,9 +665,10 @@ export async function apiFetch(input, init = {}) {
       failedRoutes: failedAttempts,
       failedRoute: routeError.failedRoute,
       routeSummary: routeError.routeSummary,
+      suppressed: suppressBanner,
       timestamp: Date.now(),
     };
-    if (typeof window !== 'undefined' && !init.suppressNetworkErrorBanner) {
+    if (typeof window !== 'undefined' && !suppressBanner) {
       window.dispatchEvent(new CustomEvent('vidyut-network-error', { detail: lastNetworkFailure }));
     }
     throw routeError;

@@ -470,14 +470,14 @@ test('Beacon Manager assigns a room and confirms a signed wireless reset', async
   expect(operations.registrations[1].event).toBe('reset');
 });
 
-test('Cold-start recovery retries same-origin and worker routes after route timeouts', async ({ page }) => {
+test('Cold-start recovery retries direct, same-origin, and worker routes with 45s timeout after route timeouts', async ({ page }) => {
   await page.goto('/app');
   const calls = await page.evaluate(async () => {
     window.__timeoutRouteCalls = [];
     window.__routeTimeoutDurations = [];
     const nativeSetTimeout = window.setTimeout.bind(window);
     window.setTimeout = (callback, delay, ...args) => {
-      if (delay === 5000 || delay === 25000) window.__routeTimeoutDurations.push(delay);
+      if (delay === 5000 || delay === 45000) window.__routeTimeoutDurations.push(delay);
       return nativeSetTimeout(callback, delay, ...args);
     };
     window.fetch = (input) => {
@@ -500,10 +500,12 @@ test('Cold-start recovery retries same-origin and worker routes after route time
   });
   const sameOriginCalls = calls.calls.filter((url) => url === '/api/health');
   const workerCalls = calls.calls.filter((url) => url.includes('edge-api.svnitcampus.in'));
+  const directCalls = calls.calls.filter((url) => url.includes('direct-api.svnitcampus.in'));
   expect(sameOriginCalls).toHaveLength(2);
   expect(workerCalls).toHaveLength(2);
+  expect(directCalls).toHaveLength(2);
   expect(calls.timeoutDurations.filter((duration) => duration === 5000)).toHaveLength(5);
-  expect(calls.timeoutDurations.filter((duration) => duration === 25000)).toHaveLength(2);
+  expect(calls.timeoutDurations.filter((duration) => duration === 45000)).toHaveLength(3);
 });
 
 test('Faculty manual override and Warden roll-call controls are reachable on mobile', async ({ page }) => {
@@ -722,12 +724,18 @@ test('Multi-route API failover caches working worker route and shows Switch Rout
   await page.getByLabel('Password', { exact: true }).fill('test-password');
   await page.getByRole('button', { name: 'Sign in securely' }).click();
 
-  const alertBanner = page.locator('[role="alert"]');
+  const alertBanner = page.locator('.v-net-banner[role="alert"]');
   await expect(alertBanner).toBeVisible();
   await expect(alertBanner).toContainText('Network / Route Unreachable');
+  await expect(alertBanner).not.toContainText('https://');
+  await expect(alertBanner).not.toContainText('Failed routes:');
+  await alertBanner.getByRole('button', { name: 'Details' }).click();
   await expect(alertBanner).toContainText('edge-api.svnitcampus.in');
-  const switchButton = page.getByRole('button', { name: 'Switch Route & Retry' });
+  await alertBanner.getByRole('button', { name: 'Hide details' }).click();
+  const switchButton = alertBanner.getByRole('button', { name: 'Switch Route & Retry' });
+  const retryButton = alertBanner.getByRole('button', { name: 'Retry', exact: true });
   await expect(switchButton).toBeVisible();
+  await expect(retryButton).toBeVisible();
 
   await page.evaluate(() => {
     window.__failAllRoutes = false;
@@ -900,5 +908,140 @@ test('Guard portal has mobile dock clearance and zero horizontal overflow', asyn
   await expect(page.getByRole('heading', { name: 'Gate Security' })).toBeVisible();
   const guardPadding = await page.locator('.ptm-page-wrap').evaluate((el) => parseFloat(getComputedStyle(el).paddingBottom));
   expect(guardPadding).toBeGreaterThanOrEqual(112);
+  await expectNoHorizontalOverflow(page);
+});
+
+test('Failed edge-api.svnitcampus.in silently fails over and NetworkErrorBanner fits cleanly on 360px mobile', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.addInitScript(() => {
+    localStorage.setItem('vidyut_working_api_route_v1', JSON.stringify({
+      baseUrl: 'https://edge-api.svnitcampus.in/api',
+      expiresAt: Date.now() + 600000,
+    }));
+    window.__failoverCalls = [];
+    window.__failAllRoutes = false;
+
+    const json = (data, status = 200) => new Response(JSON.stringify(data), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    });
+
+    window.fetch = async (input) => {
+      const requestUrl = typeof input === 'string' ? input : input.url;
+      const url = new URL(requestUrl, window.location.href);
+      if (!url.pathname.startsWith('/api/')) {
+        return json({});
+      }
+      window.__failoverCalls.push(requestUrl);
+      if (window.__failAllRoutes) {
+        throw new TypeError('Failed to fetch');
+      }
+      if (
+        url.origin === window.location.origin
+        || url.hostname === 'edge-api.svnitcampus.in'
+        || url.hostname === 'api.svnitcampus.in'
+        || url.hostname === 'vidyut-api-proxy.svnitcampus.workers.dev'
+      ) {
+        throw new TypeError('DNS resolution failed');
+      }
+      if (url.hostname === 'direct-api.svnitcampus.in') {
+        if (url.pathname === '/api/tenant') {
+          return json({
+            college_name: 'Direct Backup Campus',
+            college_id: 'TEST',
+            modules: { attendance: true },
+            hostels: [],
+          });
+        }
+        return json({ success: true });
+      }
+      throw new TypeError('Failed to fetch');
+    };
+  });
+
+  await page.goto('/app');
+  await expect(page.getByText('Direct Backup Campus').first()).toBeVisible();
+  await expect(page.locator('.v-net-banner[role="alert"]')).toHaveCount(0);
+
+  // Persisted working backup route is used on subsequent calls
+  const persistedRoute = await page.evaluate(() => JSON.parse(localStorage.getItem('vidyut_working_api_route_v1') || 'null'));
+  expect(persistedRoute?.baseUrl).toBe('https://direct-api.svnitcampus.in/api');
+
+  const subsequentResult = await page.evaluate(async () => {
+    window.__failoverCalls = [];
+    const { apiFetch } = await import('/src/api.js');
+    const res = await apiFetch('/api/health');
+    return { ok: res.ok, calls: window.__failoverCalls };
+  });
+  expect(subsequentResult.ok).toBe(true);
+  expect(subsequentResult.calls.some((u) => u.includes('direct-api.svnitcampus.in/api/health'))).toBe(true);
+
+  // When all routes fail on an explicit user action, banner stays compact (<220px) and fits 360px viewport
+  await page.evaluate(() => {
+    window.__failAllRoutes = true;
+  });
+  await page.getByLabel('Roll number / username').fill('22CE047');
+  await page.getByLabel('Password', { exact: true }).fill('test-password');
+  await page.getByRole('button', { name: 'Sign in securely' }).click();
+
+  const banner = page.locator('.v-net-banner[role="alert"]');
+  await expect(banner).toBeVisible();
+  await expect(banner).not.toContainText('https://');
+  await expect(banner).not.toContainText('Failed routes:');
+
+  const bannerBox = await banner.boundingBox();
+  expect(bannerBox).not.toBeNull();
+  expect(bannerBox.height).toBeLessThan(220);
+
+  const switchBtn = banner.getByRole('button', { name: 'Switch Route & Retry' });
+  const retryBtn = banner.getByRole('button', { name: 'Retry', exact: true });
+  await expect(switchBtn).toBeVisible();
+  await expect(retryBtn).toBeVisible();
+
+  const [switchBox, retryBox] = await Promise.all([switchBtn.boundingBox(), retryBtn.boundingBox()]);
+  expect(switchBox.x).toBeGreaterThanOrEqual(0);
+  expect(switchBox.x + switchBox.width).toBeLessThanOrEqual(360);
+  expect(retryBox.x).toBeGreaterThanOrEqual(0);
+  expect(retryBox.x + retryBox.width).toBeLessThanOrEqual(360);
+  await expectNoHorizontalOverflow(page);
+
+  await banner.getByRole('button', { name: 'Details' }).click();
+  await expect(banner).toContainText('Direct Azure fallback');
+  await banner.getByRole('button', { name: 'Hide details' }).click();
+  const collapsedBox = await banner.boundingBox();
+  expect(collapsedBox.height).toBeLessThan(220);
+});
+
+test('Student inline refresh notice wraps cleanly at 360px with no raw URLs', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await installApiMock(page, 'Student');
+  await page.addInitScript(() => {
+    const baseFetch = window.fetch;
+    window.fetch = async (input, init = {}) => {
+      const requestUrl = typeof input === 'string' ? input : input.url;
+      const url = new URL(requestUrl, window.location.href);
+      if (url.pathname === '/api/portal/bootstrap') {
+        throw new TypeError('Failed to fetch');
+      }
+      return baseFetch(input, init);
+    };
+  });
+  await page.goto('/app');
+  await page.getByLabel('Roll number / username').fill('22CE047');
+  await page.getByLabel('Password', { exact: true }).fill('test-password');
+  await page.getByRole('button', { name: 'Sign in securely' }).click();
+
+  const inlineNotice = page.locator('.ptm-sync-note.error');
+  await expect(inlineNotice).toBeVisible();
+  await expect(inlineNotice).not.toContainText('https://');
+  await expect(page.locator('.v-net-banner[role="alert"]')).toHaveCount(0);
+
+  const switchBtn = inlineNotice.getByRole('button', { name: 'Switch Route & Retry' });
+  const retryBtn = inlineNotice.getByRole('button', { name: 'Retry', exact: true });
+  const [switchBox, retryBox] = await Promise.all([switchBtn.boundingBox(), retryBtn.boundingBox()]);
+  expect(switchBox.x).toBeGreaterThanOrEqual(0);
+  expect(switchBox.x + switchBox.width).toBeLessThanOrEqual(360);
+  expect(retryBox.x).toBeGreaterThanOrEqual(0);
+  expect(retryBox.x + retryBox.width).toBeLessThanOrEqual(360);
   await expectNoHorizontalOverflow(page);
 });

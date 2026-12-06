@@ -26,8 +26,8 @@ import { Button, Icon, ProgressBar, StatusPill } from './ui/DesignSystem';
 import './AttendanceOnlyPortals.css';
 
 const ROOT = '/api/attendance-v2';
-const DEFAULT_REQUEST_TIMEOUT_MS = 20000;
-const STATUS_POLL_TIMEOUT_MS = 20000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 75000;
+const STATUS_POLL_TIMEOUT_MS = 75000;
 
 function isTransientRequestError(error) {
   if (!error || error?.name === 'AbortError') return false;
@@ -406,7 +406,7 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
       setFaceStatus('Blink confirmed. Checking the attendance session…');
       const currentSession = (await requestJson(apiUrl, '/student/open-sessions', {
         signal: controller.signal,
-        timeoutMs: 20000
+        timeoutMs: 75000
       }))
         .find((item) => item.id === session.id);
       if (!currentSession) {
@@ -503,7 +503,7 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
         {
           method: 'POST',
           signal: controller.signal,
-          timeoutMs: 25000,
+          timeoutMs: 75000,
           body: JSON.stringify({
             session_nonce: currentSession.current_nonce,
             credential: {
@@ -1234,7 +1234,7 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
   const [reportDate, setReportDate] = useState(localDateString);
 
   const refreshInFlightRef = useRef(false);
-  const refresh = useCallback(async ({ signal, skipIfInFlight = false } = {}) => {
+  const refresh = useCallback(async ({ signal, skipIfInFlight = false, manualRetry = false } = {}) => {
     if (skipIfInFlight && refreshInFlightRef.current) return;
     refreshInFlightRef.current = true;
     const hasCached = Boolean(
@@ -1248,7 +1248,7 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
         signal,
         timeoutMs: STATUS_POLL_TIMEOUT_MS,
         retryOnTransient: true,
-        suppressNetworkErrorBanner: hasCached,
+        suppressNetworkErrorBanner: !manualRetry || hasCached,
       };
       const requests = [];
       if (modules?.class_attendance) {
