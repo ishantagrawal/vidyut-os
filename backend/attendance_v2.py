@@ -559,8 +559,48 @@ def _validate_scope(scope):
     return normalized
 
 
+def _exec_v2_non_critical(conn, backend, query, description=""):
+    db_exec = backend["db_exec"]
+    if backend["USE_POSTGRES"]:
+        try:
+            db_exec(conn, "SAVEPOINT vidyut_v2_non_critical_ddl")
+            db_exec(conn, query)
+            db_exec(conn, "RELEASE SAVEPOINT vidyut_v2_non_critical_ddl")
+            return True
+        except Exception as exc:
+            logger.warning(
+                "Non-critical attendance-v2 DDL skipped (%s): %s",
+                description or query.strip().splitlines()[0][:80],
+                exc,
+            )
+            try:
+                db_exec(conn, "ROLLBACK TO SAVEPOINT vidyut_v2_non_critical_ddl")
+                db_exec(conn, "RELEASE SAVEPOINT vidyut_v2_non_critical_ddl")
+            except Exception:
+                try:
+                    conn.rollback()
+                    db_exec(conn, "SET lock_timeout = '3s'")
+                    db_exec(conn, "SET statement_timeout = '10s'")
+                except Exception:
+                    pass
+            return False
+    try:
+        db_exec(conn, query)
+        return True
+    except Exception as exc:
+        logger.warning(
+            "Non-critical attendance-v2 DDL skipped (%s): %s",
+            description or query.strip().splitlines()[0][:80],
+            exc,
+        )
+        return False
+
+
 def _sync_v2_rls(conn, backend):
     db_exec = backend["db_exec"]
+    if backend["USE_POSTGRES"]:
+        db_exec(conn, "SET lock_timeout = '3s'")
+        db_exec(conn, "SET statement_timeout = '10s'")
     for table_name, statement in TABLES.items():
         db_exec(conn, statement)
         if table_name == "attendance_v2_beacons":
@@ -583,26 +623,26 @@ def _sync_v2_rls(conn, backend):
         elif table_name == "attendance_v2_enrollment_windows":
             _ensure_column(conn, backend, table_name, "campaign_id", "TEXT NOT NULL DEFAULT ''")
         if backend["USE_POSTGRES"]:
-            db_exec(conn, f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY")
-            db_exec(conn, f"ALTER TABLE {table_name} FORCE ROW LEVEL SECURITY")
-            db_exec(conn, f"DROP POLICY IF EXISTS {table_name}_tenant_isolation ON {table_name}")
-            db_exec(conn, f"""
+            _exec_v2_non_critical(conn, backend, f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY", f"{table_name}.enable_rls")
+            _exec_v2_non_critical(conn, backend, f"ALTER TABLE {table_name} FORCE ROW LEVEL SECURITY", f"{table_name}.force_rls")
+            _exec_v2_non_critical(conn, backend, f"DROP POLICY IF EXISTS {table_name}_tenant_isolation ON {table_name}", f"{table_name}.drop_policy")
+            _exec_v2_non_critical(conn, backend, f"""
                 CREATE POLICY {table_name}_tenant_isolation ON {table_name}
                 USING (college_id = current_setting('app.college_id', true)
                     OR current_setting('app.college_id', true) = '*')
                 WITH CHECK (college_id = current_setting('app.college_id', true)
                     OR current_setting('app.college_id', true) = '*')
-            """)
-            db_exec(conn, f"DROP TRIGGER IF EXISTS {table_name}_set_college_id ON {table_name}")
-            db_exec(conn, f"""
+            """, f"{table_name}.create_policy")
+            _exec_v2_non_critical(conn, backend, f"DROP TRIGGER IF EXISTS {table_name}_set_college_id ON {table_name}", f"{table_name}.drop_trigger")
+            _exec_v2_non_critical(conn, backend, f"""
                 CREATE TRIGGER {table_name}_set_college_id
                 BEFORE INSERT ON {table_name} FOR EACH ROW
                 EXECUTE FUNCTION set_active_college_id()
-            """)
+            """, f"{table_name}.create_trigger")
     for statement in INDEXES:
-        db_exec(conn, statement)
+        _exec_v2_non_critical(conn, backend, statement)
     if backend["USE_POSTGRES"]:
-        db_exec(conn, """
+        _exec_v2_non_critical(conn, backend, """
             DO $$
             BEGIN
                 IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
@@ -615,7 +655,7 @@ def _sync_v2_rls(conn, backend):
                 END IF;
             END
             $$
-        """)
+        """, "v2 revoke anon/authenticated")
 
 
 def _ensure_column(conn, backend, table_name, column_name, definition):
@@ -629,8 +669,11 @@ def _ensure_column(conn, backend, table_name, column_name, definition):
         columns = backend["db_exec"](conn, f"PRAGMA table_info({table_name})").fetchall()
         exists = next((column for column in columns if column["name"] == column_name), None)
     if not exists:
-        backend["db_exec"](
-            conn, f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}"
+        _exec_v2_non_critical(
+            conn,
+            backend,
+            f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}",
+            f"{table_name}.{column_name}",
         )
 
 
@@ -4560,15 +4603,5 @@ def install(app, backend):
                 pass
 
     app.router.lifespan_context = combined_lifespan
-    conn = backend["get_conn"]()
-    try:
-        _sync_v2_rls(conn, backend)
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        logger.exception("Could not initialize additive attendance-v2 tables")
-        raise
-    finally:
-        conn.close()
     app.include_router(router)
     app.include_router(reverse_ble_router)

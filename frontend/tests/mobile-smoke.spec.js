@@ -1045,3 +1045,123 @@ test('Student inline refresh notice wraps cleanly at 360px with no raw URLs', as
   expect(retryBox.x + retryBox.width).toBeLessThanOrEqual(360);
   await expectNoHorizontalOverflow(page);
 });
+
+test('502/503 HTML error pages never trigger Campus Wi-Fi sign-in required and banner stays collapsed', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => {
+    window.__mockApiStatus = 502;
+    const json = (data, status = 200) => new Response(JSON.stringify(data), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    });
+    window.fetch = async (input) => {
+      const requestUrl = typeof input === 'string' ? input : input.url;
+      const url = new URL(requestUrl, window.location.href);
+      if (!url.pathname.startsWith('/api/')) {
+        return json({});
+      }
+      if (url.pathname === '/api/tenant') {
+        return json({
+          college_name: 'Test College',
+          college_id: 'TEST',
+          modules: { attendance: true },
+          hostels: [],
+        });
+      }
+      return new Response('<html><body><h1>502 Bad Gateway</h1></body></html>', {
+        status: window.__mockApiStatus,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    };
+  });
+
+  await page.goto('/app');
+
+  // Verify direct apiFetch classification for 502, 503, 504, 500 HTML vs 200/302 captive portal
+  const classification = await page.evaluate(async () => {
+    const { apiFetch } = await import('/src/api.js');
+    const results = {};
+    for (const status of [502, 503, 504, 500]) {
+      window.__mockApiStatus = status;
+      try {
+        await apiFetch('/api/health', { suppressNetworkErrorBanner: true });
+        results[status] = { threw: false };
+      } catch (err) {
+        results[status] = {
+          threw: true,
+          code: err.code,
+          message: err.message,
+          routeSummary: err.routeSummary,
+        };
+      }
+    }
+
+    // Now test genuine 200 HTML captive portal intercept
+    window.fetch = async () => new Response('<html><body>Campus Wi-Fi Login</body></html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html' },
+    });
+    try {
+      await apiFetch('/api/health', { noFallback: true, suppressNetworkErrorBanner: true });
+      results.captive200 = { threw: false };
+    } catch (err) {
+      results.captive200 = { threw: true, code: err.code, message: err.message };
+    }
+
+    // Now test 302 redirect to a different login host with text/html
+    window.fetch = async () => new Response('<html><body>Redirecting to login</body></html>', {
+      status: 302,
+      headers: {
+        'content-type': 'text/html',
+        location: 'https://wifi-login.campus.local/portal',
+      },
+    });
+    try {
+      await apiFetch('/api/health', { noFallback: true, suppressNetworkErrorBanner: true });
+      results.captive302 = { threw: false };
+    } catch (err) {
+      results.captive302 = { threw: true, code: err.code, message: err.message };
+    }
+
+    return results;
+  });
+
+  for (const status of [502, 503, 504, 500]) {
+    expect(classification[status].threw).toBe(true);
+    expect(classification[status].code).toBe('NETWORK_BLOCKED');
+    expect(classification[status].code).not.toBe('CAPTIVE_PORTAL');
+    expect(classification[status].message).toContain(`Backend server restarting or temporarily unavailable (HTTP ${status})`);
+    expect(classification[status].routeSummary).not.toContain('Captive portal or HTML intercept');
+  }
+  expect(classification.captive200.code).toBe('CAPTIVE_PORTAL');
+  expect(classification.captive302.code).toBe('CAPTIVE_PORTAL');
+
+  // Restore 503 HTML mock and trigger login on the Login page to verify NetworkErrorBanner UI
+  await page.evaluate(() => {
+    window.__mockApiStatus = 503;
+    window.fetch = async (input) => {
+      const requestUrl = typeof input === 'string' ? input : input.url;
+      const url = new URL(requestUrl, window.location.href);
+      if (!url.pathname.startsWith('/api/')) {
+        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('<html><body><h1>503 Service Unavailable</h1></body></html>', {
+        status: 503,
+        headers: { 'content-type': 'text/html' },
+      });
+    };
+  });
+
+  await page.getByLabel('Roll number / username').fill('22CE047');
+  await page.getByLabel('Password', { exact: true }).fill('test-password');
+  await page.getByRole('button', { name: 'Sign in securely' }).click();
+
+  const banner = page.locator('.v-net-banner[role="alert"]');
+  await expect(banner).toBeVisible();
+  await expect(banner).not.toContainText('Campus Wi-Fi sign-in required');
+  await expect(banner).toContainText('Backend server restarting or temporarily unavailable (HTTP 503)');
+
+  const detailsToggle = banner.getByRole('button', { name: 'Details' });
+  await expect(detailsToggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(banner.locator('.v-net-banner__details')).toHaveCount(0);
+});

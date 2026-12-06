@@ -286,35 +286,52 @@ function createCombinedSignal(callerSignal, timeoutMs) {
   };
 }
 
+function isServerErrorStatus(status) {
+  return status === 500 || status === 502 || status === 503 || status === 504 || status >= 520;
+}
+
 function isCaptivePortalResponse(response, expectedOrigin, resolvedUrl = '') {
+  const status = Number(response.status || 0);
+  if (isServerErrorStatus(status)) {
+    return false;
+  }
   if (response.type === 'opaqueredirect') return true;
+  if (status !== 200 && status !== 302) {
+    return false;
+  }
+
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  const isHtml = contentType.includes('text/html');
   const finalUrl = resolvedUrl || response.url;
-  if (finalUrl) {
+  const locationUrl = response.headers?.get?.('location') || '';
+
+  const isDifferentHost = (candidateUrl) => {
+    if (!candidateUrl) return false;
     try {
-      const responseOrigin = new URL(finalUrl, window.location.origin).origin;
-      if (responseOrigin !== expectedOrigin && !ALLOWED_API_ORIGINS.has(responseOrigin)) {
-        return true;
-      }
+      const responseOrigin = new URL(candidateUrl, window.location.origin).origin;
+      return responseOrigin !== expectedOrigin && !ALLOWED_API_ORIGINS.has(responseOrigin);
     } catch {
       return true;
     }
+  };
+
+  const redirectedToDifferentHost = isDifferentHost(finalUrl) || isDifferentHost(locationUrl);
+  if (status === 302) {
+    return redirectedToDifferentHost && (isHtml || !contentType);
   }
-  const contentType = (response.headers.get('content-type') || '').toLowerCase();
-  if (contentType.includes('text/html')) {
-    return true;
-  }
-  return false;
+  return isHtml || redirectedToDifferentHost;
 }
 
 function isUnhealthyProxyResponse(response, route) {
+  const status = Number(response.status || 0);
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
   if (contentType.includes('application/json')) {
     return false;
   }
-  if (route?.id === 'same-origin' && (response.status === 404 || response.status === 405)) {
+  if (route?.id === 'same-origin' && (status === 404 || status === 405)) {
     return true;
   }
-  return response.status === 502 || response.status === 503 || response.status === 504 || response.status >= 520;
+  return isServerErrorStatus(status);
 }
 
 function bytesToBase64(bytes) {
@@ -423,20 +440,28 @@ async function performSingleFetch(url, init, headers, timeoutMs, route) {
     } else {
       response = await fetch(url, { ...init, headers, signal: combo.signal });
     }
+    if (isUnhealthyProxyResponse(response, route)) {
+      const status = Number(response.status || 0);
+      const serverUnavailable = isServerErrorStatus(status);
+      const err = new Error(
+        serverUnavailable
+          ? `Backend server restarting or temporarily unavailable (HTTP ${status}).`
+          : `Route ${route?.label || expectedOrigin} returned HTTP ${status}.`,
+      );
+      err.code = 'NETWORK_BLOCKED';
+      err.status = status;
+      err.isColdStartRecoverable = status === 500 || status === 502 || status === 503 || status === 504;
+      err.routeReason = serverUnavailable
+        ? `Backend server restarting or temporarily unavailable (HTTP ${status})`
+        : `HTTP ${status}`;
+      throw err;
+    }
     if (isCaptivePortalResponse(response, expectedOrigin, resolvedUrl)) {
       const err = new Error(
         'Captive portal login needed. Connect or sign in to your campus Wi-Fi in a browser and try again.',
       );
       err.code = 'CAPTIVE_PORTAL';
       err.routeReason = 'Captive portal or HTML intercept';
-      throw err;
-    }
-    if (isUnhealthyProxyResponse(response, route)) {
-      const err = new Error(`Route ${route?.label || expectedOrigin} returned HTTP ${response.status}.`);
-      err.code = 'NETWORK_BLOCKED';
-      err.status = response.status;
-      err.isColdStartRecoverable = response.status === 502 || response.status === 503 || response.status === 504;
-      err.routeReason = `HTTP ${response.status}`;
       throw err;
     }
     return response;
@@ -481,13 +506,22 @@ function buildRouteFailureError(attempts, lastError) {
     .map((attempt) => `${attempt.label}: ${attempt.reason}`)
     .join(' · ');
   const primaryAttempt = attempts[0];
-  const baseMessage = lastError?.code === 'CAPTIVE_PORTAL'
-    ? lastError.message
-    : typeof navigator !== 'undefined' && navigator.onLine === false
-      ? 'You appear to be offline. Check your Wi-Fi or mobile data and try again.'
-      : 'Server unreachable or restarting. Check your connection or try another route.';
+  const serverAttemptStatus = isServerErrorStatus(Number(lastError?.status || 0))
+    ? Number(lastError.status)
+    : attempts.find((attempt) => isServerErrorStatus(Number(attempt?.status || 0)))?.status;
+  let baseMessage;
+  if (lastError?.code === 'CAPTIVE_PORTAL') {
+    baseMessage = lastError.message;
+  } else if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    baseMessage = 'You appear to be offline. Check your Wi-Fi or mobile data and try again.';
+  } else if (serverAttemptStatus) {
+    baseMessage = `Backend server restarting or temporarily unavailable (HTTP ${serverAttemptStatus}).`;
+  } else {
+    baseMessage = 'Server unreachable or restarting. Check your connection or try another route.';
+  }
   const finalError = new Error(baseMessage);
   finalError.code = lastError?.code || 'NETWORK_BLOCKED';
+  finalError.status = lastError?.status || serverAttemptStatus;
   finalError.failedRoutes = attempts;
   finalError.failedRoute = primaryAttempt ? primaryAttempt.label : '';
   finalError.routeSummary = summary;

@@ -19,6 +19,8 @@ from starlette.requests import Request
 
 import main
 
+main.init_db()
+
 
 def build_request(headers):
     return Request(

@@ -32,9 +32,12 @@ export default function NetworkErrorBanner({
   retrying = false,
   onDismiss,
 }) {
-  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [expandedFailureKey, setExpandedFailureKey] = useState(null);
 
   if (!failure) return null;
+
+  const failureKey = `${failure.timestamp || ''}:${failure.code || ''}:${failure.message || ''}`;
+  const showDetails = expandedFailureKey === failureKey;
 
   const diagnostics = getRouteDiagnostics();
   const failedRoutes = Array.isArray(failure.failedRoutes) ? failure.failedRoutes : [];
@@ -65,14 +68,14 @@ export default function NetworkErrorBanner({
         <button
           type="button"
           className="v-net-banner__details-toggle"
-          aria-expanded={detailsOpen}
-          onClick={() => setDetailsOpen((open) => !open)}
+          aria-expanded={showDetails}
+          onClick={() => setExpandedFailureKey((current) => (current === failureKey ? null : failureKey))}
         >
-          {detailsOpen ? 'Hide details' : 'Details'}
+          {showDetails ? 'Hide details' : 'Details'}
         </button>
       )}
 
-      {detailsOpen && hasDetails && (
+      {showDetails && hasDetails && (
         <div className="v-net-banner__details">
           {activeRoute && (
             <div className="v-net-banner__route-current">

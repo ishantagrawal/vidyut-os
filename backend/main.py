@@ -59,7 +59,11 @@ from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.exceptions import InvalidSignature
-from botocore.exceptions import BotoCoreError
+try:
+    from botocore.exceptions import BotoCoreError
+except ImportError:
+    class BotoCoreError(Exception):
+        pass
 
 try:
     import psycopg2
@@ -74,18 +78,33 @@ DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError,)
 if psycopg2 is not None:
     DB_INTEGRITY_ERRORS += (psycopg2.IntegrityError,)
 
+_DB_INIT_LOCK = threading.Lock()
+_DB_INITIALIZED = False
+
+
+async def _background_startup_init():
+    try:
+        await asyncio.to_thread(ensure_db_initialized)
+        logger.info("Background startup database initialization completed.")
+    except Exception as exc:
+        logger.warning("Background startup database initialization deferred: %s", exc)
+
+
 @asynccontextmanager
 async def app_lifespan(application: FastAPI):
+    init_task = asyncio.create_task(_background_startup_init())
     task = asyncio.create_task(attendance_expiry_worker())
+    application.state.db_init_task = init_task
     application.state.attendance_expiry_task = task
     try:
         yield
     finally:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        for background_task in (init_task, task):
+            background_task.cancel()
+            try:
+                await background_task
+            except asyncio.CancelledError:
+                pass
 
 
 ENVIRONMENT = os.getenv("ENV", os.getenv("ENVIRONMENT", "development")).strip().lower()
@@ -431,9 +450,10 @@ USE_POSTGRES = bool(DATABASE_URL and psycopg2 is not None)
 PG_POOL_SIZE = 8
 PG_POOL_MAX_OVERFLOW = 12
 PG_POOL_RECYCLE_SECONDS = 240
-PG_CONNECT_TIMEOUT_SECONDS = 10
+PG_CONNECT_TIMEOUT_SECONDS = 8
 _PG_CONN_CREATED_AT: Dict[int, float] = {}
 _PG_POOL_LOCK = threading.Lock()
+_PG_POOL_INIT_LOCK = threading.Lock()
 pg_pool = None
 
 
@@ -479,26 +499,41 @@ def _discard_pg_conn(connection_pool, raw_conn) -> None:
         pass
 
 
-if USE_POSTGRES:
-    _db_url = DATABASE_URL
-    if _db_url.startswith("postgres://"):
-        _db_url = _db_url.replace("postgres://", "postgresql://", 1)
-    try:
-        pg_pool = psycopg2.pool.ThreadedConnectionPool(
-            minconn=PG_POOL_SIZE,
-            maxconn=PG_POOL_SIZE + PG_POOL_MAX_OVERFLOW,
-            dsn=_db_url,
-            cursor_factory=RealDictCursor,
-            connect_timeout=PG_CONNECT_TIMEOUT_SECONDS,
-            keepalives=1,
-            keepalives_idle=15,
-            keepalives_interval=5,
-            keepalives_count=3,
-        )
-        logger.info("PostgreSQL ThreadedConnectionPool initialized (8-20 warm connections, pre-ping + 240s recycle)")
-    except Exception as e:
-        logger.warning("Connection pool init fallback (%s)", type(e).__name__)
-        pg_pool = None
+def _normalize_postgres_url(raw_url: str) -> str:
+    if raw_url.startswith("postgres://"):
+        return raw_url.replace("postgres://", "postgresql://", 1)
+    return raw_url
+
+
+def _ensure_pg_pool():
+    global pg_pool
+    if not USE_POSTGRES or pg_pool is not None:
+        return pg_pool
+    with _PG_POOL_INIT_LOCK:
+        if pg_pool is not None:
+            return pg_pool
+        _db_url = _normalize_postgres_url(DATABASE_URL)
+        try:
+            pg_pool = psycopg2.pool.ThreadedConnectionPool(
+                minconn=1,
+                maxconn=PG_POOL_SIZE + PG_POOL_MAX_OVERFLOW,
+                dsn=_db_url,
+                cursor_factory=RealDictCursor,
+                connect_timeout=PG_CONNECT_TIMEOUT_SECONDS,
+                keepalives=1,
+                keepalives_idle=15,
+                keepalives_interval=5,
+                keepalives_count=3,
+            )
+            logger.info(
+                "PostgreSQL ThreadedConnectionPool initialized (1-%s connections, connect_timeout=%ss, pre-ping + 240s recycle)",
+                PG_POOL_SIZE + PG_POOL_MAX_OVERFLOW,
+                PG_CONNECT_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            logger.warning("Connection pool init fallback (%s)", type(e).__name__)
+            pg_pool = None
+        return pg_pool
 
 
 class PooledConnection:
@@ -547,13 +582,14 @@ class PooledConnection:
 
 def get_conn():
     if USE_POSTGRES:
-        if pg_pool is not None:
+        active_pool = pg_pool if pg_pool is not None else _ensure_pg_pool()
+        if active_pool is not None:
             for _attempt in range(3):
                 raw_conn = None
                 try:
-                    raw_conn = pg_pool.getconn()
+                    raw_conn = active_pool.getconn()
                     if getattr(raw_conn, "closed", 0) != 0 or _is_pg_conn_expired(raw_conn):
-                        _discard_pg_conn(pg_pool, raw_conn)
+                        _discard_pg_conn(active_pool, raw_conn)
                         raw_conn = None
                         continue
                     cursor = raw_conn.cursor()
@@ -562,13 +598,11 @@ def get_conn():
                         (ACTIVE_COLLEGE_ID.get(),),
                     )
                     cursor.close()
-                    return PooledConnection(raw_conn, pg_pool)
+                    return PooledConnection(raw_conn, active_pool)
                 except Exception as e:
-                    _discard_pg_conn(pg_pool, raw_conn)
+                    _discard_pg_conn(active_pool, raw_conn)
                     logger.warning("Pooled database pre-ping failed; replacing connection: %s", e)
-        url = DATABASE_URL
-        if url.startswith("postgres://"):
-            url = url.replace("postgres://", "postgresql://", 1)
+        url = _normalize_postgres_url(DATABASE_URL)
         raw_conn = psycopg2.connect(
             url,
             cursor_factory=RealDictCursor,
@@ -1162,8 +1196,93 @@ def _ensure_postgres_composite_primary_key(conn, table_name: str, preferred_key_
     db_exec(conn, f"ALTER TABLE {table_name} ADD PRIMARY KEY ({pk_columns_sql})")
 
 
+def _apply_postgres_ddl_timeouts(conn) -> None:
+    if not USE_POSTGRES:
+        return
+    db_exec(conn, "SET lock_timeout = '3s'")
+    db_exec(conn, "SET statement_timeout = '10s'")
+
+
+def _reset_postgres_ddl_timeouts(conn) -> None:
+    if not USE_POSTGRES:
+        return
+    try:
+        db_exec(conn, "RESET lock_timeout")
+        db_exec(conn, "RESET statement_timeout")
+    except Exception:
+        pass
+
+
+def _exec_non_critical_callable(conn, fn, description: str) -> bool:
+    if USE_POSTGRES:
+        try:
+            db_exec(conn, "SAVEPOINT vidyut_non_critical_ddl")
+            fn()
+            db_exec(conn, "RELEASE SAVEPOINT vidyut_non_critical_ddl")
+            return True
+        except Exception as exc:
+            logger.warning("Non-critical startup DDL skipped (%s): %s", description, exc)
+            try:
+                db_exec(conn, "ROLLBACK TO SAVEPOINT vidyut_non_critical_ddl")
+                db_exec(conn, "RELEASE SAVEPOINT vidyut_non_critical_ddl")
+            except Exception:
+                try:
+                    conn.rollback()
+                    _apply_postgres_ddl_timeouts(conn)
+                except Exception:
+                    pass
+            return False
+    try:
+        fn()
+        return True
+    except Exception as exc:
+        logger.warning("Non-critical startup DDL skipped (%s): %s", description, exc)
+        return False
+
+
+def _exec_non_critical_ddl(conn, query: str, description: str = "") -> bool:
+    label = description or query.strip().splitlines()[0][:80]
+    return _exec_non_critical_callable(conn, lambda: db_exec(conn, query), label)
+
+
+def ensure_db_initialized() -> bool:
+    global _DB_INITIALIZED
+    if _DB_INITIALIZED:
+        return True
+    with _DB_INIT_LOCK:
+        if _DB_INITIALIZED:
+            return True
+        init_db()
+        _DB_INITIALIZED = True
+        return True
+
+
 def init_db():
+    global _DB_INITIALIZED
     conn = get_conn()
+    try:
+        if USE_POSTGRES:
+            _apply_postgres_ddl_timeouts(conn)
+            conn.commit()
+            _apply_postgres_ddl_timeouts(conn)
+        _run_init_db(conn)
+        v2_module = globals().get("_attendance_v2_module")
+        if v2_module is not None:
+            v2_module._sync_v2_rls(conn, globals())
+        conn.commit()
+        _DB_INITIALIZED = True
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        _reset_postgres_ddl_timeouts(conn)
+        conn.close()
+
+
+def _run_init_db(conn):
     db_exec(conn, '''
         CREATE TABLE IF NOT EXISTS users (
             user_id TEXT PRIMARY KEY,
@@ -1241,8 +1360,8 @@ def init_db():
             PRIMARY KEY (college_id, mac_address)
         )
     ''')
-    db_exec(conn, "CREATE INDEX IF NOT EXISTS idx_classroom_sessions_college_started ON classroom_sessions (college_id, started_at)")
-    db_exec(conn, "CREATE INDEX IF NOT EXISTS idx_classroom_attendance_college_session ON classroom_attendance (college_id, session_id)")
+    _exec_non_critical_ddl(conn, "CREATE INDEX IF NOT EXISTS idx_classroom_sessions_college_started ON classroom_sessions (college_id, started_at)")
+    _exec_non_critical_ddl(conn, "CREATE INDEX IF NOT EXISTS idx_classroom_attendance_college_session ON classroom_attendance (college_id, session_id)")
     db_exec(conn, '''
         CREATE TABLE IF NOT EXISTS departments (
             id TEXT PRIMARY KEY,
@@ -1390,9 +1509,10 @@ def init_db():
         )
     ''')
     if USE_POSTGRES:
-        db_exec(
+        _exec_non_critical_ddl(
             conn,
             "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS razorpay_customer_id TEXT NOT NULL DEFAULT ''",
+            "tenants.razorpay_customer_id",
         )
     else:
         tenant_columns = {
@@ -1696,13 +1816,38 @@ def init_db():
     }
     for table_name, key_column in tenant_tables.items():
         if USE_POSTGRES:
-            db_exec(conn, f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS college_id TEXT")
-            db_exec(conn, f"UPDATE {table_name} SET college_id = 'SVNIT' WHERE college_id IS NULL")
-            db_exec(conn, f"ALTER TABLE {table_name} ALTER COLUMN college_id SET NOT NULL")
-            _ensure_postgres_composite_primary_key(conn, table_name, key_column)
-            db_exec(
+            college_id_col = db_fetchone(
+                conn,
+                "SELECT is_nullable FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = ? AND column_name = 'college_id'",
+                (table_name,),
+            )
+            if not college_id_col:
+                _exec_non_critical_ddl(
+                    conn,
+                    f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS college_id TEXT",
+                    f"{table_name}.add_college_id",
+                )
+            if not college_id_col or str(college_id_col.get("is_nullable") or "").upper() != "NO":
+                _exec_non_critical_ddl(
+                    conn,
+                    f"UPDATE {table_name} SET college_id = 'SVNIT' WHERE college_id IS NULL",
+                    f"{table_name}.backfill_college_id",
+                )
+                _exec_non_critical_ddl(
+                    conn,
+                    f"ALTER TABLE {table_name} ALTER COLUMN college_id SET NOT NULL",
+                    f"{table_name}.college_id_not_null",
+                )
+            _exec_non_critical_callable(
+                conn,
+                lambda tn=table_name, kc=key_column: _ensure_postgres_composite_primary_key(conn, tn, kc),
+                f"{table_name}.composite_pk",
+            )
+            _exec_non_critical_ddl(
                 conn,
                 f"CREATE INDEX IF NOT EXISTS idx_{table_name}_college_id ON {table_name} (college_id)",
+                f"idx_{table_name}_college_id",
             )
         else:
             columns = {
@@ -1716,7 +1861,9 @@ def init_db():
                 )
 
     if USE_POSTGRES:
-        db_exec(conn, """
+        _exec_non_critical_ddl(
+            conn,
+            """
             CREATE OR REPLACE FUNCTION set_active_college_id() RETURNS trigger AS $$
             BEGIN
                 NEW.college_id := current_setting('app.college_id', true);
@@ -1726,18 +1873,42 @@ def init_db():
                 RETURN NEW;
             END;
             $$ LANGUAGE plpgsql
-        """)
+            """,
+            "set_active_college_id function",
+        )
         for table_name in (*tenant_tables, "academic_config", "classroom_beacon_settings"):
-            db_exec(conn, f"DROP TRIGGER IF EXISTS {table_name}_set_college_id ON {table_name}")
-            db_exec(conn, f"""
+            _exec_non_critical_ddl(
+                conn,
+                f"DROP TRIGGER IF EXISTS {table_name}_set_college_id ON {table_name}",
+                f"{table_name}.drop_trigger",
+            )
+            _exec_non_critical_ddl(
+                conn,
+                f"""
                 CREATE TRIGGER {table_name}_set_college_id
                 BEFORE INSERT ON {table_name}
                 FOR EACH ROW EXECUTE FUNCTION set_active_college_id()
-            """)
-            db_exec(conn, f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY")
-            db_exec(conn, f"ALTER TABLE {table_name} FORCE ROW LEVEL SECURITY")
-            db_exec(conn, f"DROP POLICY IF EXISTS {table_name}_tenant_isolation ON {table_name}")
-            db_exec(conn, f"""
+                """,
+                f"{table_name}.create_trigger",
+            )
+            _exec_non_critical_ddl(
+                conn,
+                f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY",
+                f"{table_name}.enable_rls",
+            )
+            _exec_non_critical_ddl(
+                conn,
+                f"ALTER TABLE {table_name} FORCE ROW LEVEL SECURITY",
+                f"{table_name}.force_rls",
+            )
+            _exec_non_critical_ddl(
+                conn,
+                f"DROP POLICY IF EXISTS {table_name}_tenant_isolation ON {table_name}",
+                f"{table_name}.drop_policy",
+            )
+            _exec_non_critical_ddl(
+                conn,
+                f"""
                 CREATE POLICY {table_name}_tenant_isolation ON {table_name}
                 USING (
                     college_id = current_setting('app.college_id', true)
@@ -1747,17 +1918,37 @@ def init_db():
                     college_id = current_setting('app.college_id', true)
                     OR current_setting('app.college_id', true) = '*'
                 )
-            """)
+                """,
+                f"{table_name}.create_policy",
+            )
         for global_table in ("tenants", "rate_limit_buckets", "login_lockouts", "revoked_tokens"):
-            db_exec(conn, f"ALTER TABLE {global_table} ENABLE ROW LEVEL SECURITY")
-            db_exec(conn, f"ALTER TABLE {global_table} FORCE ROW LEVEL SECURITY")
-            db_exec(conn, f"DROP POLICY IF EXISTS {global_table}_backend_only ON {global_table}")
-            db_exec(conn, f"""
+            _exec_non_critical_ddl(
+                conn,
+                f"ALTER TABLE {global_table} ENABLE ROW LEVEL SECURITY",
+                f"{global_table}.enable_rls",
+            )
+            _exec_non_critical_ddl(
+                conn,
+                f"ALTER TABLE {global_table} FORCE ROW LEVEL SECURITY",
+                f"{global_table}.force_rls",
+            )
+            _exec_non_critical_ddl(
+                conn,
+                f"DROP POLICY IF EXISTS {global_table}_backend_only ON {global_table}",
+                f"{global_table}.drop_policy",
+            )
+            _exec_non_critical_ddl(
+                conn,
+                f"""
                 CREATE POLICY {global_table}_backend_only ON {global_table}
                 USING (NULLIF(current_setting('app.college_id', true), '') IS NOT NULL)
                 WITH CHECK (NULLIF(current_setting('app.college_id', true), '') IS NOT NULL)
-            """)
-        db_exec(conn, """
+                """,
+                f"{global_table}.create_policy",
+            )
+        _exec_non_critical_ddl(
+            conn,
+            """
             DO $$
             BEGIN
                 IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
@@ -1770,7 +1961,9 @@ def init_db():
                 END IF;
             END
             $$
-        """)
+            """,
+            "revoke anon/authenticated",
+        )
 
     default_modules = dict(TENANT_MODULE_DEFAULTS)
     db_exec(
@@ -1795,15 +1988,11 @@ def init_db():
     )
 
     user_columns = {column[0] for column in db_exec(conn, "SELECT * FROM users LIMIT 0").description}
-    if "division" not in user_columns:
-        db_exec(conn, "ALTER TABLE users ADD COLUMN division TEXT NOT NULL DEFAULT ''")
-    if "wing" not in user_columns:
-        db_exec(conn, "ALTER TABLE users ADD COLUMN wing TEXT")
-    if "guardian_phone" not in user_columns:
-        db_exec(conn, "ALTER TABLE users ADD COLUMN guardian_phone TEXT")
-    if "guardian_whatsapp_consent" not in user_columns:
-        db_exec(conn, "ALTER TABLE users ADD COLUMN guardian_whatsapp_consent INTEGER NOT NULL DEFAULT 0")
     for column_name, column_definition in (
+        ("division", "TEXT NOT NULL DEFAULT ''"),
+        ("wing", "TEXT"),
+        ("guardian_phone", "TEXT"),
+        ("guardian_whatsapp_consent", "INTEGER NOT NULL DEFAULT 0"),
         ("biometric_status", "TEXT NOT NULL DEFAULT 'Unenrolled'"),
         ("biometric_cred_id", "TEXT NOT NULL DEFAULT ''"),
         ("device_hardware_id", "TEXT NOT NULL DEFAULT ''"),
@@ -1818,7 +2007,7 @@ def init_db():
         ("ble_roll_id", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if column_name not in user_columns:
-            db_exec(conn, f"ALTER TABLE users ADD COLUMN {column_name} {column_definition}")
+            _exec_non_critical_ddl(conn, f"ALTER TABLE users ADD COLUMN {column_name} {column_definition}", f"users.{column_name}")
     missing_roll_students = db_exec(
         conn,
         "SELECT college_id, user_id FROM users WHERE role = 'Student' AND (ble_roll_id IS NULL OR ble_roll_id = 0)",
@@ -1832,14 +2021,14 @@ def init_db():
                 (computed_roll, row["college_id"], str(row["user_id"]).upper()),
             )
     if "managed_by" not in user_columns:
-        db_exec(conn, "ALTER TABLE users ADD COLUMN managed_by TEXT NOT NULL DEFAULT ''")
+        _exec_non_critical_ddl(conn, "ALTER TABLE users ADD COLUMN managed_by TEXT NOT NULL DEFAULT ''", "users.managed_by")
     if "password_reset_required" not in user_columns:
-        db_exec(conn, "ALTER TABLE users ADD COLUMN password_reset_required INTEGER NOT NULL DEFAULT 0")
-        db_exec(conn, "UPDATE users SET password_reset_required = 1 WHERE role = 'Student'")
+        if _exec_non_critical_ddl(conn, "ALTER TABLE users ADD COLUMN password_reset_required INTEGER NOT NULL DEFAULT 0", "users.password_reset_required"):
+            db_exec(conn, "UPDATE users SET password_reset_required = 1 WHERE role = 'Student'")
     if "attendance_report_email" not in user_columns:
-        db_exec(conn, "ALTER TABLE users ADD COLUMN attendance_report_email TEXT NOT NULL DEFAULT ''")
+        _exec_non_critical_ddl(conn, "ALTER TABLE users ADD COLUMN attendance_report_email TEXT NOT NULL DEFAULT ''", "users.attendance_report_email")
     if "attendance_report_email_verified" not in user_columns:
-        db_exec(conn, "ALTER TABLE users ADD COLUMN attendance_report_email_verified INTEGER NOT NULL DEFAULT 0")
+        _exec_non_critical_ddl(conn, "ALTER TABLE users ADD COLUMN attendance_report_email_verified INTEGER NOT NULL DEFAULT 0", "users.attendance_report_email_verified")
     warden_rows = db_exec(
         conn,
         "SELECT user_id, hostel_block FROM users WHERE role = 'Warden' AND college_id = ?",
@@ -1875,10 +2064,10 @@ def init_db():
         ("wing_beacons_json", "TEXT NOT NULL DEFAULT '{}'"),
     ):
         if column_name not in hostel_columns:
-            db_exec(conn, f"ALTER TABLE hostels ADD COLUMN {column_name} {column_definition}")
+            _exec_non_critical_ddl(conn, f"ALTER TABLE hostels ADD COLUMN {column_name} {column_definition}", f"hostels.{column_name}")
     tenant_columns = {column[0] for column in db_exec(conn, "SELECT * FROM tenants LIMIT 0").description}
     if "timezone" not in tenant_columns:
-        db_exec(conn, "ALTER TABLE tenants ADD COLUMN timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata'")
+        _exec_non_critical_ddl(conn, "ALTER TABLE tenants ADD COLUMN timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata'", "tenants.timezone")
     pass_columns = {column[0] for column in db_exec(conn, "SELECT * FROM leave_passes LIMIT 0").description}
     for column_name, column_definition in (
         ("parent_phone", "TEXT NOT NULL DEFAULT ''"),
@@ -1901,7 +2090,7 @@ def init_db():
         ("approved_by", "TEXT NOT NULL DEFAULT 'Chief Warden'"),
     ):
         if column_name not in pass_columns:
-            db_exec(conn, f"ALTER TABLE leave_passes ADD COLUMN {column_name} {column_definition}")
+            _exec_non_critical_ddl(conn, f"ALTER TABLE leave_passes ADD COLUMN {column_name} {column_definition}", f"leave_passes.{column_name}")
     session_columns = {column[0] for column in db_exec(conn, "SELECT * FROM attendance_sessions LIMIT 0").description}
     for column_name, column_definition in (
         ("hostel_key", "TEXT NOT NULL DEFAULT ''"),
@@ -1913,13 +2102,13 @@ def init_db():
         ("geofence_max_accuracy_m", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if column_name not in session_columns:
-            db_exec(conn, f"ALTER TABLE attendance_sessions ADD COLUMN {column_name} {column_definition}")
+            _exec_non_critical_ddl(conn, f"ALTER TABLE attendance_sessions ADD COLUMN {column_name} {column_definition}", f"attendance_sessions.{column_name}")
     attendance_columns = {column[0] for column in db_exec(conn, "SELECT * FROM attendance_records LIMIT 0").description}
     if "exception_reason" not in attendance_columns:
-        db_exec(conn, "ALTER TABLE attendance_records ADD COLUMN exception_reason TEXT NOT NULL DEFAULT ''")
+        _exec_non_critical_ddl(conn, "ALTER TABLE attendance_records ADD COLUMN exception_reason TEXT NOT NULL DEFAULT ''", "attendance_records.exception_reason")
     complaint_columns = {column[0] for column in db_exec(conn, "SELECT * FROM complaints LIMIT 0").description}
     if "wing" not in complaint_columns:
-        db_exec(conn, "ALTER TABLE complaints ADD COLUMN wing TEXT")
+        _exec_non_critical_ddl(conn, "ALTER TABLE complaints ADD COLUMN wing TEXT", "complaints.wing")
     db_exec(
         conn,
         "UPDATE users SET password = '' "
@@ -1948,28 +2137,19 @@ def init_db():
         "CREATE INDEX IF NOT EXISTS idx_profile_requests_tenant_student_status ON student_profile_requests (college_id, UPPER(student_id), status, created_at)",
     ]
     for idx_sql in indexes:
-        try:
-            db_exec(conn, idx_sql)
-        except Exception:
-            pass
-    db_exec(
-        conn,
+        _exec_non_critical_ddl(conn, idx_sql)
+    for idx_sql in (
         "DROP INDEX IF EXISTS idx_attendance_hostel_day",
-    )
-    db_exec(
-        conn,
         "CREATE INDEX IF NOT EXISTS idx_attendance_logs_hostel_date_student "
         "ON attendance_logs (college_id, LOWER(hostel_block), date, UPPER(student_id))",
-    )
-    db_exec(conn, "CREATE INDEX IF NOT EXISTS idx_leave_passes_student ON leave_passes (college_id, UPPER(student_id), created_at)")
-    db_exec(conn, "CREATE INDEX IF NOT EXISTS idx_leave_passes_hostel ON leave_passes (college_id, LOWER(hostel_block), status, created_at)")
-    db_exec(conn, "CREATE INDEX IF NOT EXISTS idx_attendance_expiry ON attendance_sessions (college_id, status, closes_at)")
-    db_exec(conn, "CREATE INDEX IF NOT EXISTS idx_attendance_hostel_status ON attendance_sessions (college_id, LOWER(hostel_block), status, closes_at)")
-    db_exec(conn, "CREATE INDEX IF NOT EXISTS idx_attendance_hostel_history ON attendance_sessions (college_id, LOWER(hostel_block), started_at)")
-    db_exec(conn, "CREATE INDEX IF NOT EXISTS idx_attendance_student ON attendance_records (college_id, UPPER(student_id), marked_at)")
-    db_exec(conn, "CREATE INDEX IF NOT EXISTS idx_webauthn_credentials_user ON webauthn_credentials (college_id, UPPER(user_id))")
-    db_exec(conn, "CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_user ON webauthn_challenges (college_id, UPPER(user_id), purpose, expires_at)")
-    for scale_idx_sql in (
+        "CREATE INDEX IF NOT EXISTS idx_leave_passes_student ON leave_passes (college_id, UPPER(student_id), created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_leave_passes_hostel ON leave_passes (college_id, LOWER(hostel_block), status, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_attendance_expiry ON attendance_sessions (college_id, status, closes_at)",
+        "CREATE INDEX IF NOT EXISTS idx_attendance_hostel_status ON attendance_sessions (college_id, LOWER(hostel_block), status, closes_at)",
+        "CREATE INDEX IF NOT EXISTS idx_attendance_hostel_history ON attendance_sessions (college_id, LOWER(hostel_block), started_at)",
+        "CREATE INDEX IF NOT EXISTS idx_attendance_student ON attendance_records (college_id, UPPER(student_id), marked_at)",
+        "CREATE INDEX IF NOT EXISTS idx_webauthn_credentials_user ON webauthn_credentials (college_id, UPPER(user_id))",
+        "CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_user ON webauthn_challenges (college_id, UPPER(user_id), purpose, expires_at)",
         "CREATE INDEX IF NOT EXISTS idx_complaints_college_created_at_desc ON complaints (college_id, created_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_notices_college_created_at_desc ON notices (college_id, created_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_events_college_date_desc ON events (college_id, date DESC)",
@@ -1978,7 +2158,7 @@ def init_db():
         "CREATE INDEX IF NOT EXISTS idx_security_audit_logs_college_created_at_desc ON security_audit_logs (college_id, created_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_users_college_role_user ON users (college_id, role, UPPER(user_id))",
     ):
-        db_exec(conn, scale_idx_sql)
+        _exec_non_critical_ddl(conn, idx_sql)
 
     default_users = [
         ("FOUNDER", DEFAULT_ADMIN_PASS, "Founder & Ad Admin", "Founder", "Platform Creator & Sponsor Manager", "SVNIT", "All", "-", "Admin", "+91-7906771779", "founder@svnit.ac.in", "Platform Admin", "10072007", ""),
@@ -2138,11 +2318,7 @@ def init_db():
                 d,
             )
 
-    conn.commit()
-    conn.close()
-
-
-init_db()
+    return
 
 
 def get_tenant_by_id(college_id: str, fresh: bool = False):
@@ -2859,6 +3035,8 @@ def require_tenant_module(path: str, tenant: dict) -> None:
 
 
 def _prepare_api_request_sync(request: Request, is_open_path: bool):
+    if not USE_POSTGRES and not _DB_INITIALIZED:
+        ensure_db_initialized()
     college_id = resolve_tenant_id(request)
     tenant = get_tenant_by_id(college_id)
     if not tenant:
@@ -2894,6 +3072,8 @@ def _prepare_api_request_sync(request: Request, is_open_path: bool):
 
 @app.middleware("http")
 async def require_authentication(request: Request, call_next):
+    if request.url.path == "/api/health":
+        return await call_next(request)
     open_paths = {
         "/api/auth/login",
         "/api/auth/password-reset-requests",
@@ -2932,6 +3112,16 @@ def root():
         "status": "online",
         "app": "svnitcampus",
         "database_mode": "Cloud PostgreSQL (Pooled)" if USE_POSTGRES else "Local SQLite (WAL)"
+    }
+
+
+@app.get("/api/health")
+def health_check():
+    return {
+        "status": "ok",
+        "app": "svnitcampus",
+        "database_mode": "Cloud PostgreSQL (Pooled)" if USE_POSTGRES else "Local SQLite (WAL)",
+        "db_initialized": _DB_INITIALIZED,
     }
 
 
@@ -5507,11 +5697,11 @@ async def attendance_expiry_worker():
     tenant_token = ACTIVE_COLLEGE_ID.set("*")
     try:
         while True:
+            await asyncio.sleep(30)
             try:
                 await asyncio.to_thread(close_expired_attendance_sessions)
             except Exception:
                 logger.exception("Attendance expiry worker failed; it will retry")
-            await asyncio.sleep(30)
     finally:
         ACTIVE_COLLEGE_ID.reset(tenant_token)
 
@@ -10099,7 +10289,7 @@ def _classroom_firmware_metadata(request: Request) -> dict:
             loaded = json.loads(remote_manifest["Body"].read().decode("utf-8"))
             if isinstance(loaded, dict):
                 manifest = loaded
-        except (BotoCoreError, OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError):
+        except (BotoCoreError, ImportError, OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError):
             logger.exception("Could not load the classroom firmware manifest from R2.")
     if r2_configured:
         image_urls = {
