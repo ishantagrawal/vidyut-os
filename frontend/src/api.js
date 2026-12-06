@@ -637,7 +637,7 @@ export async function apiFetch(input, init = {}) {
       routeSummary: routeError.routeSummary,
       timestamp: Date.now(),
     };
-    if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined' && !init.suppressNetworkErrorBanner) {
       window.dispatchEvent(new CustomEvent('vidyut-network-error', { detail: lastNetworkFailure }));
     }
     throw routeError;

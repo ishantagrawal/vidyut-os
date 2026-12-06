@@ -71,7 +71,7 @@ export default function StaffPortal({ user, apiUrl }) {
         <button className={`ptm-side-btn ${page === 'complaints' ? 'active' : ''}`} onClick={() => setPage('complaints')}>🛠️ Assigned Tickets ({complaints.length})</button>
       </aside>
 
-      <div className="ptm-page-wrap">
+      <div className="ptm-page-wrap pb-28">
         {msg && <div className="ptm-toast" onClick={() => setMsg(null)}>{msg}</div>}
 
         {dataLoading ? (

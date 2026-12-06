@@ -344,7 +344,7 @@ test('Faculty BLE simulator offloads a session and the offline queue replays its
   await expect.poll(() => page.evaluate(() => window.__classroomSyncBatches.length)).toBe(1);
 });
 
-test('Student classroom BLE check-in stores the signed receipt in local cache', async ({ page }) => {
+test('Student classroom BLE check-in auto-scans, stores signed receipt, and uses unified hero/nav UI', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
   await page.addInitScript(() => {
     localStorage.setItem('vidyut_classroom_ble_simulator_v1', JSON.stringify({
@@ -360,13 +360,47 @@ test('Student classroom BLE check-in stores the signed receipt in local cache', 
     }));
   });
   await signIn(page, 'Student');
-  await page.getByRole('button', { name: 'Classroom', exact: true }).click();
-  await page.getByRole('button', { name: 'Scan active classroom beacons' }).click();
+
+  // Single Attendance tab in mobile dock (no duplicate Classroom antenna icon)
+  await expect(page.locator('.v-tab-bar button', { hasText: 'Attendance' })).toHaveCount(1);
+  await expect(page.locator('.v-tab-bar button', { hasText: 'Classroom' })).toHaveCount(0);
+
+  // Unified Attendance hero card with two side-by-side action buttons
+  await expect(page.locator('.ptm-attendance-hero')).toHaveCount(1);
+  const checkInBtn = page.getByRole('button', { name: 'Classroom Check-In (BLE)' });
+  const historyBtn = page.getByRole('button', { name: 'View History' });
+  await expect(checkInBtn).toBeVisible();
+  await expect(historyBtn).toBeVisible();
+  const [checkInBox, historyBox] = await Promise.all([checkInBtn.boundingBox(), historyBtn.boundingBox()]);
+  expect(Math.abs(checkInBox.y - historyBox.y)).toBeLessThan(8);
+
+  // Opening Classroom Check-In auto-scans without needing an extra click
+  await checkInBtn.click();
+  await expect(page.getByRole('button', { name: 'Mark classroom attendance' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Refresh nearby beacons' })).toBeVisible();
   await page.getByRole('button', { name: 'Mark classroom attendance' }).click();
   await expect(page.getByText(/Attendance receipt saved on this device/)).toBeVisible();
   const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('classroom_ble_receipts_22CE047') || '[]'));
   expect(saved).toHaveLength(1);
   expect(saved[0].receipt).toMatch(/^[a-f0-9]{64}$/);
+});
+
+test('Student Classroom BLE shows iOS web notice cleanly when Web Bluetooth is unavailable', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      get: () => 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1',
+    });
+    Object.defineProperty(navigator, 'bluetooth', {
+      configurable: true,
+      get: () => undefined,
+    });
+  });
+  await signIn(page, 'Student');
+  await page.getByRole('button', { name: 'Classroom Check-In (BLE)' }).click();
+  await expect(page.getByText('Use the Vidyut OS Android app for Bluetooth classroom check-in')).toBeVisible();
+  await expect(page.locator('.ptm-alert-error')).toHaveCount(0);
 });
 
 test('Beacon Manager assigns a room and confirms a signed wireless reset', async ({ page }) => {
@@ -810,4 +844,61 @@ test('Offline queue intercepts gate-pass scan offline and replays with X-Idempot
   expect(replayed.pathname).toBe('/api/outpasses/scan');
   expect(replayed.idempotencyKey).toBeTruthy();
   expect(replayed.body?.code).toBe('PASS-OFFLINE.123456.sig');
+});
+
+test('Quiet background refresh keeps cached Student dashboard without red error banners', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installApiMock(page, 'Student');
+  await page.goto('/app');
+  await page.getByLabel('Roll number / username').fill('22CE047');
+  await page.getByLabel('Password', { exact: true }).fill('test-password');
+  await page.getByLabel('Remember me').check();
+  await page.getByRole('button', { name: 'Sign in securely' }).click();
+  await expect(page.getByRole('heading', { name: 'Aarav Patel' })).toBeVisible();
+
+  await page.addInitScript(() => {
+    const baseFetch = window.fetch;
+    window.fetch = async (input, init = {}) => {
+      const requestUrl = typeof input === 'string' ? input : input.url;
+      const url = new URL(requestUrl, window.location.href);
+      if (
+        url.pathname === '/api/portal/bootstrap'
+        || url.pathname.startsWith('/api/attendance-v2/student/')
+      ) {
+        throw new TypeError('Failed to fetch');
+      }
+      return baseFetch(input, init);
+    };
+  });
+
+  await page.reload();
+  await expect(page.getByRole('heading', { name: 'Aarav Patel' })).toBeVisible();
+  await expect(page.getByText('Offline / cached').first()).toBeVisible();
+  await expect(page.locator('.ptm-sync-note.error')).toHaveCount(0);
+  await expect(page.getByText(/Could not refresh attendance status/i)).toHaveCount(0);
+  await expect(page.locator('.v-net-banner[role="alert"]')).toHaveCount(0);
+});
+
+test('Dean Classroom BLE route and mobile dock clearance work cleanly', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await signIn(page, 'Dean');
+  const paddingBottom = await page.locator('.ptm-page-wrap').evaluate((el) => parseFloat(getComputedStyle(el).paddingBottom));
+  expect(paddingBottom).toBeGreaterThanOrEqual(112);
+
+  await page.locator('.v-tab-bar button').filter({ hasText: 'Classroom BLE' }).click();
+  await expect(page.locator('.ptm-section-title', { hasText: 'Academics / Classroom BLE' })).toBeVisible();
+  await expectNoHorizontalOverflow(page);
+});
+
+test('Guard portal has mobile dock clearance and zero horizontal overflow', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installApiMock(page, 'Gate Security');
+  await page.goto('/app');
+  await page.getByLabel('Roll number / username').fill('GateSecurity-01');
+  await page.getByLabel('Password', { exact: true }).fill('test-password');
+  await page.getByRole('button', { name: 'Sign in securely' }).click();
+  await expect(page.getByRole('heading', { name: 'Gate Security' })).toBeVisible();
+  const guardPadding = await page.locator('.ptm-page-wrap').evaluate((el) => parseFloat(getComputedStyle(el).paddingBottom));
+  expect(guardPadding).toBeGreaterThanOrEqual(112);
+  await expectNoHorizontalOverflow(page);
 });

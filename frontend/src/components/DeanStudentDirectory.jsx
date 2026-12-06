@@ -129,7 +129,7 @@ export default function DeanStudentDirectory({ apiUrl, onStudentsChanged }) {
   };
 
   return (
-    <div className="pb-24">
+    <div className="pb-28">
       {message && <div className="ptm-alert-success" role="status">{message}</div>}
       {error && <div className="ptm-alert-error" role="alert">{error}</div>}
 

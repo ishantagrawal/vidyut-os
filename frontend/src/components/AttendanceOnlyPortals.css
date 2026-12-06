@@ -118,7 +118,7 @@
 .av-footnote { color: var(--av-muted); font-size: 10px; line-height: 1.5; text-align: center; }
 @keyframes av-slide-up { from { transform: translateY(28px); opacity: .6; } to { transform: translateY(0); opacity: 1; } }
 @media (max-width: 640px) {
-  .av-root { padding: 18px 12px calc(82px + env(safe-area-inset-bottom)); }
+  .av-root { padding: 18px 12px calc(120px + env(safe-area-inset-bottom)); }
   .av-root button { min-height: 44px; }
   .av-root input:not([type="range"]),.av-root select,.av-root textarea { font-size: 16px; }
   .av-card-grid,.av-form-grid { grid-template-columns: 1fr; }

@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import { apiFetch } from '../api';
 import { readSwrCache, writeSwrCache } from '../utils/swrCache';
 import { scanClassroomBeacons, submitStudentCheckIn } from '../utils/classroomBle';
@@ -8,7 +9,16 @@ function receiptKey(userId) {
   return `classroom_ble_receipts_${String(userId || 'student').toUpperCase()}`;
 }
 
+function isIosWebBrowser() {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  if (Capacitor.isNativePlatform?.()) return false;
+  if (navigator.bluetooth) return false;
+  const ua = navigator.userAgent || '';
+  return /iPad|iPhone|iPod/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+
 export default function StudentClassroomAttendance({ user, apiUrl }) {
+  const iosWebUnsupported = useMemo(() => isIosWebBrowser(), []);
   const [beacons, setBeacons] = useState([]);
   const [selectedBeacon, setSelectedBeacon] = useState(null);
   const [receipts, setReceipts] = useState(() => {
@@ -19,6 +29,7 @@ export default function StudentClassroomAttendance({ user, apiUrl }) {
     }
   });
   const [history, setHistory] = useState(() => readSwrCache('classroom_ble_student_history_v1')?.data?.records || []);
+  const [historyCachedOffline, setHistoryCachedOffline] = useState(false);
   const [loading, setLoading] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -26,26 +37,37 @@ export default function StudentClassroomAttendance({ user, apiUrl }) {
   const loadHistory = useCallback(async () => {
     const cached = readSwrCache('classroom_ble_student_history_v1', { maxAgeMs: 60000 });
     try {
-      const response = await apiFetch(`${apiUrl}/api/student/classroom-attendance`, { method: 'GET' });
+      const response = await apiFetch(`${apiUrl}/api/student/classroom-attendance`, {
+        method: 'GET',
+        suppressNetworkErrorBanner: Boolean(cached?.data?.records),
+      });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.detail || `Attendance history failed (${response.status}).`);
       writeSwrCache('classroom_ble_student_history_v1', data);
       setHistory(data.records || []);
+      setHistoryCachedOffline(false);
     } catch (requestError) {
-      if (!cached?.data?.records) setError(`Synced attendance history could not be loaded: ${requestError.message}`);
+      if (cached?.data?.records) {
+        setHistoryCachedOffline(true);
+      } else {
+        setError(`Synced attendance history could not be loaded: ${requestError.message}`);
+      }
     }
   }, [apiUrl]);
 
-  useEffect(() => {
-    void loadHistory();
-  }, [loadHistory]);
-
-  const scan = async () => {
+  const scan = useCallback(async () => {
+    if (iosWebUnsupported) {
+      setError('');
+      setNotice('');
+      setBeacons([]);
+      setSelectedBeacon(null);
+      return;
+    }
     setError('');
     setNotice('');
     setLoading('scan');
     try {
-      const result = await scanClassroomBeacons({ durationMs: 3500 });
+      const result = await scanClassroomBeacons({ durationMs: 2500 });
       const active = (result.beacons || []).filter((beacon) => beacon.state === 'ACTIVE' && beacon.rssi >= -80);
       setBeacons(active);
       setSelectedBeacon(active[0] || null);
@@ -55,7 +77,17 @@ export default function StudentClassroomAttendance({ user, apiUrl }) {
     } finally {
       setLoading('');
     }
-  };
+  }, [iosWebUnsupported]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void loadHistory();
+      if (!iosWebUnsupported) {
+        void scan();
+      }
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [iosWebUnsupported, loadHistory, scan]);
 
   const markAttendance = async () => {
     if (!selectedBeacon || selectedBeacon.rssi < -80) return;
@@ -93,37 +125,46 @@ export default function StudentClassroomAttendance({ user, apiUrl }) {
 
   return (
     <Card className="ptm-card">
-      <div className="ptm-section-title">Classroom Attendance (BLE Beacon)</div>
+      <div className="ptm-row-between" style={{ alignItems: 'center', gap: 8 }}>
+        <div className="ptm-section-title" style={{ marginBottom: 0 }}>Classroom Attendance (BLE Beacon)</div>
+        {historyCachedOffline && <span className="ptm-cache-badge">Offline / cached</span>}
+      </div>
       <p className="ptm-list-sub">Scan an active classroom beacon and save its signed check-in receipt locally.</p>
-      {error && <div className="ptm-alert-error" role="alert">{error}</div>}
-      {notice && <div className="ptm-alert-success" role="status">{notice}</div>}
-      <Button type="button" variant="secondary" onClick={scan} disabled={loading !== ''}>
-        {loading === 'scan' ? 'Scanning…' : 'Scan active classroom beacons'}
-      </Button>
-      {beacons.length > 0 && (
-        <div className="ptm-list" style={{ marginTop: 12 }}>
-          {beacons.map((beacon) => (
-            <button
-              type="button"
-              className="ptm-list-row"
-              key={beacon.deviceAddress}
-              onClick={() => setSelectedBeacon(beacon)}
-              aria-pressed={selectedBeacon?.deviceAddress === beacon.deviceAddress}
-              style={{ textAlign: 'left', width: '100%', border: 0 }}
-            >
-              <div className="ptm-list-main">
-                <div className="ptm-list-title">{beacon.room_id}</div>
-                <div className="ptm-list-sub">{beacon.rssi} dBm · {beacon.checkedInCount} students checked in</div>
-              </div>
-              <StatusPill tone={beacon.rssi >= -80 ? 'success' : 'warning'}>
-                {beacon.rssi >= -80 ? 'In range' : 'Move closer'}
-              </StatusPill>
-            </button>
-          ))}
-          <Button type="button" onClick={markAttendance} disabled={!selectedBeacon || loading !== ''}>
-            {loading === 'checkin' ? 'Saving attendance…' : 'Mark classroom attendance'}
+      {iosWebUnsupported ? (
+        <p className="ptm-info-note" role="note">Use the Vidyut OS Android app for Bluetooth classroom check-in</p>
+      ) : (
+        <>
+          {error && <div className="ptm-alert-error" role="alert">{error}</div>}
+          {notice && <div className="ptm-alert-success" role="status">{notice}</div>}
+          <Button type="button" variant="secondary" onClick={scan} disabled={loading !== ''}>
+            {loading === 'scan' ? 'Scanning…' : 'Refresh nearby beacons'}
           </Button>
-        </div>
+          {beacons.length > 0 && (
+            <div className="ptm-list" style={{ marginTop: 12 }}>
+              {beacons.map((beacon) => (
+                <button
+                  type="button"
+                  className="ptm-list-row"
+                  key={beacon.deviceAddress}
+                  onClick={() => setSelectedBeacon(beacon)}
+                  aria-pressed={selectedBeacon?.deviceAddress === beacon.deviceAddress}
+                  style={{ textAlign: 'left', width: '100%', border: 0 }}
+                >
+                  <div className="ptm-list-main">
+                    <div className="ptm-list-title">{beacon.room_id}</div>
+                    <div className="ptm-list-sub">{beacon.rssi} dBm · {beacon.checkedInCount} students checked in</div>
+                  </div>
+                  <StatusPill tone={beacon.rssi >= -80 ? 'success' : 'warning'}>
+                    {beacon.rssi >= -80 ? 'In range' : 'Move closer'}
+                  </StatusPill>
+                </button>
+              ))}
+              <Button type="button" onClick={markAttendance} disabled={!selectedBeacon || loading !== ''}>
+                {loading === 'checkin' ? 'Saving attendance…' : 'Mark classroom attendance'}
+              </Button>
+            </div>
+          )}
+        </>
       )}
       <div className="ptm-section-title" style={{ marginTop: 20 }}>On-device receipts</div>
       {receipts.length

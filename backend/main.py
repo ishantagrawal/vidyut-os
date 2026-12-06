@@ -1690,6 +1690,9 @@ def init_db():
         "academic_year_rollovers": "academic_year",
         "security_audit_logs": "log_id",
         "account_deletion_requests": "request_id",
+        "classroom_sessions": "id",
+        "classroom_attendance": "id",
+        "beacon_hardware_nodes": "mac_address",
     }
     for table_name, key_column in tenant_tables.items():
         if USE_POSTGRES:
@@ -1724,7 +1727,7 @@ def init_db():
             END;
             $$ LANGUAGE plpgsql
         """)
-        for table_name in (*tenant_tables, "academic_config"):
+        for table_name in (*tenant_tables, "academic_config", "classroom_beacon_settings"):
             db_exec(conn, f"DROP TRIGGER IF EXISTS {table_name}_set_college_id ON {table_name}")
             db_exec(conn, f"""
                 CREATE TRIGGER {table_name}_set_college_id
@@ -10398,6 +10401,9 @@ def sync_classroom_attendance_batch(payload: Dict[str, Any], request: Request):
         raise HTTPException(status_code=400, detail="Every attendance record must be an object.")
     faculty_id = str(account.get("user_id") or "").strip().upper()
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    ended_at = str(payload.get("ended_at") or now)
+    started_at = str(payload.get("started_at") or ended_at)
+    session_date = started_at.strip()[:10] if len(started_at.strip()) >= 10 else now[:10]
     conn = get_conn()
     push_rolls = []
     try:
@@ -10414,66 +10420,110 @@ def sync_classroom_attendance_batch(payload: Dict[str, Any], request: Request):
                 "total_packets": existing["total_packets"],
                 "verified_count": existing["verified_count"],
                 "flagged_count": existing["flagged_count"],
+                "deduplicated_count": 0,
             }
         if existing:
             raise HTTPException(status_code=409, detail="This classroom session is already being synchronized.")
 
+        sibling_rows = db_exec(
+            conn,
+            """
+            SELECT DISTINCT UPPER(TRIM(a.roll_no)) AS roll_no
+            FROM classroom_attendance a
+            JOIN classroom_sessions s
+              ON s.college_id = a.college_id AND s.session_id = a.session_id
+            WHERE a.college_id = ?
+              AND a.verified = 1
+              AND s.session_id <> ?
+              AND UPPER(TRIM(s.course_code)) = ?
+              AND UPPER(TRIM(s.section)) = ?
+              AND UPPER(TRIM(s.faculty_id)) = ?
+              AND SUBSTR(s.started_at, 1, 10) = ?
+            """,
+            (
+                college_id,
+                session_id,
+                course_code.strip().upper(),
+                section.strip().upper(),
+                faculty_id.strip().upper(),
+                session_date,
+            ),
+        ).fetchall()
+        sibling_verified_rolls = {
+            str(_row_field(row, "roll_no", 0) or "").strip().upper()
+            for row in sibling_rows
+            if _row_field(row, "roll_no", 0)
+        }
+
         flagged_count = 0
         verified_count = 0
+        deduplicated_count = 0
         seen_rolls = set()
         seen_devices = {}
+        inserted_rolls = set()
         for roll_no, device_hash, rssi, signature, _ in validated:
-            prior_roll = seen_devices.get(device_hash)
-            prior_device = next((key for key, value in seen_devices.items() if value == roll_no), None)
+            roll_key = roll_no.strip().upper()
+            device_hash_key = device_hash.strip().lower()
+            prior_roll = seen_devices.get(device_hash_key)
+            prior_device = next((key for key, value in seen_devices.items() if value == roll_key), None)
             duplicate_device = (
-                (prior_roll is not None and prior_roll != roll_no)
-                or (prior_device is not None and prior_device != device_hash)
-                or roll_no in seen_rolls
+                (prior_roll is not None and prior_roll != roll_key)
+                or (prior_device is not None and prior_device != device_hash_key)
+                or roll_key in seen_rolls
             )
             cross_session = db_fetchone(
                 conn,
                 """
                 SELECT roll_no, device_key_hash FROM classroom_attendance
-                WHERE college_id = ? AND session_id <> ? AND (device_key_hash = ? OR roll_no = ?)
+                WHERE college_id = ? AND session_id <> ? AND (LOWER(device_key_hash) = ? OR UPPER(roll_no) = ?)
                 ORDER BY recorded_at DESC LIMIT 1
                 """,
-                (college_id, session_id, device_hash, roll_no),
+                (college_id, session_id, device_hash_key, roll_key),
             )
             if cross_session and (
-                str(cross_session["roll_no"]).upper() != roll_no.upper()
-                or str(cross_session["device_key_hash"]).lower() != device_hash
+                str(_row_field(cross_session, "roll_no", 0) or "").strip().upper() != roll_key
+                or str(_row_field(cross_session, "device_key_hash", 1) or "").strip().lower() != device_hash_key
             ):
                 duplicate_device = True
+            duplicate_sibling = (not duplicate_device) and (roll_key in sibling_verified_rolls)
             if duplicate_device:
                 flagged_count += 1
+                is_verified = 0
+                flag_reason = "duplicate_device"
+            elif duplicate_sibling:
+                deduplicated_count += 1
+                is_verified = 0
+                flag_reason = "duplicate_sibling_beacon"
             else:
                 verified_count += 1
-            seen_rolls.add(roll_no)
-            seen_devices[device_hash] = roll_no
-            db_exec(
-                conn,
-                """
-                INSERT INTO classroom_attendance
-                    (id, college_id, session_id, roll_no, device_key_hash, rssi, beacon_sig, verified, flag_reason, recorded_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    uuid.uuid4().hex,
-                    college_id,
-                    session_id,
-                    roll_no,
-                    device_hash,
-                    rssi,
-                    signature,
-                    0 if duplicate_device else 1,
-                    "duplicate_device" if duplicate_device else "",
-                    now,
-                ),
-            )
-            if not duplicate_device:
+                is_verified = 1
+                flag_reason = ""
+            seen_rolls.add(roll_key)
+            seen_devices[device_hash_key] = roll_key
+            if roll_key not in inserted_rolls:
+                inserted_rolls.add(roll_key)
+                db_exec(
+                    conn,
+                    """
+                    INSERT INTO classroom_attendance
+                        (id, college_id, session_id, roll_no, device_key_hash, rssi, beacon_sig, verified, flag_reason, recorded_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        uuid.uuid4().hex,
+                        college_id,
+                        session_id,
+                        roll_no,
+                        device_hash_key,
+                        rssi,
+                        signature,
+                        is_verified,
+                        flag_reason,
+                        now,
+                    ),
+                )
+            if is_verified:
                 push_rolls.append(roll_no)
-        ended_at = str(payload.get("ended_at") or now)
-        started_at = str(payload.get("started_at") or ended_at)
         db_exec(
             conn,
             """
@@ -10523,6 +10573,7 @@ def sync_classroom_attendance_batch(payload: Dict[str, Any], request: Request):
         "total_packets": len(validated),
         "verified_count": verified_count,
         "flagged_count": flagged_count,
+        "deduplicated_count": deduplicated_count,
     }
 
 

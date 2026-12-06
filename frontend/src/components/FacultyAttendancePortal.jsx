@@ -223,7 +223,7 @@ export default function FacultyAttendancePortal({ user, apiUrl, adminView = fals
   const ticketValid = ticket?.faculty_hmac_ticket && Number(ticket.expires_at) > Math.floor(Date.now() / 1000);
 
   return (
-    <div className="ptm-page-wrap">
+    <div className="ptm-page-wrap pb-28">
       <Card className="ptm-card">
         <div className="ptm-section-title">{adminView ? 'Academics / Classroom BLE' : 'Classroom BLE Attendance'}</div>
         <p className="ptm-list-sub">Start sessions and offload beacon records without classroom Internet access.</p>

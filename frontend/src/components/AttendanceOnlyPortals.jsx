@@ -1230,14 +1230,26 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
   const [enrolling, setEnrolling] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const [offlineCached, setOfflineCached] = useState(false);
   const [reportDate, setReportDate] = useState(localDateString);
 
   const refreshInFlightRef = useRef(false);
   const refresh = useCallback(async ({ signal, skipIfInFlight = false } = {}) => {
     if (skipIfInFlight && refreshInFlightRef.current) return;
     refreshInFlightRef.current = true;
+    const hasCached = Boolean(
+      getCached(summaryKey)
+      || getCached(hostelKey)
+      || getCached(sessionsKey)
+      || getCached(deviceKey)
+    );
     try {
-      const reqOpts = { signal, timeoutMs: STATUS_POLL_TIMEOUT_MS, retryOnTransient: true };
+      const reqOpts = {
+        signal,
+        timeoutMs: STATUS_POLL_TIMEOUT_MS,
+        retryOnTransient: true,
+        suppressNetworkErrorBanner: hasCached,
+      };
       const requests = [];
       if (modules?.class_attendance) {
         requests.push(requestJson(apiUrl, '/student/class-summary', reqOpts).then((data) => {
@@ -1266,10 +1278,16 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
       await Promise.all(requests);
       if (signal?.aborted) return;
       setLastUpdatedAt(Date.now());
+      setOfflineCached(false);
       setError('');
     } catch (loadError) {
       if (loadError?.name === 'AbortError' || signal?.aborted) return;
-      setError(extractErrorMessage(loadError, 'Could not load attendance.'));
+      if (hasCached) {
+        setOfflineCached(true);
+        setError('');
+      } else {
+        setError(extractErrorMessage(loadError, 'Could not load attendance.'));
+      }
     } finally {
       refreshInFlightRef.current = false;
     }
@@ -1352,7 +1370,10 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
             <h1 aria-label="Your attendance">Attendance</h1>
           </div>
         </div>
-        <span className="av-min-pill">College minimum 75%</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+          {offlineCached && <span className="ptm-cache-badge">Offline / cached</span>}
+          <span className="av-min-pill">College minimum 75%</span>
+        </div>
       </header>
 
       {availableTabs.length > 1 && (
@@ -1568,7 +1589,7 @@ function AttendanceHistorySheet({ course, onClose }) {
   );
 }
 
-function AttendanceShell({ title, tabs, tab, setTab, children, error, message, setMessage, bottomTabs = false, onHome }) {
+function AttendanceShell({ title, tabs, tab, setTab, children, error, message, setMessage, bottomTabs = false, onHome, onRetry }) {
   return (
     <div className="av-root">
       <header className="av-heading">
@@ -1580,7 +1601,9 @@ function AttendanceShell({ title, tabs, tab, setTab, children, error, message, s
       {error && (
         <div className="av-error av-inline-error" role="alert">
           <span>{error}</span>
-          <button type="button" className="av-secondary" onClick={() => void refresh()}>Retry</button>
+          {typeof onRetry === 'function' && (
+            <button type="button" className="av-secondary" onClick={() => void onRetry()}>Retry</button>
+          )}
         </div>
       )}
       {message && <button className="av-message" onClick={() => setMessage('')}>{message} ×</button>}
@@ -1873,7 +1896,14 @@ function BeaconManager({ apiUrl, scope }) {
       {error && (
         <div className="av-error av-inline-error" role="alert">
           <span>{error}</span>
-          <button type="button" className="av-secondary" onClick={() => void refresh()}>Retry</button>
+          <button
+            type="button"
+            className="av-secondary"
+            onClick={() => {
+              setError('');
+              void load().catch((loadError) => setError(extractErrorMessage(loadError)));
+            }}
+          >Retry</button>
         </div>
       )}
       <form className="av-form-grid" onSubmit={save}>
@@ -2105,7 +2135,10 @@ function FacultyAttendance({ apiUrl }) {
       { id: 'session', label: 'Class Sessions' },
       { id: 'courses', label: 'Subject Labels' },
       { id: 'reports', label: 'Reports' }
-    ]} tab={tab} setTab={setTab} error={error} message={message} setMessage={setMessage}>
+    ]} tab={tab} setTab={setTab} error={error} message={message} setMessage={setMessage} onRetry={() => {
+      setError('');
+      return reload().catch((loadError) => setError(extractErrorMessage(loadError)));
+    }}>
       {tab === 'courses' && <section className="av-panel">
         <h2>Subject labels</h2>
         <p className="av-subtitle">Optional labels are shared within your college. Class rosters come from student profile divisions.</p>
@@ -2528,11 +2561,20 @@ function ReportEmailSettings({ apiUrl }) {
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
 
-  useEffect(() => {
-    requestJson(apiUrl, '/report-email')
-      .then((result) => { setEmail(result.email || ''); setVerified(result.verified); })
-      .catch((loadError) => setError(extractErrorMessage(loadError)));
+  const loadReportEmail = useCallback(async () => {
+    setError('');
+    try {
+      const result = await requestJson(apiUrl, '/report-email');
+      setEmail(result.email || '');
+      setVerified(result.verified);
+    } catch (loadError) {
+      setError(extractErrorMessage(loadError));
+    }
   }, [apiUrl]);
+
+  useEffect(() => {
+    void loadReportEmail();
+  }, [loadReportEmail]);
 
   const sendCode = async (event) => {
     event.preventDefault();
@@ -2566,7 +2608,7 @@ function ReportEmailSettings({ apiUrl }) {
       {error && (
         <div className="av-error av-inline-error" role="alert">
           <span>{error}</span>
-          <button type="button" className="av-secondary" onClick={() => void refresh()}>Retry</button>
+          <button type="button" className="av-secondary" onClick={() => void loadReportEmail()}>Retry</button>
         </div>
       )}
       {message && <p className="av-success">{message}</p>}
@@ -2645,7 +2687,7 @@ function DailyReportsPanel({ apiUrl, scope, showEmailSettings = true }) {
         {error && (
         <div className="av-error av-inline-error" role="alert">
           <span>{error}</span>
-          <button type="button" className="av-secondary" onClick={() => void refresh()}>Retry</button>
+          <button type="button" className="av-secondary" onClick={() => void load(date)}>Retry</button>
         </div>
       )}
         <div className="av-list">
@@ -2839,7 +2881,10 @@ export function WardenAttendance({ apiUrl, modules, user }) {
       : [...current, beaconId]);
   };
   return (
-    <AttendanceShell title="Warden attendance" tabs={tabs} tab={tab} setTab={setTab} error={error} message={message} setMessage={setMessage}>
+    <AttendanceShell title="Warden attendance" tabs={tabs} tab={tab} setTab={setTab} error={error} message={message} setMessage={setMessage} onRetry={() => {
+      setError('');
+      return reload().catch((loadError) => setError(extractErrorMessage(loadError)));
+    }}>
       {tab === 'rollcall' && <section className={`av-panel${sessions.length ? ' av-live-container' : ''}`}>
         {sessions.length ? (
           <div className="av-live-session-stage">
@@ -2847,7 +2892,7 @@ export function WardenAttendance({ apiUrl, modules, user }) {
               <div><h2>Wing roll call is live</h2><p className="av-subtitle">Record a manual check-in only if a resident cannot use their phone.</p></div>
               <StatusPill tone="live"><span className="av-live-dot" /> LIVE</StatusPill>
             </div>
-            <SessionCards sessions={sessions} onClose={close} onOverride={override} />
+            <SessionCards apiUrl={apiUrl} sessions={sessions} onClose={close} onOverride={override} />
           </div>
         ) : (
           <>

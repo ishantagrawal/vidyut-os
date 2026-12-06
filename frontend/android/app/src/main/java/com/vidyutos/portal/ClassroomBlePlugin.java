@@ -333,7 +333,7 @@ public class ClassroomBlePlugin extends Plugin {
 
     private void performAdminCommand(PluginCall call, BluetoothGatt gatt, GattState state, int rssi) throws Exception {
         String signedPayload = call.getString("signedPayload", "");
-        if (signedPayload.isEmpty() || signedPayload.length() > 480) {
+        if (signedPayload.isEmpty() || signedPayload.getBytes(StandardCharsets.UTF_8).length > 500) {
             throw new IllegalArgumentException("A signed beacon admin payload is required.");
         }
         JSONObject command = new JSONObject(signedPayload);

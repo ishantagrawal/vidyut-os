@@ -109,13 +109,13 @@ def signed_record(roll_no, device_hash, session_id=SESSION_ID, signature_overrid
     }
 
 
-def batch(records):
-    now = datetime.now(timezone.utc).isoformat()
+def batch(records, session_id=SESSION_ID, room_id="LHC-101", course_code="CS101", section="A", started_at=None):
+    now = started_at or datetime.now(timezone.utc).isoformat()
     return {
-        "session_id": SESSION_ID,
-        "room_id": "LHC-101",
-        "course_code": "CS101",
-        "section": "A",
+        "session_id": session_id,
+        "room_id": room_id,
+        "course_code": course_code,
+        "section": section,
         "started_at": now,
         "ended_at": now,
         "records": records,
@@ -182,3 +182,123 @@ def test_faculty_and_student_reports_return_synced_records(classroom_db):
     assert faculty["sessions"][0]["session_id"] == SESSION_ID
     assert student["summary"]["verified_count"] == 1
     assert student["records"][0]["course_code"] == "CS101"
+
+
+def test_sync_deduplicates_overlap_students_across_sibling_beacons(classroom_db):
+    session_a = "aaaa111122223333"
+    session_b = "bbbb444455556666"
+    session_other_course = "cccc777788889999"
+    started = "2026-12-06T09:00:00+00:00"
+
+    res_a = main.sync_classroom_attendance_batch(
+        batch(
+            [
+                signed_record("U123456", "11" * 16, session_id=session_a),
+                signed_record("U222222", "22" * 16, session_id=session_a),
+            ],
+            session_id=session_a,
+            room_id="LHC-101-A",
+            course_code="CS101",
+            section="A",
+            started_at=started,
+        ),
+        request_for(user_id="FAC-1"),
+    )
+    assert res_a["verified_count"] == 2
+    assert res_a["deduplicated_count"] == 0
+
+    res_b = main.sync_classroom_attendance_batch(
+        batch(
+            [
+                signed_record("U123456", "11" * 16, session_id=session_b),
+                signed_record("U333333", "33" * 16, session_id=session_b),
+            ],
+            session_id=session_b,
+            room_id="LHC-101-B",
+            course_code="cs101",
+            section="a",
+            started_at=started,
+        ),
+        request_for(user_id="FAC-1"),
+    )
+    assert res_b["verified_count"] == 1
+    assert res_b["flagged_count"] == 0
+    assert res_b["deduplicated_count"] == 1
+
+    conn = main.get_conn()
+    try:
+        dup_row = conn.execute(
+            "SELECT verified, flag_reason FROM classroom_attendance WHERE session_id = ? AND roll_no = ?",
+            (session_b, "U123456"),
+        ).fetchone()
+        assert dup_row["verified"] == 0
+        assert dup_row["flag_reason"] == "duplicate_sibling_beacon"
+    finally:
+        conn.close()
+
+    student_report = main.get_student_classroom_attendance(request_for(role="Student", user_id="U123456"))
+    assert student_report["summary"]["verified_count"] == 1
+    assert len(student_report["records"]) == 1
+
+    # Different course on the same day is NOT treated as sibling overlap
+    res_other = main.sync_classroom_attendance_batch(
+        batch(
+            [signed_record("U123456", "11" * 16, session_id=session_other_course)],
+            session_id=session_other_course,
+            room_id="LHC-101-B",
+            course_code="CS102",
+            section="A",
+            started_at=started,
+        ),
+        request_for(user_id="FAC-1"),
+    )
+    assert res_other["verified_count"] == 1
+    assert res_other["deduplicated_count"] == 0
+
+
+def test_rbac_restrictions_for_classroom_and_beacon_routes(classroom_db):
+    for role in ("Student", "Warden", "Gate Security"):
+        with pytest.raises(HTTPException) as ticket_err:
+            main.get_classroom_beacon_ticket(request_for(role=role, user_id="USR-1"))
+        assert ticket_err.value.status_code == 403
+
+        with pytest.raises(HTTPException) as sync_err:
+            main.sync_classroom_attendance_batch(batch([]), request_for(role=role, user_id="USR-1"))
+        assert sync_err.value.status_code == 403
+
+        with pytest.raises(HTTPException) as admin_err:
+            main.sign_beacon_admin_command(
+                main.BeaconAdminCommandReq(op="RESET_SESSION"),
+                request_for(role=role, user_id="USR-1"),
+            )
+        assert admin_err.value.status_code == 403
+
+    with pytest.raises(HTTPException) as faculty_admin_err:
+        main.sign_beacon_admin_command(
+            main.BeaconAdminCommandReq(op="RESET_SESSION"),
+            request_for(role="Faculty", user_id="FAC-1"),
+        )
+    assert faculty_admin_err.value.status_code == 403
+
+
+def test_unset_firebase_and_r2_fallbacks_are_safe_noops(monkeypatch):
+    monkeypatch.delenv("FIREBASE_SERVICE_ACCOUNT_JSON", raising=False)
+    for var in (
+        "R2_ENDPOINT_URL",
+        "R2_ACCOUNT_ID",
+        "R2_ACCESS_KEY_ID",
+        "R2_SECRET_ACCESS_KEY",
+        "R2_BUCKET_NAME",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    assert main.send_push_notification("U123456", "Title", "Body") is False
+    apk_resp = main.get_latest_apk_endpoint()
+    assert apk_resp["configured"] is False
+    assert apk_resp["download_url"] is None
+    presign_resp = main.presign_r2_upload(
+        main.PresignUploadReq(scope="student_photo", filename="avatar.jpg"),
+        request_for(role="Student", user_id="U123456"),
+    )
+    assert presign_resp["configured"] is False
+    assert presign_resp["upload_url"] is None

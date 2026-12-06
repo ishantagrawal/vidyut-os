@@ -251,7 +251,8 @@ class TenantSafetyTests(unittest.TestCase):
         }
         rotating_uuid = f"{code}{slot:08X}{signature.hex()}".upper()
         self.assertTrue(attendance._validate_rotating_beacon(beacon, rotating_uuid, main.__dict__, now))
-        self.assertFalse(attendance._validate_rotating_beacon(beacon, rotating_uuid[:-1] + "0", main.__dict__, now))
+        tampered_char = "1" if rotating_uuid.endswith("0") else "0"
+        self.assertFalse(attendance._validate_rotating_beacon(beacon, rotating_uuid[:-1] + tampered_char, main.__dict__, now))
         expired_slot = slot - 2
         expired_signature = main.hmac.new(
             secret,

@@ -711,7 +711,7 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
       />
 
       {/* Main Content Area */}
-      <div className="ptm-page-wrap pb-24">
+      <div className="ptm-page-wrap pb-28">
         {msg && (
           <div className="ptm-toast" onClick={() => setMsg(null)}>
             {msg}
@@ -722,6 +722,10 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
           <GridCardSkeleton count={4} />
         ) : (
           <>
+            {page === 'classroom_ble' && (
+              <FacultyAttendancePortal user={user} apiUrl={apiUrl} adminView />
+            )}
+
             {/* ==========================================
                 1. DEAN DASHBOARD HOME
                 ========================================== */}
@@ -789,9 +793,6 @@ export default function DeanPortal({ apiUrl, user, modules = {}, tenantName = 'V
                       ))}
                       {!pendingEvents.length && !pendingNotices.length && <p className="ptm-empty-state">All caught up. There are no pending approvals.</p>}
                     </section>
-                  )}
-                  {page === 'classroom_ble' && (
-                    <FacultyAttendancePortal user={user} apiUrl={apiUrl} adminView />
                   )}
 
                   {showCampusLife && (

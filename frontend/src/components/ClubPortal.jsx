@@ -330,7 +330,7 @@ export default function ClubPortal({ user, apiUrl }) {
         <button className={`ptm-side-btn ${page === 'notices' ? 'active' : ''}`} onClick={() => setPage('notices')}><span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}><Megaphone size={16} /> Notice Board ({notices.length})</span></button>
       </aside>
 
-      <div className="ptm-page-wrap pb-24">
+      <div className="ptm-page-wrap pb-28">
         {msg && <div className="ptm-toast" onClick={() => setMsg(null)}>{msg}</div>}
 
         {dataLoading ? (

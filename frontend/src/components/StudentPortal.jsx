@@ -115,6 +115,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const [rsvpPending, setRsvpPending] = useState(false);
   const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
   const [syncError, setSyncError] = useState('');
+  const [offlineCached, setOfflineCached] = useState(false);
   const [profileRequests, setProfileRequests] = useState(() => readSwrCache(`profile_requests_${uid}`)?.data || []);
   const [profileLoading, setProfileLoading] = useState(false);
   const [profileSubmitting, setProfileSubmitting] = useState(false);
@@ -205,11 +206,20 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
     let active = true;
     let inFlight = false;
     let activeController = null;
+    let retryTimer = null;
     const loadHomeAttendance = async () => {
       if (inFlight || !active) return;
       inFlight = true;
       const controller = new AbortController();
       activeController = controller;
+      const hasAttendanceCache = Boolean(
+        getCached(attSessionsKey)
+        || getCached(attSummaryKey)
+        || getCached(attHostelKey)
+        || readSwrCache(attSessionsKey)?.data
+        || readSwrCache(attSummaryKey)?.data
+        || readSwrCache(attHostelKey)?.data
+      );
       try {
         const fetchOnce = async (path) => {
           const reqController = new AbortController();
@@ -221,7 +231,10 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
             reqController.abort();
           }, 20000);
           try {
-            const response = await apiFetch(`${apiUrl}/api/attendance-v2${path}`, { signal: reqController.signal });
+            const response = await apiFetch(`${apiUrl}/api/attendance-v2${path}`, {
+              signal: reqController.signal,
+              suppressNetworkErrorBanner: hasAttendanceCache,
+            });
             const data = await response.json().catch(() => ({}));
             if (!response.ok) {
               const error = new Error(data.detail || `Attendance request failed (${response.status}).`);
@@ -269,20 +282,35 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
           if (kind === 'sessions') {
             setHomeOpenSessions(data);
             setCached(attSessionsKey, data);
+            writeSwrCache(attSessionsKey, data);
           }
           if (kind === 'class') {
             setHomeClassSummary(data);
             setCached(attSummaryKey, data);
+            writeSwrCache(attSummaryKey, data);
           }
           if (kind === 'hostel') {
             setHomeHostelHistory(data);
             setCached(attHostelKey, data);
+            writeSwrCache(attHostelKey, data);
           }
         });
+        setOfflineCached(false);
+        setSyncError((current) => (current.includes('attendance status') ? '' : current));
       } catch (error) {
         if (!active || controller.signal.aborted || error?.name === 'AbortError') return;
         console.error('Student home attendance sync error:', error);
-        setSyncError('Could not refresh attendance status. Open Attendance to retry.');
+        if (hasAttendanceCache) {
+          setOfflineCached(true);
+          if (!retryTimer) {
+            retryTimer = window.setTimeout(() => {
+              retryTimer = null;
+              if (active && !document.hidden) void loadHomeAttendance();
+            }, 3000);
+          }
+        } else {
+          setSyncError('Could not refresh attendance status. Open Attendance to retry.');
+        }
       } finally {
         if (activeController === controller) activeController = null;
         inFlight = false;
@@ -295,6 +323,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
     return () => {
       active = false;
       window.clearInterval(timer);
+      if (retryTimer) window.clearTimeout(retryTimer);
       activeController?.abort();
     };
   }, [apiUrl, attHostelKey, attSessionsKey, attSummaryKey, modules?.class_attendance, modules?.hostel_attendance]);
@@ -304,13 +333,22 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const profileSelectedWing = profileDraft.wing
     || inferHostelWing(profileDraft.room, profileWings);
 
+  const bootstrapRetryRef = useRef(null);
+  const loadStudentDataRef = useRef(null);
+
   // Unified single-call bootstrap loader replacing 6 parallel requests
   const loadStudentData = useCallback(async () => {
     const complaintVersion = complaintVersionRef.current;
     const eventVersion = eventVersionRef.current;
     const leavePassVersion = leavePassVersionRef.current;
     const attendanceLogVersion = attendanceLogVersionRef.current;
-    const hasCache = Boolean(getCached(cKey) || getCached('events'));
+    const hasCache = Boolean(
+      getCached(cKey)
+      || getCached('events')
+      || getCached(attSessionsKey)
+      || getCached(attSummaryKey)
+      || readSwrCache('student_bootstrap')?.data
+    );
     if (!hasCache) {
       setSyncProgress(0);
       setDataLoading(true);
@@ -319,11 +357,14 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
 
     try {
       const res = await apiFetch(
-        `${apiUrl}/api/portal/bootstrap?role=Student&user_id=${encodeURIComponent(safeUser.user_id || '')}&hostel_block=${encodeURIComponent(safeUser.hostel_block || 'All')}`
+        `${apiUrl}/api/portal/bootstrap?role=Student&user_id=${encodeURIComponent(safeUser.user_id || '')}&hostel_block=${encodeURIComponent(safeUser.hostel_block || 'All')}`,
+        { suppressNetworkErrorBanner: hasCache }
       );
 
       if (res.ok) {
         const d = await res.json();
+        writeSwrCache('student_bootstrap', d);
+        setOfflineCached(false);
 
         const fetchedComplaints = d.complaints || [];
         if (complaintVersion === complaintVersionRef.current) {
@@ -372,18 +413,33 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
       }
     } catch (error) {
       console.error('Student bootstrap sync error:', error);
-      const routeInfo = error?.failedRoute ? ` Failed route: ${error.failedRoute}.` : '';
-      setSyncError(`Could not refresh campus data.${routeInfo} You can keep using saved information, retry, or switch route.`);
+      if (hasCache) {
+        setOfflineCached(true);
+        if (!bootstrapRetryRef.current) {
+          bootstrapRetryRef.current = window.setTimeout(() => {
+            bootstrapRetryRef.current = null;
+            void loadStudentDataRef.current?.();
+          }, 4000);
+        }
+      } else {
+        const routeInfo = error?.failedRoute ? ` Failed route: ${error.failedRoute}.` : '';
+        setSyncError(`Could not refresh campus data.${routeInfo} You can keep using saved information, retry, or switch route.`);
+      }
     } finally {
       setDataLoading(false);
     }
-  }, [apiUrl, safeUser.user_id, safeUser.hostel_block, cKey, dKey, updateComplaints, updateEvents, updateLeavePasses, updateAttendanceLogs, onUserUpdate]);
+  }, [apiUrl, safeUser.user_id, safeUser.hostel_block, cKey, dKey, attSessionsKey, attSummaryKey, updateComplaints, updateEvents, updateLeavePasses, updateAttendanceLogs, onUserUpdate]);
 
   useEffect(() => {
+    loadStudentDataRef.current = loadStudentData;
     const timer = window.setTimeout(loadStudentData, 0);
     window.addEventListener('vidyut-route-retry', loadStudentData);
     return () => {
       window.clearTimeout(timer);
+      if (bootstrapRetryRef.current) {
+        window.clearTimeout(bootstrapRetryRef.current);
+        bootstrapRetryRef.current = null;
+      }
       window.removeEventListener('vidyut-route-retry', loadStudentData);
     };
   }, [loadStudentData]);
@@ -711,8 +767,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   );
   const mobileNavItems = [
     { id: 'home', label: 'Home', icon: 'home' },
-    { id: 'classroom-shortcut', label: 'Classroom', icon: 'attendance' },
-    ...((showAttendanceV2 || showAttendance) ? [{ id: 'attendance-shortcut', label: 'Attendance', icon: 'attendance' }] : []),
+    { id: 'attendance-shortcut', label: 'Attendance', icon: 'attendance' },
     ...(showEvents ? [{ id: 'campus-shortcut', label: 'Campus', icon: 'calendar' }] : []),
     ...(showGrievances && !isDayScholar ? [{ id: 'requests-shortcut', label: 'Requests', icon: 'file' }] : []),
     { id: 'profile', label: 'Profile', icon: 'user' }
@@ -720,16 +775,15 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const mobileActive = (
     page === 'home' ? 'home'
       : page === 'profile' ? 'profile'
-        : page === 'classroom_ble' ? 'classroom-shortcut'
-        : ['attendance', 'attendance_v2'].includes(page) ? 'attendance-shortcut'
+        : ['classroom_ble', 'attendance', 'attendance_v2'].includes(page) ? 'attendance-shortcut'
           : ['events_list', 'event_detail', 'clubs_list', 'club_detail', 'calendar', 'notices', 'notice_detail'].includes(page) ? 'campus-shortcut'
             : ['new_complaint', 'my_complaints', 'ticket_detail'].includes(page) ? 'requests-shortcut'
               : 'home'
   );
   const handleMobileNav = (tab) => {
-    if (tab === 'attendance-shortcut') setPage(showAttendanceV2 ? 'attendance_v2' : 'attendance');
-    else if (tab === 'classroom-shortcut') setPage('classroom_ble');
-    else if (tab === 'campus-shortcut') setPage('events_list');
+    if (tab === 'attendance-shortcut') {
+      setPage(showAttendanceV2 ? 'attendance_v2' : showAttendance ? 'attendance' : 'classroom_ble');
+    } else if (tab === 'campus-shortcut') setPage('events_list');
     else if (tab === 'requests-shortcut') setPage('my_complaints');
     else if (tab === 'profile') openProfile();
     else setPage(tab);
@@ -760,7 +814,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
         className="ptm-student-sidebar"
       />
 
-      <div className="ptm-page-wrap pb-24">
+      <div className="ptm-page-wrap pb-28">
         {msg && <div className="ptm-toast" onClick={() => setMsg(null)}>{msg}</div>}
         {dataLoading && (
           <div className="ptm-sync-progress" role="status" aria-label="Syncing campus updates">
@@ -809,30 +863,30 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                   </button>
                 </section>
 
-                {showAttendanceV2 && (
-                  <section className="ptm-attendance-hero">
-                    <div className="ptm-attendance-hero-copy">
-                      <span className="ptm-live-badge"><i /> {latestHomeSession ? 'Attendance open' : 'Attendance'}</span>
-                      <h2>{latestHomeSession?.course_title || latestHomeSession?.course_code || (latestHomeSession ? 'Hostel roll call' : 'Your attendance')}</h2>
-                      <p>{latestHomeSession
-                        ? `${latestHomeSession.beacon?.name || latestHomeSession.wing_name || 'Campus'}${homeSessionTime ? ` · ${homeSessionTime}` : ''}`
-                        : 'No live session right now. Check your class and hostel attendance history.'}</p>
-                    </div>
-                    <Button type="button" onClick={() => setPage('attendance_v2')}>
-                      <Icon name="attendance" /> {latestHomeSession ? 'Mark attendance' : 'View attendance'}
-                    </Button>
-                  </section>
-                )}
-
                 <section className="ptm-attendance-hero">
                   <div className="ptm-attendance-hero-copy">
-                    <span className="ptm-live-badge"><i /> Bluetooth · offline ready</span>
-                    <h2>Classroom Attendance (BLE Beacon)</h2>
-                    <p>Check in near an active classroom beacon and keep your signed receipt on this device.</p>
+                    <div className="ptm-row-between" style={{ alignItems: 'center', gap: 8 }}>
+                      <span className="ptm-live-badge"><i /> {latestHomeSession ? 'Attendance open' : 'Attendance · BLE ready'}</span>
+                      {offlineCached && !syncError && <span className="ptm-cache-badge">Offline / cached</span>}
+                    </div>
+                    <h2>{latestHomeSession?.course_title || latestHomeSession?.course_code || (latestHomeSession ? 'Hostel roll call' : 'Your attendance')}</h2>
+                    <p>{latestHomeSession
+                      ? `${latestHomeSession.beacon?.name || latestHomeSession.wing_name || 'Campus'}${homeSessionTime ? ` · ${homeSessionTime}` : ''}`
+                      : 'Check in near an active classroom BLE beacon or review your class and hostel attendance history.'}</p>
                   </div>
-                  <Button type="button" onClick={() => setPage('classroom_ble')}>
-                    <Icon name="attendance" /> Open Classroom BLE
-                  </Button>
+                  <div className="ptm-attendance-hero-actions">
+                    <Button type="button" onClick={() => setPage('classroom_ble')}>
+                      <Icon name="attendance" /> Classroom Check-In (BLE)
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      className="ptm-attendance-hero-secondary"
+                      onClick={() => setPage(showAttendanceV2 ? 'attendance_v2' : showAttendance ? 'attendance' : 'classroom_ble')}
+                    >
+                      View History
+                    </Button>
+                  </div>
                 </section>
 
                 <div className="ptm-student-stats">

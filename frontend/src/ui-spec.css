@@ -527,17 +527,17 @@
 .ptm-dean-fund-track span { display: block; height: 100%; border-radius: inherit; background: var(--vidyut-primary); }
 
 @media (max-width: 1024px) {
-  .ptm-root .ptm-main-container { padding: 18px 18px calc(94px + env(safe-area-inset-bottom)); }
+  .ptm-root .ptm-main-container { padding: 18px 18px calc(120px + env(safe-area-inset-bottom)); }
   .ptm-root .ptm-shell-layout { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .ptm-root .ptm-sidebar-desktop { display: none; }
   .ptm-root .ptm-shell-layout > .v-sidebar { display: none; }
   .ptm-root .ptm-founder-layout { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .ptm-root .ptm-founder-layout > .v-sidebar { display: none; }
-  .ptm-founder-content { max-width: none; padding-bottom: 12px; }
+  .ptm-founder-content { max-width: none; padding-bottom: calc(120px + env(safe-area-inset-bottom)); }
   .ptm-root .v-tab-bar { display: flex; }
   .av-onboarding-layout { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .av-onboarding-layout > .v-sidebar { display: none; }
-  .av-root.av-onboarding-content { padding-bottom: calc(100px + env(safe-area-inset-bottom)); }
+  .av-root.av-onboarding-content { padding-bottom: calc(120px + env(safe-area-inset-bottom)); }
   .av-directory-layout { grid-template-columns: minmax(0, 1fr); }
   .av-rollover-grid { grid-template-columns: minmax(0, 1fr); }
   .av-student-detail { position: static; }
@@ -561,10 +561,10 @@
   .ptm-root .ptm-login-box { max-width: 540px; padding: 24px 20px; border-radius: 24px; }
   .ptm-login-panel-head { margin-bottom: 22px; }
   .ptm-login-panel-head h2 { font-size: 28px; }
-  .ptm-root .ptm-main-container { padding: 14px 12px calc(96px + env(safe-area-inset-bottom)); }
+  .ptm-root .ptm-main-container { padding: 14px 12px calc(120px + env(safe-area-inset-bottom)); }
   .ptm-root .ptm-page-title { font-size: 22px; }
   .ptm-root .ptm-card { padding: 16px; }
-  .av-root { padding: 20px 14px calc(96px + env(safe-area-inset-bottom)); }
+  .av-root { padding: 20px 14px calc(120px + env(safe-area-inset-bottom)); }
   .av-home-button { white-space: nowrap; }
   .av-panel { padding: 16px; }
   .av-onboarding-header { flex-direction: column; }
@@ -933,7 +933,7 @@
 
 @media (max-width: 760px) {
   .ptm-root .ptm-header--student { display: none; }
-  .ptm-root .ptm-main-container--student { padding: 14px 16px calc(96px + env(safe-area-inset-bottom)); }
+  .ptm-root .ptm-main-container--student { padding: 14px 16px calc(120px + env(safe-area-inset-bottom)); }
   .ptm-student-home { gap: 16px; }
   .ptm-student-welcome { min-height: 48px; }
   .ptm-attendance-hero { min-height: 210px; padding: 20px; border-radius: 24px; }
@@ -1910,4 +1910,75 @@
 .ptm-root .v-ob-table td:first-child {
   position: static;
   background: transparent;
+}
+
+.pb-24 {
+  padding-bottom: calc(max(6rem, 96px) + env(safe-area-inset-bottom));
+}
+
+.pb-28 {
+  padding-bottom: calc(max(7rem, 112px) + env(safe-area-inset-bottom));
+}
+
+.ptm-attendance-hero-actions {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  width: 100%;
+  margin-top: 14px;
+}
+
+.ptm-root .ptm-attendance-hero-actions .v-button {
+  width: 100%;
+  min-width: 0;
+  padding-left: 10px;
+  padding-right: 10px;
+  font-size: 13px;
+  white-space: normal;
+  text-align: center;
+  line-height: 1.25;
+}
+
+.ptm-root .ptm-attendance-hero-secondary.v-button {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+}
+
+.ptm-root .ptm-attendance-hero-secondary.v-button:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.ptm-cache-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  color: #475569;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ptm-cache-badge::before {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #d97706;
+  content: "";
+}
+
+.ptm-info-note {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid #bfdbfe;
+  background: #eff6ff;
+  color: #1e3a8a;
+  font-size: 13px;
+  line-height: 1.45;
 }

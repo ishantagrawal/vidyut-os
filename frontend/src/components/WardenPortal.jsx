@@ -466,7 +466,7 @@ export default function WardenPortal({ user, apiUrl, modules }) {
         {showGrievances && <button className={`ptm-side-btn ${page === 'register' ? 'active' : ''}`} onClick={() => setPage('register')}>📋 Complaint Register</button>}
       </aside>
 
-      <div className="ptm-page-wrap">
+      <div className="ptm-page-wrap pb-28">
         {msg && <div className="ptm-toast" onClick={() => setMsg(null)}>{msg}</div>}
 
         {dataLoading ? (

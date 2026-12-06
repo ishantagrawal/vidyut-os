@@ -767,7 +767,7 @@ export function GateSecurityPortal({ user, apiUrl }) {
   };
 
   return (
-      <div className="ptm-page-wrap" style={{ maxWidth: '880px', margin: '0 auto' }}>
+      <div className="ptm-page-wrap pb-28" style={{ maxWidth: '880px', margin: '0 auto' }}>
         <div className="ptm-drill-header"><h1 className="ptm-page-title">Gate Security</h1></div>
         <div className="ptm-card">
           <div className="ptm-section-title">Validate a student outpass</div>
