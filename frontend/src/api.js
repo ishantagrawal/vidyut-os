@@ -54,7 +54,7 @@ export const FALLBACK_API_URL = stripTrailingSlashes(DIRECT_API_URL).replace(/\/
   || 'https://vidyut-api-f4fwgqave3epbgan.indiasouthcentral-01.azurewebsites.net';
 export const API_URL = PRIMARY_API_URL;
 
-const ROUTE_TIMEOUT_MS = 4000;
+const ROUTE_TIMEOUT_MS = 5000;
 const FINAL_ROUTE_TIMEOUT_MS = 30000;
 const ROUTE_CACHE_STORAGE_KEY = 'vidyut_working_api_route_v1';
 const ROUTE_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -130,17 +130,18 @@ export function getApiRoutes() {
       baseUrl: '/api',
     });
   }
+  const primaryRoute = {
+    id: 'primary',
+    label: 'Primary (api.svnitcampus.in)',
+    baseUrl: normalizeApiBase(PRIMARY_API_URL),
+  };
+  const workerRoute = {
+    id: 'worker',
+    label: 'Cloudflare Worker (edge-api.svnitcampus.in)',
+    baseUrl: WORKER_API_URL,
+  };
   const candidates = [
-    {
-      id: 'primary',
-      label: 'Primary (api.svnitcampus.in)',
-      baseUrl: normalizeApiBase(PRIMARY_API_URL),
-    },
-    {
-      id: 'worker',
-      label: 'Cloudflare Worker (edge-api.svnitcampus.in)',
-      baseUrl: WORKER_API_URL,
-    },
+    ...(isNative ? [primaryRoute, workerRoute] : [workerRoute, primaryRoute]),
     {
       id: 'worker-secondary',
       label: 'Secondary Worker (workers.dev)',
@@ -205,6 +206,7 @@ export function clearCachedApiRoute() {
 
 function getOrderedApiRoutes() {
   const routes = getApiRoutes();
+  if (!Capacitor.isNativePlatform?.() && routes[0]?.baseUrl === '/api') return routes;
   const cachedBase = readCachedRouteBase();
   if (!cachedBase) return routes;
   const cachedRoute = routes.find((route) => route.baseUrl === cachedBase);
@@ -506,12 +508,10 @@ export async function apiFetch(input, init = {}) {
     && Boolean(buildRouteUrl(rawUrl, orderedRoutes[0]?.baseUrl || '/api'));
 
   const attemptPlans = canRoute
-    ? orderedRoutes.map((route, index) => ({
+    ? orderedRoutes.map((route) => ({
       route,
       url: buildRouteUrl(rawUrl, route.baseUrl),
-      timeoutMs: index === orderedRoutes.length - 1
-        ? Math.max(FINAL_ROUTE_TIMEOUT_MS, init.timeoutMs || 0)
-        : ROUTE_TIMEOUT_MS,
+      timeoutMs: ROUTE_TIMEOUT_MS,
     }))
     : [{
       route: { id: 'direct-url', label: originOf(rawUrl) || 'Direct', baseUrl: originOf(rawUrl) },
@@ -568,7 +568,7 @@ export async function apiFetch(input, init = {}) {
       { id: 'worker-cold-start', label: 'Cold-start recovery (Cloudflare Worker)', baseUrl: WORKER_API_URL },
     ];
     for (const route of recoveryPlans) {
-      if (route.id === 'same-origin' && Capacitor.isNativePlatform?.()) continue;
+      if (route.baseUrl === '/api' && Capacitor.isNativePlatform?.()) continue;
       const url = buildRouteUrl(rawUrl, route.baseUrl);
       if (!url) continue;
       const targetOrigin = originOf(url) || window.location.origin;

@@ -346,6 +346,12 @@ test('Cold-start recovery retries same-origin and worker routes after route time
   await page.goto('/app');
   const calls = await page.evaluate(async () => {
     window.__timeoutRouteCalls = [];
+    window.__routeTimeoutDurations = [];
+    const nativeSetTimeout = window.setTimeout.bind(window);
+    window.setTimeout = (callback, delay, ...args) => {
+      if (delay === 5000 || delay === 25000) window.__routeTimeoutDurations.push(delay);
+      return nativeSetTimeout(callback, delay, ...args);
+    };
     window.fetch = (input) => {
       window.__timeoutRouteCalls.push(String(input));
       return Promise.reject(new DOMException('Simulated route timeout', 'TimeoutError'));
@@ -354,14 +360,22 @@ test('Cold-start recovery retries same-origin and worker routes after route time
     try {
       await apiFetch('/api/health');
     } catch {
-      return window.__timeoutRouteCalls;
+      return {
+        calls: window.__timeoutRouteCalls,
+        timeoutDurations: window.__routeTimeoutDurations,
+      };
     }
-    return window.__timeoutRouteCalls;
+    return {
+      calls: window.__timeoutRouteCalls,
+      timeoutDurations: window.__routeTimeoutDurations,
+    };
   });
-  const sameOriginCalls = calls.filter((url) => url === '/api/health');
-  const workerCalls = calls.filter((url) => url.includes('edge-api.svnitcampus.in'));
+  const sameOriginCalls = calls.calls.filter((url) => url === '/api/health');
+  const workerCalls = calls.calls.filter((url) => url.includes('edge-api.svnitcampus.in'));
   expect(sameOriginCalls).toHaveLength(2);
   expect(workerCalls).toHaveLength(2);
+  expect(calls.timeoutDurations.filter((duration) => duration === 5000)).toHaveLength(5);
+  expect(calls.timeoutDurations.filter((duration) => duration === 25000)).toHaveLength(2);
 });
 
 test('Faculty manual override and Warden roll-call controls are reachable on mobile', async ({ page }) => {
@@ -552,15 +566,26 @@ test('Multi-route API failover caches working worker route and shows Switch Rout
 
   const cachedRoute = await page.evaluate(() => JSON.parse(localStorage.getItem('vidyut_working_api_route_v1') || 'null'));
   expect(cachedRoute?.baseUrl).toBe('https://edge-api.svnitcampus.in/api');
+  const routeOrder = await page.evaluate(async () => {
+    const { getApiRoutes, getActiveApiBaseUrl } = await import('/src/api.js');
+    return {
+      ids: getApiRoutes().map((route) => route.id),
+      activeBase: getActiveApiBaseUrl(),
+    };
+  });
+  expect(routeOrder.ids.slice(0, 3)).toEqual(['same-origin', 'worker', 'primary']);
+  expect(routeOrder.activeBase).toBe('/api');
 
   const campusDomains = await page.evaluate(() => window.__capturedCampusDomains);
   expect(campusDomains.length).toBeGreaterThan(0);
   expect(campusDomains.every((domain) => domain === 'svnitcampus.in')).toBe(true);
 
   const attempts = await page.evaluate(() => window.__routeAttempts);
-  expect(attempts.some((u) => u.startsWith('/api/tenant'))).toBe(true);
-  expect(attempts.some((u) => u.startsWith('https://api.svnitcampus.in/api/tenant'))).toBe(true);
-  expect(attempts.some((u) => u.startsWith('https://edge-api.svnitcampus.in/api/tenant'))).toBe(true);
+  const tenantAttempts = attempts.filter((url) => url.includes('/api/tenant'));
+  expect(tenantAttempts.slice(0, 2)).toEqual([
+    '/api/tenant',
+    'https://edge-api.svnitcampus.in/api/tenant',
+  ]);
 
   await page.evaluate(() => {
     window.__failAllRoutes = true;
