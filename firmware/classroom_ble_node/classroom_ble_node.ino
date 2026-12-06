@@ -11,6 +11,7 @@ extern "C" {
 }
 #include <esp_system.h>
 #include <esp_random.h>
+#include <esp_mac.h>
 #include <nvs_flash.h>
 #include <algorithm>
 #include <time.h>
@@ -170,6 +171,17 @@ bool resetSessionState() {
   return true;
 }
 
+String readHardwareMacAddress() {
+  uint8_t mac[6] = {0};
+  if (esp_read_mac(mac, ESP_MAC_BT) != ESP_OK && esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
+    return WiFi.macAddress();
+  }
+  char formatted[18] = {0};
+  snprintf(formatted, sizeof(formatted), "%02X:%02X:%02X:%02X:%02X:%02X",
+      mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  return String(formatted);
+}
+
 void emitSerialInfo(const char *status = "OK", const char *error = nullptr) {
   JsonDocument response;
   response["status"] = status;
@@ -180,7 +192,7 @@ void emitSerialInfo(const char *status = "OK", const char *error = nullptr) {
   response["session_id"] = sessionId;
   response["checked_in_count"] = checkedInCount;
   response["firmware_version"] = FIRMWARE_VERSION;
-  response["mac_address"] = WiFi.macAddress();
+  response["mac_address"] = readHardwareMacAddress();
   response["provisioned"] = validRoomId(roomId) && hmacSecret.length() >= 32;
   serializeJson(response, Serial);
   Serial.println();
@@ -198,13 +210,17 @@ String payloadDigest(const String &op, const String &parameter) {
 
 bool wasAdminNonceUsed(const String &nonce) {
   for (uint8_t index = 0; index < 32; ++index) {
-    if (configPreferences.getString(("admin_" + String(index)).c_str(), "") == nonce) return true;
+    String key = "admin_" + String(index);
+    if (configPreferences.isKey(key.c_str())
+        && configPreferences.getString(key.c_str(), "") == nonce) return true;
   }
   return false;
 }
 
 void rememberAdminNonce(const String &nonce) {
-  uint8_t index = configPreferences.getUChar("admin_idx", 0) % 32;
+  uint8_t index = configPreferences.isKey("admin_idx")
+      ? (configPreferences.getUChar("admin_idx", 0) % 32)
+      : 0;
   configPreferences.putString(("admin_" + String(index)).c_str(), nonce);
   configPreferences.putUChar("admin_idx", (index + 1) % 32);
 }
@@ -786,10 +802,14 @@ void setup() {
   if (!configPreferences.begin("beacon", false)) {
     Serial.println("{\"status\":\"ERROR\",\"error\":\"NVS configuration could not be opened.\"}");
   } else {
-    roomId = configPreferences.getString("room_id", "");
-    hmacSecret = configPreferences.getString("secret", "");
-    previousHmacSecret = configPreferences.getString("prev_secret", "");
-    nodeMode = configPreferences.getString("mode", "classroom");
+    roomId = configPreferences.isKey("room_id") ? configPreferences.getString("room_id", "") : "";
+    hmacSecret = configPreferences.isKey("secret") ? configPreferences.getString("secret", "") : "";
+    previousHmacSecret = configPreferences.isKey("prev_secret")
+        ? configPreferences.getString("prev_secret", "")
+        : "";
+    nodeMode = configPreferences.isKey("mode")
+        ? configPreferences.getString("mode", "classroom")
+        : "classroom";
     if (!validNodeMode(nodeMode)) nodeMode = "classroom";
   }
 

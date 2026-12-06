@@ -32,17 +32,59 @@ function delay(milliseconds) {
   return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
 }
 
-async function sendSerialJson(port, command) {
+async function openSerialPort(port) {
+  await port.open({ baudRate: SERIAL_BAUD_RATE });
+  try {
+    await port.setSignals({ dataTerminalReady: false, requestToSend: false });
+  } catch {
+    // Some USB-CDC or virtual serial drivers do not support modem control signals.
+  }
+}
+
+async function sendSerialJson(port, command, {
+  retryIntervalMs = 0,
+  timeoutMs = 10000,
+  onLog = () => {},
+} = {}) {
   if (!port.readable || !port.writable) throw new Error('The USB serial port is not open.');
   const reader = port.readable.getReader();
   const writer = port.writable.getWriter();
+  const encoder = new TextEncoder();
   const decoder = new TextDecoder();
+  const payload = `${JSON.stringify(command)}\n`;
+  const rawLines = [];
   let pending = '';
   let timer;
+  let retryTimer;
+  let settled = false;
+  let writing = false;
   let response;
   let requestError;
+
+  const recordRawLine = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    rawLines.push(trimmed);
+    if (rawLines.length > 40) rawLines.shift();
+  };
+
+  const writeCommand = async (prefix = '') => {
+    if (settled || writing) return;
+    writing = true;
+    try {
+      await writer.write(encoder.encode(`${prefix}${payload}`));
+    } finally {
+      writing = false;
+    }
+  };
+
   try {
-    await writer.write(new TextEncoder().encode(`${JSON.stringify(command)}\n`));
+    await writeCommand(retryIntervalMs > 0 ? '\n' : '');
+    if (retryIntervalMs > 0) {
+      retryTimer = window.setInterval(() => {
+        writeCommand().catch(() => {});
+      }, retryIntervalMs);
+    }
     response = await Promise.race([
       (async () => {
         while (true) {
@@ -53,28 +95,46 @@ async function sendSerialJson(port, command) {
           pending = lines.pop() || '';
           if (pending.length > 4096) throw new Error('The ESP32 returned an oversized serial response.');
           for (const line of lines) {
-            if (!line.trim()) continue;
-            let response;
+            recordRawLine(line);
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            let parsed;
             try {
-              response = JSON.parse(line);
+              parsed = JSON.parse(trimmed);
             } catch {
               continue;
             }
-            if (response.status === 'ERROR') {
-              throw new Error(response.error || 'The ESP32 rejected the serial command.');
+            if (parsed.status === 'ERROR') {
+              if (retryIntervalMs > 0 && parsed.error === 'Invalid JSON command.') {
+                continue;
+              }
+              throw new Error(parsed.error || 'The ESP32 rejected the serial command.');
             }
-            if (response.status === 'OK') return response;
+            if (parsed.status === 'OK') return parsed;
           }
         }
       })(),
       new Promise((_, reject) => {
-        timer = window.setTimeout(() => reject(new Error('Timed out waiting for an ESP32 serial response.')), 10000);
+        timer = window.setTimeout(() => {
+          if (pending.trim()) recordRawLine(pending);
+          if (rawLines.length) {
+            onLog('ESP32 serial output before timeout:');
+            for (const rawLine of rawLines) {
+              onLog(rawLine);
+            }
+          } else {
+            onLog('No serial output was received from the ESP32 before timeout.');
+          }
+          reject(new Error('Timed out waiting for an ESP32 serial response.'));
+        }, timeoutMs);
       }),
     ]);
   } catch (error) {
     requestError = error;
   }
+  settled = true;
   if (timer) window.clearTimeout(timer);
+  if (retryTimer) window.clearInterval(retryTimer);
   let cleanupError;
   try {
     await reader.cancel();
@@ -92,7 +152,7 @@ export async function quickManageEsp32(command) {
   assertSerialSupport();
   const port = await navigator.serial.requestPort();
   try {
-    await port.open({ baudRate: SERIAL_BAUD_RATE });
+    await openSerialPort(port);
     await delay(1000);
     return await sendSerialJson(port, command);
   } finally {
@@ -157,9 +217,10 @@ export async function flashAndConfigureEsp32({
       onLog(`Serial loader disconnected: ${disconnectError.message}`);
     }
     if (port.readable || port.writable) await port.close();
-    await delay(1200);
-    await port.open({ baudRate: SERIAL_BAUD_RATE });
-    await delay(900);
+    await delay(300);
+    await openSerialPort(port);
+    onLog('Waiting 2s for ESP32 LittleFS and BLE startup…');
+    await delay(2000);
     onLog('Firmware flashed. Applying the room, mode, and tenant HMAC configuration…');
     const result = await sendSerialJson(port, {
       cmd: 'SET_CONFIG',
@@ -167,6 +228,10 @@ export async function flashAndConfigureEsp32({
       secret: configuration.secret,
       previous_secret: configuration.previous_secret || '',
       mode: configuration.mode,
+    }, {
+      retryIntervalMs: 600,
+      timeoutMs: 6000,
+      onLog,
     });
     onProgress(100);
     onLog(`Provisioned ${result.room_id} (${result.mode}), firmware ${result.firmware_version}.`);
