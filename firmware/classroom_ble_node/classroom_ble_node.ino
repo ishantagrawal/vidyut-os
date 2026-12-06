@@ -1,8 +1,10 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <LittleFS.h>
+#include <Preferences.h>
 #include <Wire.h>
 #include <NimBLEDevice.h>
+#include <ArduinoJson.h>
 #include <mbedtls/md.h>
 #include <esp_system.h>
 #include <host/ble_hs.h>
@@ -10,14 +12,6 @@
 #include <time.h>
 #include <vector>
 #include <sys/time.h>
-
-#ifndef ROOM_ID
-#define ROOM_ID "LHC-101"
-#endif
-
-#ifndef BEACON_HMAC_SECRET
-#define BEACON_HMAC_SECRET ""
-#endif
 
 #ifndef BEACON_COMPANY_ID
 #define BEACON_COMPANY_ID 0xFFFF
@@ -35,17 +29,27 @@ static const char *SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
 static const char *CTRL_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
 static const char *CHECKIN_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
 static const char *DUMP_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
+static const char *ADMIN_UUID = "6e400004-b5a3-f393-e0a9-e50e24dcca9e";
 static const char *RECORDS_PATH = "/session_records.bin";
 static const char *STATE_PATH = "/session_state.txt";
 static const uint32_t NONCE_ROTATION_MS = 15000;
 static const uint8_t RECORD_BYTES = 64;
+static const char *FIRMWARE_VERSION = "1.2.0";
 
 NimBLECharacteristic *controlCharacteristic;
 NimBLECharacteristic *checkinCharacteristic;
 NimBLECharacteristic *dumpCharacteristic;
+NimBLECharacteristic *adminCharacteristic;
+Preferences configPreferences;
+String roomId;
+String hmacSecret;
+String previousHmacSecret;
+String nodeMode = "classroom";
+void updateAdvertisingFrame();
 bool activeSession = false;
 bool dumpStreamed = false;
 bool rtcReady = false;
+bool filesystemReady = false;
 String sessionId;
 String facultyId;
 uint64_t sessionStartedMs = 0;
@@ -54,6 +58,7 @@ uint8_t rollingNonce[4] = {0};
 uint16_t checkedInCount = 0;
 std::vector<String> seenRollNumbers;
 std::vector<String> seenDeviceHashes;
+String serialCommandLine;
 uint32_t lastAdvertisementMs = 0;
 
 String toHex(const uint8_t *bytes, size_t length) {
@@ -81,10 +86,150 @@ bool fromHex(const String &value, uint8_t *output, size_t outputLength) {
 
 bool hmacSha256(const uint8_t *data, size_t length, uint8_t output[32]) {
   const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-  if (!info || strlen(BEACON_HMAC_SECRET) < 32) return false;
+  if (!info || hmacSecret.length() < 32) return false;
   return mbedtls_md_hmac(info,
-      reinterpret_cast<const uint8_t *>(BEACON_HMAC_SECRET),
-      strlen(BEACON_HMAC_SECRET), data, length, output) == 0;
+      reinterpret_cast<const uint8_t *>(hmacSecret.c_str()),
+      hmacSecret.length(), data, length, output) == 0;
+}
+
+bool hmacSha256WithSecret(const String &secret, const String &message, uint8_t output[32]) {
+  const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  return info && secret.length() >= 32
+      && mbedtls_md_hmac(info,
+          reinterpret_cast<const uint8_t *>(secret.c_str()), secret.length(),
+          reinterpret_cast<const uint8_t *>(message.c_str()), message.length(), output) == 0;
+}
+
+bool validRoomId(const String &value) {
+  if (!value.length() || value.length() > 12) return false;
+  for (size_t i = 0; i < value.length(); ++i) {
+    char ch = value[i];
+    if (!isalnum(static_cast<unsigned char>(ch)) && ch != '-' && ch != '_' && ch != '.') return false;
+  }
+  return true;
+}
+
+bool validNodeMode(const String &value) {
+  return value == "classroom" || value == "hostel";
+}
+
+bool applyConfiguration(const String &newRoomId, const String &newSecret,
+                        const String &newPreviousSecret, const String &newMode) {
+  String cleanRoomId = newRoomId;
+  cleanRoomId.trim();
+  if (!validRoomId(cleanRoomId) || newSecret.length() < 32
+      || (newPreviousSecret.length() && newPreviousSecret.length() < 32)
+      || !validNodeMode(newMode)) return false;
+  configPreferences.putString("room_id", cleanRoomId);
+  configPreferences.putString("secret", newSecret);
+  configPreferences.putString("prev_secret", newPreviousSecret);
+  configPreferences.putString("mode", newMode);
+  if (configPreferences.getString("room_id", "") != cleanRoomId
+      || configPreferences.getString("secret", "") != newSecret
+      || configPreferences.getString("prev_secret", "") != newPreviousSecret
+      || configPreferences.getString("mode", "") != newMode) return false;
+  roomId = cleanRoomId;
+  hmacSecret = newSecret;
+  previousHmacSecret = newPreviousSecret;
+  nodeMode = newMode;
+  updateAdvertisingFrame();
+  return true;
+}
+
+bool removeSessionFiles() {
+  if (!filesystemReady) return false;
+  if (LittleFS.exists(RECORDS_PATH) && !LittleFS.remove(RECORDS_PATH)) return false;
+  if (LittleFS.exists(STATE_PATH) && !LittleFS.remove(STATE_PATH)) return false;
+  return true;
+}
+
+bool resetSessionState() {
+  if (!removeSessionFiles()) return false;
+  activeSession = false;
+  dumpStreamed = false;
+  sessionId = "";
+  facultyId = "";
+  sessionStartedMs = 0;
+  checkedInCount = 0;
+  seenRollNumbers.clear();
+  seenDeviceHashes.clear();
+  updateAdvertisingFrame();
+  return true;
+}
+
+void emitSerialInfo(const char *status = "OK", const char *error = nullptr) {
+  JsonDocument response;
+  response["status"] = status;
+  if (error) response["error"] = error;
+  response["room_id"] = roomId;
+  response["mode"] = nodeMode;
+  response["state"] = activeSession ? "ACTIVE" : "IDLE";
+  response["session_id"] = sessionId;
+  response["checked_in_count"] = checkedInCount;
+  response["firmware_version"] = FIRMWARE_VERSION;
+  response["mac_address"] = WiFi.macAddress();
+  response["provisioned"] = validRoomId(roomId) && hmacSecret.length() >= 32;
+  serializeJson(response, Serial);
+  Serial.println();
+}
+
+String payloadDigest(const String &op, const String &parameter) {
+  String input = op + ":" + parameter;
+  uint8_t digest[32];
+  const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  if (!info || mbedtls_md(info, reinterpret_cast<const uint8_t *>(input.c_str()), input.length(), digest) != 0) {
+    return "";
+  }
+  return toHex(digest, 8);
+}
+
+bool wasAdminNonceUsed(const String &nonce) {
+  for (uint8_t index = 0; index < 32; ++index) {
+    if (configPreferences.getString(("admin_" + String(index)).c_str(), "") == nonce) return true;
+  }
+  return false;
+}
+
+void rememberAdminNonce(const String &nonce) {
+  uint8_t index = configPreferences.getUChar("admin_idx", 0) % 32;
+  configPreferences.putString(("admin_" + String(index)).c_str(), nonce);
+  configPreferences.putUChar("admin_idx", (index + 1) % 32);
+}
+
+bool verifyAdminSignature(const String &op, const String &nonce,
+                          const String &parameter, const String &signatures) {
+  int firstDot = nonce.indexOf('.');
+  int secondDot = nonce.indexOf('.', firstDot + 1);
+  if (firstDot <= 0 || secondDot <= firstDot + 1
+      || nonce.indexOf('.', secondDot + 1) >= 0) return false;
+  uint64_t expiresAt = strtoull(nonce.substring(0, firstDot).c_str(), nullptr, 10);
+  String randomPart = nonce.substring(firstDot + 1, secondDot);
+  String signedDigest = nonce.substring(secondDot + 1);
+  uint8_t randomBytes[8];
+  uint64_t now = static_cast<uint64_t>(time(nullptr));
+  if (!rtcReady || expiresAt <= now || expiresAt > now + 300
+      || !fromHex(randomPart, randomBytes, sizeof(randomBytes))
+      || signedDigest != payloadDigest(op, parameter)
+      || wasAdminNonceUsed(nonce)) return false;
+  String message = "ADMIN:" + op + ":" + nonce;
+  String candidateKeys[2] = {hmacSecret, previousHmacSecret};
+  int signatureStart = 0;
+  while (signatureStart < signatures.length()) {
+    int separator = signatures.indexOf(',', signatureStart);
+    String suppliedHex = signatures.substring(
+        signatureStart, separator < 0 ? signatures.length() : separator);
+    uint8_t supplied[32];
+    if (fromHex(suppliedHex, supplied, sizeof(supplied))) {
+      for (const String &key : candidateKeys) {
+        uint8_t digest[32];
+        if (hmacSha256WithSecret(key, message, digest)
+            && mbedtls_ct_memcmp(digest, supplied, sizeof(digest)) == 0) return true;
+      }
+    }
+    if (separator < 0) break;
+    signatureStart = separator + 1;
+  }
+  return false;
 }
 
 uint8_t bcdToDecimal(uint8_t value) {
@@ -131,25 +276,40 @@ bool initializeTrustedClock() {
 bool verifyFacultyTicket(const String &id, uint64_t expiresAt, const String &ticket) {
   if (!rtcReady || expiresAt <= static_cast<uint64_t>(time(nullptr))) return false;
   String message = id + ":" + String(static_cast<unsigned long>(expiresAt));
-  uint8_t digest[32];
-  uint8_t supplied[32];
-  if (!hmacSha256(reinterpret_cast<const uint8_t *>(message.c_str()), message.length(), digest)
-      || !fromHex(ticket, supplied, sizeof(supplied))) return false;
-  return mbedtls_ct_memcmp(digest, supplied, sizeof(digest)) == 0;
+  String candidateKeys[2] = {hmacSecret, previousHmacSecret};
+  int signatureStart = 0;
+  while (signatureStart < ticket.length()) {
+    int separator = ticket.indexOf(',', signatureStart);
+    String suppliedHex = ticket.substring(
+        signatureStart, separator < 0 ? ticket.length() : separator);
+    uint8_t supplied[32];
+    if (fromHex(suppliedHex, supplied, sizeof(supplied))) {
+      for (const String &key : candidateKeys) {
+        uint8_t digest[32];
+        if (hmacSha256WithSecret(key, message, digest)
+            && mbedtls_ct_memcmp(digest, supplied, sizeof(digest)) == 0) return true;
+      }
+    }
+    if (separator < 0) break;
+    signatureStart = separator + 1;
+  }
+  return false;
 }
 
-void persistState() {
+bool persistState() {
+  if (!filesystemReady) return false;
   File state = LittleFS.open(STATE_PATH, "w");
-  if (!state) return;
-  state.printf("%d\n%s\n%s\n%llu\n",
-      activeSession ? 1 : 0,
-      sessionId.c_str(),
-      facultyId.c_str(),
-      static_cast<unsigned long long>(sessionStartedMs));
+  if (!state) return false;
+  String content = String(activeSession ? 1 : 0) + "\n" + sessionId + "\n" + facultyId + "\n"
+      + String(static_cast<unsigned long>(sessionStartedMs)) + "\n";
+  size_t written = state.print(content);
+  state.flush();
   state.close();
+  return written == content.length();
 }
 
 void restoreSession() {
+  if (!filesystemReady) return;
   bool restoredState = false;
   if (LittleFS.exists(STATE_PATH)) {
     File state = LittleFS.open(STATE_PATH, "r");
@@ -199,7 +359,7 @@ void rotateNonceIfNeeded() {
 void updateAdvertisingFrame() {
   NimBLEAdvertisementData scanResponse;
   std::vector<uint8_t> frame;
-  String safeRoom = String(ROOM_ID).substring(0, 12);
+  String safeRoom = roomId.substring(0, 12);
   frame.push_back(static_cast<uint8_t>((0x01 << 6) | (activeSession ? 0x20 : 0x00) | safeRoom.length()));
   frame.insert(frame.end(), safeRoom.begin(), safeRoom.end());
   uint8_t sessionBytes[8] = {0};
@@ -251,12 +411,19 @@ class ControlCallbacks : public NimBLECharacteristicCallbacks {
     if (fields.size() == 6 && fields[0] == "START_SESSION") {
       uint64_t expires = strtoull(fields[4].c_str(), nullptr, 10);
       uint8_t session[8];
-      bool recordsPending = LittleFS.exists(RECORDS_PATH);
-      if (activeSession || recordsPending || !fromHex(fields[3], session, sizeof(session))
+      bool recordsPending = filesystemReady && LittleFS.exists(RECORDS_PATH);
+      if (!filesystemReady || activeSession || recordsPending
+          || !fromHex(fields[3], session, sizeof(session))
           || !verifyFacultyTicket(fields[1], expires, fields[5])) {
         sendTextIndication(characteristic, "ERR");
         return;
       }
+      File records = LittleFS.open(RECORDS_PATH, "w");
+      if (!records) {
+        sendTextIndication(characteristic, "ERR");
+        return;
+      }
+      records.close();
       sessionId = fields[3];
       facultyId = fields[1];
       sessionStartedMs = millis();
@@ -265,9 +432,11 @@ class ControlCallbacks : public NimBLECharacteristicCallbacks {
       checkedInCount = 0;
       seenRollNumbers.clear();
       seenDeviceHashes.clear();
-      File records = LittleFS.open(RECORDS_PATH, "w");
-      if (records) records.close();
-      persistState();
+      if (!persistState()) {
+        resetSessionState();
+        sendTextIndication(characteristic, "ERR");
+        return;
+      }
       sendTextIndication(characteristic, "OK");
       updateAdvertisingFrame();
       return;
@@ -275,14 +444,18 @@ class ControlCallbacks : public NimBLECharacteristicCallbacks {
 
     if (fields.size() == 5 && fields[0] == "END_SESSION") {
       uint64_t expires = strtoull(fields[3].c_str(), nullptr, 10);
-      if (fields[2] != sessionId || !LittleFS.exists(RECORDS_PATH)
+      if (!filesystemReady || fields[2] != sessionId || !LittleFS.exists(RECORDS_PATH)
           || !verifyFacultyTicket(fields[1], expires, fields[4])) {
         sendTextIndication(characteristic, "ERR");
         return;
       }
       activeSession = false;
       dumpStreamed = false;
-      persistState();
+      if (!persistState()) {
+        activeSession = true;
+        sendTextIndication(characteristic, "ERR");
+        return;
+      }
       uint16_t count = 0;
       bool streamOk = false;
       if (LittleFS.exists(RECORDS_PATH)) {
@@ -317,13 +490,15 @@ class ControlCallbacks : public NimBLECharacteristicCallbacks {
 
     if (fields.size() == 5 && fields[0] == "ACK_DUMP") {
       uint64_t expires = strtoull(fields[3].c_str(), nullptr, 10);
-      if (activeSession || !dumpStreamed || fields[2] != sessionId
+      if (!filesystemReady || activeSession || !dumpStreamed || fields[2] != sessionId
           || !verifyFacultyTicket(fields[1], expires, fields[4])) {
         sendTextIndication(characteristic, "ERR");
         return;
       }
-      if (LittleFS.exists(RECORDS_PATH)) LittleFS.remove(RECORDS_PATH);
-      if (LittleFS.exists(STATE_PATH)) LittleFS.remove(STATE_PATH);
+      if (!removeSessionFiles()) {
+        sendTextIndication(characteristic, "ERR");
+        return;
+      }
       activeSession = false;
       dumpStreamed = false;
       sessionId = "";
@@ -343,7 +518,7 @@ class ControlCallbacks : public NimBLECharacteristicCallbacks {
 class CheckInCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic *characteristic, NimBLEConnInfo &info) override {
     std::string input = characteristic->getValue();
-    if (!activeSession || input.size() != 44) {
+    if (!filesystemReady || !activeSession || input.size() != 44) {
       sendIndication(characteristic, reinterpret_cast<const uint8_t *>("REJECTED"), 8);
       return;
     }
@@ -399,23 +574,183 @@ class CheckInCallbacks : public NimBLECharacteristicCallbacks {
   }
 };
 
+void handleSerialCommand(const String &line) {
+  JsonDocument command;
+  DeserializationError parseError = deserializeJson(command, line);
+  if (parseError) {
+    emitSerialInfo("ERROR", "Invalid JSON command.");
+    return;
+  }
+  String op = command["cmd"] | "";
+  if (op == "GET_INFO") {
+    emitSerialInfo();
+    return;
+  }
+  if (op == "RESET_SESSION") {
+    if (!filesystemReady) {
+      emitSerialInfo("ERROR", "LittleFS is unavailable; session data was not cleared.");
+      return;
+    }
+    if (!resetSessionState()) {
+      emitSerialInfo("ERROR", "LittleFS could not clear the session data.");
+      return;
+    }
+    emitSerialInfo();
+    return;
+  }
+  if (op == "FACTORY_RESET") {
+    if (!filesystemReady) {
+      emitSerialInfo("ERROR", "LittleFS is unavailable; session data was not cleared.");
+      return;
+    }
+    if (!resetSessionState()) {
+      emitSerialInfo("ERROR", "LittleFS could not clear the session data.");
+      return;
+    }
+    if (!configPreferences.clear()) {
+      emitSerialInfo("ERROR", "NVS configuration could not be cleared.");
+      return;
+    }
+    roomId = "";
+    hmacSecret = "";
+    previousHmacSecret = "";
+    nodeMode = "classroom";
+    updateAdvertisingFrame();
+    emitSerialInfo();
+    return;
+  }
+  if (op == "SET_CONFIG") {
+    String newSecret = command["secret"] | "";
+    String previousSecret = command["previous_secret"] | "";
+    String newRoomId = command["room_id"] | "";
+    String newMode = command["mode"] | "";
+    if (activeSession && (newSecret != hmacSecret || previousSecret != previousHmacSecret
+        || newRoomId != roomId || newMode != nodeMode)) {
+      emitSerialInfo("ERROR", "End or reset the active session before changing beacon configuration.");
+      return;
+    }
+    if (!applyConfiguration(newRoomId, newSecret, previousSecret, newMode)) {
+      emitSerialInfo("ERROR", "room_id, secret, or mode is invalid, or NVS could not save the configuration.");
+      return;
+    }
+    emitSerialInfo();
+    return;
+  }
+  emitSerialInfo("ERROR", "Unsupported serial command.");
+}
+
+class AdminCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic *characteristic, NimBLEConnInfo &info) override {
+    std::string input = characteristic->getValue();
+    JsonDocument command;
+    DeserializationError parseError = deserializeJson(command, input);
+    String op = command["op"] | "";
+    String nonce = command["nonce"] | "";
+    String signatures = command["signature"] | "";
+    String parameter;
+    if (op == "RESET_SESSION") {
+      parameter = "";
+    } else if (op == "SET_ROOM_ID") {
+      parameter = command["room_id"] | "";
+      if (!validRoomId(parameter)) {
+        sendTextIndication(characteristic, "{\"status\":\"ERROR\",\"error\":\"Invalid room_id.\"}");
+        return;
+      }
+    } else if (op == "ROTATE_SECRET") {
+      parameter = command["new_secret"] | "";
+      if (activeSession || parameter.length() < 32) {
+        sendTextIndication(characteristic, "{\"status\":\"ERROR\",\"error\":\"End the active session and provide a valid secret.\"}");
+        return;
+      }
+    } else {
+      sendTextIndication(characteristic, "{\"status\":\"ERROR\",\"error\":\"Unsupported admin command.\"}");
+      return;
+    }
+    if (parseError || !verifyAdminSignature(op, nonce, parameter, signatures)) {
+      sendTextIndication(characteristic, "{\"status\":\"ERROR\",\"error\":\"Admin signature is invalid, expired, or already used.\"}");
+      return;
+    }
+
+    if (op == "RESET_SESSION") {
+      if (!filesystemReady) {
+        sendTextIndication(characteristic, "{\"status\":\"ERROR\",\"error\":\"LittleFS is unavailable; session data was not cleared.\"}");
+        return;
+      }
+      if (!resetSessionState()) {
+        sendTextIndication(characteristic, "{\"status\":\"ERROR\",\"error\":\"LittleFS could not clear the session data.\"}");
+        return;
+      }
+    } else if (op == "SET_ROOM_ID") {
+      configPreferences.putString("room_id", parameter);
+      if (configPreferences.getString("room_id", "") != parameter) {
+        sendTextIndication(characteristic, "{\"status\":\"ERROR\",\"error\":\"NVS could not save room_id.\"}");
+        return;
+      }
+      roomId = parameter;
+      updateAdvertisingFrame();
+    } else {
+      configPreferences.putString("prev_secret", hmacSecret);
+      configPreferences.putString("secret", parameter);
+      if (configPreferences.getString("prev_secret", "") != hmacSecret
+          || configPreferences.getString("secret", "") != parameter) {
+        sendTextIndication(characteristic, "{\"status\":\"ERROR\",\"error\":\"NVS could not save the rotated secret.\"}");
+        return;
+      }
+      previousHmacSecret = hmacSecret;
+      hmacSecret = parameter;
+    }
+    rememberAdminNonce(nonce);
+    JsonDocument response;
+    response["status"] = "OK";
+    response["op"] = op;
+    response["nonce"] = nonce;
+    response["room_id"] = roomId;
+    response["mode"] = nodeMode;
+    response["state"] = activeSession ? "ACTIVE" : "IDLE";
+    String serialized;
+    serializeJson(response, serialized);
+    sendTextIndication(characteristic, serialized);
+  }
+};
+
+void processSerialInput() {
+  while (Serial.available()) {
+    char ch = static_cast<char>(Serial.read());
+    if (ch == '\r') continue;
+    if (ch == '\n') {
+      if (serialCommandLine.length()) handleSerialCommand(serialCommandLine);
+      serialCommandLine = "";
+    } else if (serialCommandLine.length() < 1024) {
+      serialCommandLine += ch;
+    } else {
+      serialCommandLine = "";
+      emitSerialInfo("ERROR", "Serial command exceeds 1024 bytes.");
+    }
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   WiFi.mode(WIFI_OFF);
-  if (strlen(ROOM_ID) == 0 || strlen(ROOM_ID) > 12 || strlen(BEACON_HMAC_SECRET) < 32) {
-    Serial.println("Set ROOM_ID (1..12 bytes) and BEACON_HMAC_SECRET (at least 32 bytes).");
-    while (true) delay(1000);
+  filesystemReady = LittleFS.begin(false);
+  if (!filesystemReady) {
+    Serial.println("{\"status\":\"ERROR\",\"error\":\"LittleFS mount failed.\"}");
   }
-  if (!LittleFS.begin(true)) {
-    Serial.println("LittleFS mount failed.");
-    while (true) delay(1000);
+  if (!configPreferences.begin("beacon", false)) {
+    Serial.println("{\"status\":\"ERROR\",\"error\":\"NVS configuration could not be opened.\"}");
+  } else {
+    roomId = configPreferences.getString("room_id", "");
+    hmacSecret = configPreferences.getString("secret", "");
+    previousHmacSecret = configPreferences.getString("prev_secret", "");
+    nodeMode = configPreferences.getString("mode", "classroom");
+    if (!validNodeMode(nodeMode)) nodeMode = "classroom";
   }
   rtcReady = initializeTrustedClock();
-  if (!rtcReady) Serial.println("Trusted DS3231 UTC clock is missing or unset; faculty tickets will be rejected.");
   restoreSession();
   esp_fill_random(rollingNonce, sizeof(rollingNonce));
   nonceStartedMs = millis();
-  NimBLEDevice::init("Classroom Beacon");
+  NimBLEDevice::setMTU(517);
+  NimBLEDevice::init("Vidyut Beacon");
   NimBLEServer *server = NimBLEDevice::createServer();
   NimBLEService *service = server->createService(SERVICE_UUID);
   controlCharacteristic = service->createCharacteristic(
@@ -424,8 +759,11 @@ void setup() {
       CHECKIN_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::INDICATE);
   dumpCharacteristic = service->createCharacteristic(
       DUMP_UUID, NIMBLE_PROPERTY::NOTIFY);
+  adminCharacteristic = service->createCharacteristic(
+      ADMIN_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::INDICATE);
   controlCharacteristic->setCallbacks(new ControlCallbacks());
   checkinCharacteristic->setCallbacks(new CheckInCallbacks());
+  adminCharacteristic->setCallbacks(new AdminCallbacks());
   service->start();
   NimBLEAdvertising *advertising = NimBLEDevice::getAdvertising();
   advertising->addServiceUUID(SERVICE_UUID);
@@ -435,6 +773,7 @@ void setup() {
 }
 
 void loop() {
+  processSerialInput();
   rotateNonceIfNeeded();
   if (millis() - lastAdvertisementMs >= 500) {
     lastAdvertisementMs = millis();

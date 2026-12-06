@@ -22,6 +22,8 @@ import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import android.util.SparseArray;
 
+import org.json.JSONObject;
+
 import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.JSArray;
@@ -68,6 +70,7 @@ public class ClassroomBlePlugin extends Plugin {
     private static final UUID CTRL_UUID = UUID.fromString("beb5483e-36e1-4688-b7f5-ea07361b26a8");
     private static final UUID CHECKIN_UUID = UUID.fromString("6e400002-b5a3-f393-e0a9-e50e24dcca9e");
     private static final UUID DUMP_UUID = UUID.fromString("6e400003-b5a3-f393-e0a9-e50e24dcca9e");
+    private static final UUID ADMIN_UUID = UUID.fromString("6e400004-b5a3-f393-e0a9-e50e24dcca9e");
     private static final UUID CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
     private static final String DEVICE_KEY_ALIAS = "hms-attendance-signing-key-v1";
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -179,6 +182,12 @@ public class ClassroomBlePlugin extends Plugin {
         executeGatt(call, "end");
     }
 
+    @PluginMethod
+    public void sendAdminBeaconCommand(PluginCall call) {
+        if (!ensurePermissions(call, "adminCommandAfterPermission")) return;
+        executeGatt(call, "admin");
+    }
+
     @PermissionCallback
     private void endSessionAfterPermission(PluginCall call) {
         if (!hasPermissions()) {
@@ -186,6 +195,15 @@ public class ClassroomBlePlugin extends Plugin {
             return;
         }
         executeGatt(call, "end");
+    }
+
+    @PermissionCallback
+    private void adminCommandAfterPermission(PluginCall call) {
+        if (!hasPermissions()) {
+            call.reject("Bluetooth scan and connect permissions were not granted.");
+            return;
+        }
+        executeGatt(call, "admin");
     }
 
     private boolean ensurePermissions(PluginCall call, String callback) {
@@ -263,12 +281,14 @@ public class ClassroomBlePlugin extends Plugin {
                     throw new IllegalStateException("Classroom BLE service discovery failed.");
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    gatt.requestMtu(247);
+                    gatt.requestMtu("admin".equals(operation) ? 517 : 247);
                     state.mtuReady.await(4, TimeUnit.SECONDS);
                 }
 
                 if ("checkin".equals(operation)) {
                     performCheckIn(call, gatt, state, rssi);
+                } else if ("admin".equals(operation)) {
+                    performAdminCommand(call, gatt, state, rssi);
                 } else {
                     performFacultyCommand(call, gatt, state, operation, rssi);
                 }
@@ -311,6 +331,44 @@ public class ClassroomBlePlugin extends Plugin {
         call.resolve(result);
     }
 
+    private void performAdminCommand(PluginCall call, BluetoothGatt gatt, GattState state, int rssi) throws Exception {
+        String signedPayload = call.getString("signedPayload", "");
+        if (signedPayload.isEmpty() || signedPayload.length() > 480) {
+            throw new IllegalArgumentException("A signed beacon admin payload is required.");
+        }
+        JSONObject command = new JSONObject(signedPayload);
+        String operation = command.optString("op", "");
+        String nonce = command.optString("nonce", "");
+        if (!Arrays.asList("RESET_SESSION", "SET_ROOM_ID", "ROTATE_SECRET").contains(operation)
+                || nonce.isEmpty() || command.optString("signature", "").isEmpty()) {
+            throw new IllegalArgumentException("The signed beacon admin payload is incomplete.");
+        }
+        BluetoothGattCharacteristic characteristic = requiredCharacteristic(gatt, ADMIN_UUID);
+        enableIndications(gatt, characteristic, state);
+        writeCharacteristic(gatt, characteristic, signedPayload.getBytes(StandardCharsets.UTF_8), state);
+        if (!state.indication.await(12, TimeUnit.SECONDS) || state.indicationValue == null) {
+            throw new IllegalStateException("The beacon did not confirm the admin command.");
+        }
+        JSONObject acknowledgement = new JSONObject(
+            new String(state.indicationValue, StandardCharsets.UTF_8)
+        );
+        if (!"OK".equals(acknowledgement.optString("status"))
+                || !operation.equals(acknowledgement.optString("op"))
+                || !nonce.equals(acknowledgement.optString("nonce"))) {
+            throw new IllegalStateException(acknowledgement.optString(
+                "error", "The beacon rejected the admin command."
+            ));
+        }
+        JSObject result = new JSObject();
+        result.put("confirmed", true);
+        result.put("op", operation);
+        result.put("room_id", acknowledgement.optString("room_id"));
+        result.put("state", acknowledgement.optString("state"));
+        result.put("deviceAddress", call.getString("deviceAddress", ""));
+        result.put("rssi", rssi);
+        call.resolve(result);
+    }
+
     private void performFacultyCommand(PluginCall call, BluetoothGatt gatt, GattState state, String operation, int rssi) throws Exception {
         BluetoothGattCharacteristic control = requiredCharacteristic(gatt, CTRL_UUID);
         enableIndications(gatt, control, state);
@@ -319,7 +377,12 @@ public class ClassroomBlePlugin extends Plugin {
         String facultyId = call.getString("facultyId", "");
         long expiresAt = call.getLong("expiresAt", 0L);
         String ticket = call.getString("facultyTicket", "");
-        if (facultyId.isEmpty() || expiresAt <= System.currentTimeMillis() / 1000L || ticket.length() != 64) {
+        String[] ticketSignatures = ticket.split(",", -1);
+        boolean validTicket = ticketSignatures.length <= 2 && ticketSignatures.length > 0;
+        for (String signature : ticketSignatures) {
+            validTicket &= signature.matches("(?i)[0-9a-f]{64}");
+        }
+        if (facultyId.isEmpty() || expiresAt <= System.currentTimeMillis() / 1000L || !validTicket) {
             throw new IllegalArgumentException("A valid faculty identity, expiry, and offline HMAC ticket are required.");
         }
         String command;
@@ -555,7 +618,7 @@ public class ClassroomBlePlugin extends Plugin {
         }
 
         private void acceptValue(UUID uuid, byte[] value) {
-            if (CTRL_UUID.equals(uuid)) {
+            if (CTRL_UUID.equals(uuid) || ADMIN_UUID.equals(uuid)) {
                 if ("end".equals(operation) && value.length == 2 && dumpExpected < 0) {
                     dumpExpected = (value[0] & 0xff) | ((value[1] & 0xff) << 8);
                     if (dumpExpected == 0) dumpComplete.countDown();

@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import main
 
 
-SECRET = "classroom-test-secret"
+SECRET = "classroom-test-secret-with-at-least-32-characters"
 SESSION_ID = "0123456789abcdef"
 
 
@@ -50,7 +50,16 @@ def classroom_db(tmp_path, monkeypatch):
                 college_id TEXT NOT NULL, id TEXT NOT NULL, code TEXT NOT NULL,
                 title TEXT NOT NULL, faculty_id TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS classroom_beacon_settings (
+                college_id TEXT PRIMARY KEY, active_secret_enc TEXT NOT NULL,
+                previous_secret_enc TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL
+            );
             """
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO classroom_beacon_settings "
+            "(college_id, active_secret_enc, previous_secret_enc, updated_at) VALUES (?, ?, '', '')",
+            ("TEST", main._beacon_signing_cipher().encrypt(SECRET.encode("utf-8")).decode("ascii")),
         )
         conn.commit()
         return conn

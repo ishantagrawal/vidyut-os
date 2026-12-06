@@ -1,0 +1,122 @@
+name: Build ESP32 classroom beacon
+
+on:
+  push:
+    paths:
+      - "firmware/**"
+      - ".github/workflows/build-esp32-firmware.yml"
+  pull_request:
+    paths:
+      - "firmware/**"
+      - ".github/workflows/build-esp32-firmware.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 core and libraries
+        run: |
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.2.1
+          arduino-cli lib update-index
+          arduino-cli lib install "NimBLE-Arduino@2.3.6" "ArduinoJson@7.4.2"
+
+      - name: Compile ESP32 firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_DIR="${RUNNER_TEMP}/classroom-ble-build"
+          OUTPUT_DIR="${GITHUB_WORKSPACE}/frontend/public/firmware"
+          mkdir -p "$BUILD_DIR" "$OUTPUT_DIR"
+          arduino-cli compile \
+            --fqbn "esp32:esp32:esp32:PartitionScheme=default" \
+            --warnings all \
+            --output-dir "$BUILD_DIR" \
+            firmware/classroom_ble_node
+
+          BOOTLOADER="$(find "$BUILD_DIR" -type f -name '*.bootloader.bin' -print -quit)"
+          PARTITIONS="$(find "$BUILD_DIR" -type f -name '*.partitions.bin' -print -quit)"
+          APPLICATION="$(find "$BUILD_DIR" -type f -name '*.ino.bin' -print -quit)"
+          BOOT_APP0="$(find "$HOME/.arduino15/packages/esp32/hardware/esp32" -type f -name boot_app0.bin -print -quit)"
+          test -n "$BOOTLOADER" && test -n "$PARTITIONS" && test -n "$APPLICATION" && test -n "$BOOT_APP0"
+
+          cp "$BOOTLOADER" "$OUTPUT_DIR/bootloader.bin"
+          cp "$PARTITIONS" "$OUTPUT_DIR/partitions.bin"
+          cp "$BOOT_APP0" "$OUTPUT_DIR/boot_app0.bin"
+          cp "$APPLICATION" "$OUTPUT_DIR/firmware.bin"
+
+      - name: Write firmware manifest
+        env:
+          BUILD_COMMIT: ${{ github.sha }}
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          root = Path("frontend/public/firmware")
+          addresses = {
+              "bootloader.bin": "0x1000",
+              "partitions.bin": "0x8000",
+              "boot_app0.bin": "0xe000",
+              "firmware.bin": "0x10000",
+          }
+          files = {}
+          for filename, address in addresses.items():
+              path = root / filename
+              content = path.read_bytes()
+              files[filename] = {
+                  "address": address,
+                  "size_bytes": len(content),
+                  "sha256": hashlib.sha256(content).hexdigest(),
+              }
+          manifest = {
+              "version": "1.2.0",
+              "board": "esp32:esp32:esp32",
+              "partition_scheme": "default",
+              "commit": os.environ["BUILD_COMMIT"],
+              "built_at": datetime.now(timezone.utc).isoformat(),
+              "files": files,
+          }
+          (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Upload firmware to Cloudflare R2 when configured
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+        run: |
+          if [[ -n "$R2_ACCOUNT_ID" && -n "$AWS_ACCESS_KEY_ID" && -n "$AWS_SECRET_ACCESS_KEY" && -n "$R2_BUCKET_NAME" ]]; then
+            aws s3 cp frontend/public/firmware/ "s3://${R2_BUCKET_NAME}/firmware/classroom/" \
+              --recursive \
+              --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          else
+            echo "R2 secrets are not all configured; using the GitHub Actions artifact."
+          fi
+
+      - name: Save firmware build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: classroom-esp32-firmware-${{ github.sha }}
+          path: |
+            frontend/public/firmware/bootloader.bin
+            frontend/public/firmware/partitions.bin
+            frontend/public/firmware/boot_app0.bin
+            frontend/public/firmware/firmware.bin
+            frontend/public/firmware/manifest.json
+          if-no-files-found: error

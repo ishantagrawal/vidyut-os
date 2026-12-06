@@ -25,6 +25,7 @@
     "@capgo/capacitor-ibeacon": "^8.1.52",
     "@capgo/capacitor-updater": "^8.54.0",
     "@mediapipe/tasks-vision": "^1.2.0",
+    "esptool-js": "^0.7.1",
     "jspdf": "^4.2.1",
     "jspdf-autotable": "^5.0.9",
     "lucide-react": "^1.85.0",

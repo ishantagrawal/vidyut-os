@@ -20,6 +20,7 @@ import { enrollDeviceKey, getActiveDeviceKey, signChallenge as signDeviceChallen
 import { computeBleRollId } from '../utils/bleRollId.js';
 import DeanStaffManager from './DeanStaffManager';
 import StaffAccountAccess from './StaffAccountAccess';
+import BeaconProvisioningPanel from './BeaconProvisioningPanel';
 import { impactSuccess } from '../utils/nativeFeedback';
 import { Button, Icon, ProgressBar, StatusPill } from './ui/DesignSystem';
 import './AttendanceOnlyPortals.css';
@@ -1946,6 +1947,7 @@ function BeaconManagerPortal({ apiUrl, modules }) {
       </header>
       {!scopes.length && <p className="av-empty">Beacon attendance modules are not enabled for this college.</p>}
       {scopes.map((scope) => <BeaconManager key={scope} apiUrl={apiUrl} scope={scope} />)}
+      <BeaconProvisioningPanel apiUrl={apiUrl} />
     </div>
   );
 }

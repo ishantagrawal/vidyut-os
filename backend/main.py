@@ -59,6 +59,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.exceptions import InvalidSignature
+from botocore.exceptions import BotoCoreError
 
 try:
     import psycopg2
@@ -1216,6 +1217,28 @@ def init_db():
             flag_reason TEXT NOT NULL DEFAULT '',
             recorded_at TEXT NOT NULL,
             UNIQUE(session_id, roll_no)
+        )
+    ''')
+    db_exec(conn, '''
+        CREATE TABLE IF NOT EXISTS classroom_beacon_settings (
+            college_id TEXT PRIMARY KEY,
+            active_secret_enc TEXT NOT NULL,
+            previous_secret_enc TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL
+        )
+    ''')
+    db_exec(conn, '''
+        CREATE TABLE IF NOT EXISTS beacon_hardware_nodes (
+            college_id TEXT NOT NULL,
+            mac_address TEXT NOT NULL,
+            room_id TEXT NOT NULL,
+            node_mode TEXT NOT NULL,
+            firmware_version TEXT NOT NULL DEFAULT '',
+            last_provisioned_at TEXT NOT NULL DEFAULT '',
+            last_reset_at TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (college_id, mac_address)
         )
     ''')
     db_exec(conn, "CREATE INDEX IF NOT EXISTS idx_classroom_sessions_college_started ON classroom_sessions (college_id, started_at)")
@@ -9910,7 +9933,75 @@ _attendance_v2_provision_approved_staff = (
 )
 
 
-def _classroom_record_parts(record: Dict[str, Any], session_id: str) -> tuple:
+class BeaconHardwareRegistrationReq(BaseModel):
+    room_id: str = Field(min_length=1, max_length=12)
+    mac_address: str = Field(min_length=8, max_length=64)
+    node_mode: str = Field(min_length=1, max_length=16)
+    firmware_version: str = Field(default="", max_length=32)
+    event: str = Field(default="provisioned", max_length=16)
+
+
+class BeaconAdminCommandReq(BaseModel):
+    op: str = Field(min_length=1, max_length=20)
+    room_id: str = Field(default="", max_length=12)
+
+
+def _beacon_provisioning_admin(request: Request) -> dict:
+    return _require_roles(request, "admin", "dean", "beaconmanager")
+
+
+def _get_or_create_classroom_beacon_secrets(conn, college_id: str) -> tuple[str, str]:
+    row = db_fetchone(
+        conn,
+        "SELECT active_secret_enc, previous_secret_enc FROM classroom_beacon_settings WHERE college_id = ?",
+        (college_id,),
+    )
+    if not row:
+        active_secret = (
+            os.getenv("CLASSROOM_BEACON_HMAC_SECRET", "").strip()
+            or secrets.token_urlsafe(48)
+        )
+        encrypted = _beacon_signing_cipher().encrypt(active_secret.encode("utf-8")).decode("ascii")
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        try:
+            db_exec(
+                conn,
+                """
+                INSERT INTO classroom_beacon_settings
+                    (college_id, active_secret_enc, previous_secret_enc, updated_at)
+                VALUES (?, ?, '', ?)
+                """,
+                (college_id, encrypted, now),
+            )
+            conn.commit()
+            return active_secret, ""
+        except DB_INTEGRITY_ERRORS:
+            conn.rollback()
+            row = db_fetchone(
+                conn,
+                "SELECT active_secret_enc, previous_secret_enc FROM classroom_beacon_settings WHERE college_id = ?",
+                (college_id,),
+            )
+            if not row:
+                raise
+    try:
+        cipher = _beacon_signing_cipher()
+        active_secret = cipher.decrypt(row["active_secret_enc"].encode("ascii")).decode("utf-8")
+        previous_secret = (
+            cipher.decrypt(row["previous_secret_enc"].encode("ascii")).decode("utf-8")
+            if row["previous_secret_enc"] else ""
+        )
+    except (InvalidToken, UnicodeDecodeError, KeyError) as error:
+        logger.exception("Could not decrypt classroom beacon key for college %s.", college_id)
+        raise HTTPException(status_code=503, detail="The classroom beacon key is unavailable.") from error
+    if len(active_secret) < 32 or (previous_secret and len(previous_secret) < 32):
+        raise HTTPException(status_code=503, detail="The stored classroom beacon key is invalid.")
+    return active_secret, previous_secret
+
+
+def _classroom_record_parts(
+    record: Dict[str, Any], session_id: str, secret_candidates: Optional[List[str]] = None
+) -> tuple:
     record_session = str(record.get("session_id") or session_id).strip().lower()
     roll_no = str(record.get("roll_no") or "").strip()
     device_hash = str(record.get("device_key_hash") or "").strip().lower()
@@ -9955,10 +10046,16 @@ def _classroom_record_parts(record: Dict[str, Any], session_id: str) -> tuple:
                 raise HTTPException(status_code=400, detail="Record fields do not match the binary attendance payload.")
         except ValueError as error:
             raise HTTPException(status_code=400, detail="The binary attendance payload is invalid.") from error
-    expected_signature = hmac.new(
-        CLASSROOM_BEACON_HMAC_SECRET.encode("utf-8"), payload, hashlib.sha256
-    ).digest()[:16]
-    if not hmac.compare_digest(signature_bytes, expected_signature):
+    candidates = secret_candidates or [CLASSROOM_BEACON_HMAC_SECRET]
+    signature_valid = any(
+        hmac.compare_digest(
+            signature_bytes,
+            hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).digest()[:16],
+        )
+        for secret in candidates
+        if secret
+    )
+    if not signature_valid:
         raise HTTPException(status_code=400, detail=f"Invalid beacon signature for roll number {roll_no}.")
     return roll_no, device_hash, rssi, signature_bytes.hex(), record_session
 
@@ -9968,39 +10065,304 @@ def _classroom_faculty_account(request: Request) -> dict:
     return account
 
 
+def _classroom_firmware_metadata(request: Request) -> dict:
+    firmware_root = Path(__file__).resolve().parent.parent / "frontend" / "public" / "firmware"
+    manifest_path = firmware_root / "manifest.json"
+    manifest = {}
+    if manifest_path.is_file():
+        try:
+            with manifest_path.open("r", encoding="utf-8") as manifest_file:
+                loaded = json.load(manifest_file)
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except (OSError, json.JSONDecodeError):
+            logger.exception("Could not read the classroom firmware manifest.")
+
+    filenames = {
+        "bootloader": "bootloader.bin",
+        "partitions": "partitions.bin",
+        "boot_app0": "boot_app0.bin",
+        "firmware": "firmware.bin",
+    }
+    configured_base = os.getenv("CLASSROOM_FIRMWARE_BASE_URL", "").strip().rstrip("/")
+    r2_configured = r2_storage.is_r2_configured()
+    if not manifest and r2_configured:
+        try:
+            config = r2_storage.r2_config()
+            remote_manifest = r2_storage.get_r2_client().get_object(
+                Bucket=config["bucket_name"],
+                Key="firmware/classroom/manifest.json",
+            )
+            loaded = json.loads(remote_manifest["Body"].read().decode("utf-8"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except (BotoCoreError, OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError):
+            logger.exception("Could not load the classroom firmware manifest from R2.")
+    if r2_configured:
+        image_urls = {
+            key: r2_storage.resolve_object_url(f"firmware/classroom/{filename}")
+            for key, filename in filenames.items()
+        }
+        manifest_url = r2_storage.resolve_object_url("firmware/classroom/manifest.json")
+    else:
+        base_url = configured_base or "/firmware"
+        image_urls = {key: f"{base_url}/{filename}" for key, filename in filenames.items()}
+        manifest_url = f"{base_url}/manifest.json"
+    local_images_available = all((firmware_root / name).is_file() for name in filenames.values())
+    available = bool(manifest) and (r2_configured or local_images_available)
+    return {
+        **manifest,
+        "available": available,
+        "version": str(manifest.get("version") or os.getenv("CLASSROOM_FIRMWARE_VERSION", "1.2.0")),
+        "manifest_url": manifest_url,
+        "images": {
+            key: {"filename": filename, "url": image_urls[key]}
+            for key, filename in filenames.items()
+        },
+    }
+
+
+@app.get("/api/admin/beacon-provisioning-bundle")
+def get_beacon_provisioning_bundle(request: Request):
+    _beacon_provisioning_admin(request)
+    college_id = ACTIVE_COLLEGE_ID.get()
+    conn = get_conn()
+    try:
+        active_secret, previous_secret = _get_or_create_classroom_beacon_secrets(conn, college_id)
+        inventory = db_exec(
+            conn,
+            """
+            SELECT mac_address, room_id, node_mode, firmware_version,
+                   last_provisioned_at, last_reset_at, updated_at
+            FROM beacon_hardware_nodes
+            WHERE college_id = ?
+            ORDER BY node_mode, room_id, mac_address
+            """,
+            (college_id,),
+        ).fetchall()
+        return {
+            "college_id": college_id,
+            "hmac_secret": active_secret,
+            "previous_hmac_secret": previous_secret,
+            "firmware": _classroom_firmware_metadata(request),
+            "inventory": [dict(row) for row in inventory],
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/admin/beacons/register-hardware")
+def register_beacon_hardware(body: BeaconHardwareRegistrationReq, request: Request):
+    actor = _beacon_provisioning_admin(request)
+    room_id = body.room_id.strip()
+    mac_address = body.mac_address.strip().upper()
+    node_mode = body.node_mode.strip().lower()
+    firmware_version = body.firmware_version.strip()
+    event = body.event.strip().lower()
+    valid_mac = bool(re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", mac_address))
+    valid_web_id = bool(re.fullmatch(r"WEB:[A-Z0-9._-]{8,60}", mac_address))
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,12}", room_id):
+        raise HTTPException(status_code=422, detail="room_id must be 1 to 12 letters, numbers, dots, underscores, or hyphens.")
+    if not (valid_mac or valid_web_id):
+        raise HTTPException(status_code=422, detail="mac_address must be a hardware MAC address or a browser BLE device ID.")
+    if node_mode not in {"classroom", "hostel"}:
+        raise HTTPException(status_code=422, detail="node_mode must be classroom or hostel.")
+    if event not in {"provisioned", "reset", "registered"}:
+        raise HTTPException(status_code=422, detail="event must be provisioned, reset, or registered.")
+
+    college_id = ACTIVE_COLLEGE_ID.get()
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn = get_conn()
+    try:
+        existing = db_fetchone(
+            conn,
+            """
+            SELECT mac_address, last_provisioned_at, last_reset_at
+            FROM beacon_hardware_nodes WHERE college_id = ? AND mac_address = ?
+            """,
+            (college_id, mac_address),
+        )
+        previous_provisioned = existing["last_provisioned_at"] if existing else ""
+        previous_reset = existing["last_reset_at"] if existing else ""
+        if existing:
+            db_exec(
+                conn,
+                """
+                UPDATE beacon_hardware_nodes
+                SET room_id = ?, node_mode = ?, firmware_version = ?,
+                    last_provisioned_at = ?, last_reset_at = ?, updated_at = ?
+                WHERE college_id = ? AND mac_address = ?
+                """,
+                (
+                    room_id,
+                    node_mode,
+                    firmware_version,
+                    now if event == "provisioned" else previous_provisioned,
+                    now if event == "reset" else previous_reset,
+                    now,
+                    college_id,
+                    mac_address,
+                ),
+            )
+        else:
+            db_exec(
+                conn,
+                """
+                INSERT INTO beacon_hardware_nodes
+                    (college_id, mac_address, room_id, node_mode, firmware_version,
+                     last_provisioned_at, last_reset_at, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    college_id,
+                    mac_address,
+                    room_id,
+                    node_mode,
+                    firmware_version,
+                    now if event == "provisioned" else "",
+                    now if event == "reset" else "",
+                    now,
+                    now,
+                ),
+            )
+        _record_security_audit(
+            conn,
+            f"BEACON_HARDWARE_{event.upper()}",
+            str(actor.get("user_id") or ""),
+            target_id=mac_address,
+            client_ip=_extract_client_ip(request),
+            details=f"{node_mode}:{room_id}:{firmware_version}",
+        )
+        conn.commit()
+        return {
+            "success": True,
+            "mac_address": mac_address,
+            "room_id": room_id,
+            "node_mode": node_mode,
+            "firmware_version": firmware_version,
+            "last_provisioned_at": now if event == "provisioned" else (
+                previous_provisioned
+            ),
+            "last_reset_at": now if event == "reset" else (
+                previous_reset
+            ),
+        }
+    except HTTPException:
+        conn.rollback()
+        raise
+    except DB_INTEGRITY_ERRORS as error:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail="Hardware inventory could not be updated.") from error
+    finally:
+        conn.close()
+
+
+@app.post("/api/admin/beacons/sign-admin-command")
+def sign_beacon_admin_command(body: BeaconAdminCommandReq, request: Request):
+    actor = _beacon_provisioning_admin(request)
+    op = body.op.strip().upper()
+    if op not in {"RESET_SESSION", "SET_ROOM_ID", "ROTATE_SECRET"}:
+        raise HTTPException(status_code=422, detail="Unsupported beacon admin command.")
+    room_id = body.room_id.strip()
+    if op == "SET_ROOM_ID" and not re.fullmatch(r"[A-Za-z0-9._-]{1,12}", room_id):
+        raise HTTPException(status_code=422, detail="A valid room_id is required for SET_ROOM_ID.")
+
+    college_id = ACTIVE_COLLEGE_ID.get()
+    conn = get_conn()
+    try:
+        active_secret, previous_secret = _get_or_create_classroom_beacon_secrets(conn, college_id)
+        signing_keys = [active_secret]
+        parameter = ""
+        signed_payload = {"op": op}
+        if op == "SET_ROOM_ID":
+            parameter = room_id
+            signed_payload["room_id"] = room_id
+        elif op == "ROTATE_SECRET":
+            parameter = secrets.token_hex(32)
+            previous_enc = _beacon_signing_cipher().encrypt(active_secret.encode("utf-8")).decode("ascii")
+            active_enc = _beacon_signing_cipher().encrypt(parameter.encode("utf-8")).decode("ascii")
+            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            db_exec(
+                conn,
+                """
+                UPDATE classroom_beacon_settings
+                SET active_secret_enc = ?, previous_secret_enc = ?, updated_at = ?
+                WHERE college_id = ?
+                """,
+                (active_enc, previous_enc, now, college_id),
+            )
+            conn.commit()
+            signing_keys = [active_secret, previous_secret]
+            signed_payload["new_secret"] = parameter
+        payload_digest = hashlib.sha256(f"{op}:{parameter}".encode("utf-8")).hexdigest()[:16]
+        expires_at = int(time.time()) + 120
+        nonce = f"{expires_at}.{secrets.token_hex(8)}.{payload_digest}"
+        message = f"ADMIN:{op}:{nonce}".encode("utf-8")
+        signatures = []
+        for key in signing_keys:
+            if key:
+                signature = hmac.new(key.encode("utf-8"), message, hashlib.sha256).hexdigest()
+                if signature not in signatures:
+                    signatures.append(signature)
+        signed_payload["nonce"] = nonce
+        signed_payload["signature"] = ",".join(signatures)
+        signed_payload["expires_at"] = expires_at
+        _record_security_audit(
+            conn,
+            f"BEACON_ADMIN_{op}",
+            str(actor.get("user_id") or ""),
+            target_id=college_id,
+            client_ip=_extract_client_ip(request),
+            details="Signed short-lived BLE admin command.",
+        )
+        conn.commit()
+        return {"success": True, "signed_payload": signed_payload}
+    except HTTPException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 @app.get("/api/faculty/beacon-ticket")
 def get_classroom_beacon_ticket(request: Request):
     account = _classroom_faculty_account(request)
     faculty_id = str(account.get("user_id") or "").strip().upper()
     issued_at = int(time.time())
     expires_at = issued_at + 12 * 60 * 60
-    signature = hmac.new(
-        CLASSROOM_BEACON_HMAC_SECRET.encode("utf-8"),
-        f"{faculty_id}:{expires_at}".encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
     department = str(account.get("department") or "").strip()
     section = str(account.get("division") or "").strip()
     conn = get_conn()
     try:
-        rows = db_exec(
-            conn,
-            """
-            SELECT id, code AS course_code, title
-            FROM attendance_v2_courses
-            WHERE college_id = ? AND UPPER(faculty_id) = ?
-            ORDER BY code
-            """,
-            (ACTIVE_COLLEGE_ID.get(), faculty_id),
-        ).fetchall()
-        assigned_courses = [dict(row) for row in rows]
+        active_secret, previous_secret = _get_or_create_classroom_beacon_secrets(
+            conn, ACTIVE_COLLEGE_ID.get()
+        )
+        ticket_message = f"{faculty_id}:{expires_at}".encode("utf-8")
+        signatures = [
+            hmac.new(key.encode("utf-8"), ticket_message, hashlib.sha256).hexdigest()
+            for key in (active_secret, previous_secret)
+            if key
+        ]
+        assigned_courses = [
+            dict(row)
+            for row in db_exec(
+                conn,
+                """
+                SELECT id, code AS course_code, title
+                FROM attendance_v2_courses
+                WHERE college_id = ? AND UPPER(faculty_id) = ?
+                ORDER BY code
+                """,
+                (ACTIVE_COLLEGE_ID.get(), faculty_id),
+            ).fetchall()
+        ]
     finally:
         conn.close()
     return {
         "faculty_id": faculty_id,
         "issued_at": issued_at,
         "expires_at": expires_at,
-        "faculty_hmac_ticket": signature,
+        "faculty_hmac_ticket": ",".join(signatures),
         "assigned_courses": assigned_courses,
         "assigned_sections": [section] if section else [],
         "department": department,
@@ -10021,10 +10383,19 @@ def sync_classroom_attendance_batch(payload: Dict[str, Any], request: Request):
         raise HTTPException(status_code=400, detail="A valid room_id and course_code are required.")
     if not isinstance(records, list) or len(records) > 2000:
         raise HTTPException(status_code=400, detail="records must be an array containing at most 2000 entries.")
-    validated = [_classroom_record_parts(item, session_id) for item in records if isinstance(item, dict)]
+    college_id = ACTIVE_COLLEGE_ID.get()
+    secret_conn = get_conn()
+    try:
+        active_secret, previous_secret = _get_or_create_classroom_beacon_secrets(secret_conn, college_id)
+    finally:
+        secret_conn.close()
+    validated = [
+        _classroom_record_parts(item, session_id, [active_secret, previous_secret])
+        for item in records
+        if isinstance(item, dict)
+    ]
     if len(validated) != len(records):
         raise HTTPException(status_code=400, detail="Every attendance record must be an object.")
-    college_id = ACTIVE_COLLEGE_ID.get()
     faculty_id = str(account.get("user_id") or "").strip().upper()
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     conn = get_conn()

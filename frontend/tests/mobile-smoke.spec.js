@@ -32,6 +32,8 @@ function installApiMock(page, role = 'Student', startLive = false, deviceResetTe
       };
     window.__deviceStatusReads = 0;
     window.__classroomSyncBatches = [];
+    window.__adminCommands = [];
+    window.__registeredHardware = [];
     window.__setDeviceStatus = (status) => { deviceStatus = status; };
     const classSession = {
       id: 'CLASS-SESSION',
@@ -126,6 +128,29 @@ function installApiMock(page, role = 'Student', startLive = false, deviceResetTe
         data = { success: true, session_id: body.session_id, verified_count: body.records?.length || 0 };
       } else if (url.pathname === '/api/student/classroom-attendance') {
         data = { records: [], summary: { verified_count: 0, course_count: 0 } };
+      } else if (url.pathname === '/api/admin/beacon-provisioning-bundle') {
+        data = {
+          college_id: 'TEST',
+          hmac_secret: 'test-tenant-hmac-secret-with-at-least-32-characters',
+          previous_hmac_secret: '',
+          firmware: { available: false, version: '1.2.0', images: {} },
+          inventory: []
+        };
+      } else if (url.pathname === '/api/admin/beacons/sign-admin-command' && method === 'POST') {
+        window.__adminCommands.push(body);
+        data = {
+          success: true,
+          signed_payload: {
+            op: body.op,
+            ...(body.room_id ? { room_id: body.room_id } : {}),
+            nonce: '1800000000.1234567890abcdef.abcdef0123456789',
+            signature: 'b'.repeat(64),
+            expires_at: 1800000000
+          }
+        };
+      } else if (url.pathname === '/api/admin/beacons/register-hardware' && method === 'POST') {
+        window.__registeredHardware.push(body);
+        data = { success: true, ...body };
       } else if (url.pathname === '/api/attendance-v2/device/status') {
         window.__deviceStatusReads += 1;
         data = deviceStatus;
@@ -173,6 +198,8 @@ async function signIn(page, role = 'Student') {
   await page.getByRole('button', { name: 'Sign in securely' }).click();
   if (role === 'Faculty') {
     await expect(page.getByRole('heading', { name: 'Faculty attendance' })).toBeVisible();
+  } else if (role === 'BeaconManager') {
+    await expect(page.getByRole('heading', { name: 'Beacon management' })).toBeVisible();
   } else if (role === 'Warden') {
     await expect(page.getByRole('button', { name: /Home/ })).toBeVisible();
   } else {
@@ -340,6 +367,73 @@ test('Student classroom BLE check-in stores the signed receipt in local cache', 
   const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('classroom_ble_receipts_22CE047') || '[]'));
   expect(saved).toHaveLength(1);
   expect(saved[0].receipt).toMatch(/^[a-f0-9]{64}$/);
+});
+
+test('Beacon Manager assigns a room and confirms a signed wireless reset', async ({ page }) => {
+  await signIn(page, 'BeaconManager');
+  await expect(page.getByRole('heading', { name: 'ESP32 Flash & Provisioning' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Inspect USB beacon' })).toBeVisible();
+  await expect(page.getByText(/Chrome or Edge over HTTPS/)).toBeVisible();
+
+  await page.evaluate(() => {
+    let valueChanged;
+    const characteristic = {
+      startNotifications: async () => characteristic,
+      addEventListener: (name, callback) => {
+        if (name === 'characteristicvaluechanged') valueChanged = callback;
+      },
+      removeEventListener: () => { valueChanged = undefined; },
+      writeValueWithResponse: async (bytes) => {
+        const command = JSON.parse(new TextDecoder().decode(bytes));
+        window.__wirelessCommand = command;
+        const acknowledgement = new TextEncoder().encode(JSON.stringify({
+          status: 'OK',
+          op: command.op,
+          nonce: command.nonce,
+          room_id: command.room_id || 'LHC-202',
+          mode: 'classroom',
+          state: 'IDLE'
+        }));
+        valueChanged?.({ target: { value: new DataView(acknowledgement.buffer) } });
+      }
+    };
+    const device = {
+      id: 'device-12345678',
+      gatt: {
+        connected: true,
+        connect: async () => ({
+          getPrimaryService: async () => ({
+            getCharacteristic: async () => characteristic
+          })
+        }),
+        disconnect: () => { device.gatt.connected = false; }
+      }
+    };
+    Object.defineProperty(navigator, 'bluetooth', {
+      configurable: true,
+      value: { requestDevice: async () => device }
+    });
+  });
+
+  await page.getByLabel('Room / Wing ID').fill('LHC-202');
+  await page.getByRole('button', { name: 'Rename room' }).click();
+  await expect(page.getByText('SET ROOM ID confirmed by LHC-202.')).toBeVisible();
+  await page.getByRole('button', { name: 'Force reset session' }).click();
+  await expect(page.getByText('RESET SESSION confirmed by LHC-202.')).toBeVisible();
+
+  const operations = await page.evaluate(() => ({
+    commands: window.__adminCommands.map((command) => command.op),
+    registrations: window.__registeredHardware
+  }));
+  expect(operations.commands).toEqual(['SET_ROOM_ID', 'RESET_SESSION']);
+  expect(operations.registrations).toHaveLength(2);
+  expect(operations.registrations[0]).toMatchObject({
+    room_id: 'LHC-202',
+    mac_address: 'WEB:device-12345678',
+    node_mode: 'classroom',
+    event: 'registered'
+  });
+  expect(operations.registrations[1].event).toBe('reset');
 });
 
 test('Cold-start recovery retries same-origin and worker routes after route timeouts', async ({ page }) => {

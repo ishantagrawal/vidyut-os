@@ -89,6 +89,9 @@
 .av-empty { padding: 18px 0; color: var(--av-muted); font-size: 12px; }
 .av-staff-manager { min-width: 0; }
 .av-credentials { margin: 14px 0; padding: 14px; border: 1px solid #a7f3d0; border-radius: 10px; background: #f0fdf4; overflow-wrap: anywhere; }
+.av-panel h3 { margin: 22px 0 10px; font-size: 14px; }
+.av-terminal { max-height: 220px; overflow: auto; margin: 12px 0; padding: 12px; border-radius: 8px; background: #111827; color: #d1fae5; font: 11px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.av-progress { width: 100%; height: 12px; margin: 12px 0; accent-color: var(--av-blue); }
 .av-temp-password { padding: 8px 10px; border: 1px solid #d1fae5; border-radius: 7px; background: #fff; color: #065f46; font-size: 13px; letter-spacing: .08em; overflow-wrap: anywhere; }
 .av-staff-group { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--av-line); }
 .av-staff-group h3 { margin: 0; font-size: 14px; }
