@@ -10,13 +10,46 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="theme-color" content="#FFFFFF" />
 
+    <!-- Prevent dark-mode flash before first paint -->
+    <script>
+      (function () {
+        try {
+          var key = 'vidyut_theme';
+          var stored = localStorage.getItem(key);
+          var pref = stored === 'light' || stored === 'dark' || stored === 'system' ? stored : 'system';
+          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var resolved = pref === 'dark' || (pref === 'system' && prefersDark) ? 'dark' : 'light';
+          var root = document.documentElement;
+          root.dataset.theme = resolved;
+          root.dataset.themePref = pref;
+          if (resolved === 'dark') {
+            root.classList.add('dark');
+          } else {
+            root.classList.remove('dark');
+          }
+          root.style.colorScheme = resolved;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) {
+            meta.setAttribute('content', resolved === 'dark' ? '#0B1220' : '#FFFFFF');
+          }
+        } catch (e) {}
+      })();
+    </script>
+
+    <!-- Google Fonts: Plus Jakarta Sans & Inter -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+
     <!-- Preconnect to Backend API for Faster Initial Load -->
     <link rel="preconnect" href="https://api.svnitcampus.in" crossorigin />
 
     <link rel="icon" type="image/svg+xml" href="/vidyut-os-mark.svg" />
     <link rel="apple-touch-icon" href="/vidyut-os-mark.svg" />
     <link rel="manifest" href="/manifest.json" />
-
   </head>
   <body>
     <div id="root"></div>

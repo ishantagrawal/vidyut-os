@@ -1,10 +1,10 @@
 .ptm-root {
-  --vidyut-ink: #0B1320;
-  --vidyut-muted: #64748B;
-  --vidyut-canvas: #F8FAFC;
-  --vidyut-surface: #FFFFFF;
-  --vidyut-border: #E2E8F0;
-  --vidyut-primary: #1D4ED8;
+  --vidyut-ink: var(--text-primary, #0B1320);
+  --vidyut-muted: var(--text-secondary, #64748B);
+  --vidyut-canvas: var(--bg-canvas, #F8FAFC);
+  --vidyut-surface: var(--bg-surface, #FFFFFF);
+  --vidyut-border: var(--border-subtle, #E2E8F0);
+  --vidyut-primary: var(--accent-primary, #1D4ED8);
   min-height: 100vh;
   min-width: 0;
   overflow-x: clip;
@@ -16,7 +16,7 @@
 .ptm-root *,
 .av-root,
 .av-root * {
-  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
   box-shadow: none !important;
 }
 
@@ -27,7 +27,7 @@
 .av-root h2,
 .av-root h3 {
   color: var(--vidyut-ink);
-  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+  font-family: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
   letter-spacing: -.035em;
 }
 
@@ -39,7 +39,7 @@
 .av-root input,
 .av-root select,
 .av-root textarea {
-  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
 }
 
 .ptm-root .ptm-header {

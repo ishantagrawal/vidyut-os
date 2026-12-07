@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { motion } from 'framer-motion';
 import { swrApiGet } from '../api';
 import { enqueueOfflineMutation, getOfflineQueueCount, replayOfflineQueue } from '../utils/offlineQueue';
 import { readSwrCache } from '../utils/swrCache';
@@ -16,6 +17,7 @@ import {
   syncBeaconClock,
 } from '../utils/classroomBle';
 import { Button, Card, ProgressBar, StatusPill } from './ui/DesignSystem';
+import { Input, ShimmerSkeleton } from './ui/primitives';
 
 const TICKET_CACHE_KEY = 'classroom_ble_faculty_ticket_v1';
 const HISTORY_CACHE_KEY = 'classroom_ble_faculty_sessions_v1';
@@ -413,8 +415,13 @@ export default function FacultyAttendancePortal({
   const effectiveOnline = isOnline && !forceOffline;
 
   return (
-    <div className="ptm-page-wrap pb-28">
-      <Card className="ptm-card">
+    <motion.div
+      initial={{ opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.18 }}
+      className="mx-auto grid w-full max-w-2xl gap-4 px-4 pb-28"
+    >
+      <Card className="ptm-card rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
         <div className="ptm-row-between" style={{ alignItems: 'center', marginBottom: 8 }}>
           <div className="ptm-section-title" style={{ marginBottom: 0 }}>
             {adminView ? 'Academics / Classroom BLE' : 'Classroom BLE Attendance'}
@@ -443,7 +450,7 @@ export default function FacultyAttendancePortal({
         <div className="ptm-list-row">
           <div className="ptm-list-main">
             <div className="ptm-list-title">Offline faculty ticket</div>
-            <div className="ptm-list-sub">
+            <div className="ptm-list-sub tabular-nums">
               {ticketValid
                 ? `Valid until ${new Date(Number(ticket.expires_at) * 1000).toLocaleString()}`
                 : 'No unexpired ticket cached'}
@@ -454,54 +461,62 @@ export default function FacultyAttendancePortal({
         {error && <div className="ptm-alert-error" role="alert">{error}</div>}
         {notice && <div className="ptm-alert-success" role="status">{notice}</div>}
 
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'end', margin: '18px 0' }}>
-          <label className="v-field">
-            <span className="v-field__label">Course code</span>
-            <input
-              className="v-input"
-              list="classroom-courses"
-              value={courseCode}
-              onChange={(event) => {
-                courseCodeEditedRef.current = true;
-                setCourseCode(event.target.value);
-              }}
-              placeholder="Select or enter course"
-            />
-            <datalist id="classroom-courses">
-              {courseOptions.map((course) => (
-                <option key={course.code} value={course.code}>
-                  {course.title || course.code}
-                </option>
-              ))}
-            </datalist>
-          </label>
-          <label className="v-field">
-            <span className="v-field__label">Section</span>
-            <input
-              className="v-input"
-              list="classroom-sections"
-              value={section}
-              onChange={(event) => {
-                sectionEditedRef.current = true;
-                setSection(event.target.value);
-              }}
-              placeholder="A"
-            />
-            <datalist id="classroom-sections">
-              {sectionOptions.map((item) => (
-                <option key={item} value={item}>{item}</option>
-              ))}
-            </datalist>
-          </label>
-          <Button type="button" variant="secondary" onClick={() => refreshBeacons()} disabled={loading !== ''}>
-            {loading === 'scan' ? 'Scanning…' : 'Scan classroom beacons'}
-          </Button>
-          {((scanAttempted && beacons.length === 0) || !hasLiveBleScanSupport()) && hasBluetoothPairSupport() && (
-            <Button type="button" variant="secondary" onClick={connectViaBluetoothPicker} disabled={loading !== ''}>
-              Pair beacon via Bluetooth
+        <div className="my-4 grid gap-3">
+          <div className="grid grid-cols-2 gap-3">
+            <label className="grid gap-1.5 text-sm font-semibold text-[var(--text-primary)]">
+              <span>Course code</span>
+              <Input
+                list="classroom-courses"
+                value={courseCode}
+                onChange={(event) => {
+                  courseCodeEditedRef.current = true;
+                  setCourseCode(event.target.value);
+                }}
+                placeholder="Select or enter course"
+              />
+              <datalist id="classroom-courses">
+                {courseOptions.map((course) => (
+                  <option key={course.code} value={course.code}>
+                    {course.title || course.code}
+                  </option>
+                ))}
+              </datalist>
+            </label>
+            <label className="grid gap-1.5 text-sm font-semibold text-[var(--text-primary)]">
+              <span>Section</span>
+              <Input
+                list="classroom-sections"
+                value={section}
+                onChange={(event) => {
+                  sectionEditedRef.current = true;
+                  setSection(event.target.value);
+                }}
+                placeholder="A"
+              />
+              <datalist id="classroom-sections">
+                {sectionOptions.map((item) => (
+                  <option key={item} value={item}>{item}</option>
+                ))}
+              </datalist>
+            </label>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Button type="button" variant="secondary" className="w-full" onClick={() => refreshBeacons()} disabled={loading !== ''}>
+              {loading === 'scan' ? 'Scanning…' : 'Scan classroom beacons'}
             </Button>
-          )}
+            {((scanAttempted && beacons.length === 0) || !hasLiveBleScanSupport()) && hasBluetoothPairSupport() && (
+              <Button type="button" variant="secondary" className="w-full" onClick={connectViaBluetoothPicker} disabled={loading !== ''}>
+                Pair beacon via Bluetooth
+              </Button>
+            )}
+          </div>
         </div>
+
+        {loading === 'scan' && beacons.length === 0 && (
+          <div className="my-3 grid gap-2">
+            <ShimmerSkeleton className="h-14 w-full" />
+          </div>
+        )}
 
         {beacons.length > 0 && (
           <div className="ptm-list">
@@ -517,11 +532,11 @@ export default function FacultyAttendancePortal({
                   key={beacon.deviceAddress}
                   onClick={() => setSelectedBeacon(beacon)}
                   aria-pressed={isSelected}
-                  style={{ textAlign: 'left', width: '100%', border: 0, background: isSelected ? '#eef4ff' : 'transparent' }}
+                  style={{ textAlign: 'left', width: '100%', border: 0, background: isSelected ? 'var(--accent-soft)' : 'transparent' }}
                 >
                   <div className="ptm-list-main">
                     <div className="ptm-list-title">{beacon.room_id} · {beacon.state}</div>
-                    <div className="ptm-list-sub">
+                    <div className="ptm-list-sub tabular-nums">
                       {beacon.checkedInCount} checked in · {formatBeaconRssi(beacon.rssi)}
                       {beacon.beacon_code ? ` · Code ${beacon.beacon_code}` : ''}
                       {beacon.simulated ? ' · browser simulator' : ''}
@@ -538,21 +553,25 @@ export default function FacultyAttendancePortal({
         )}
 
         {effectiveActiveSession ? (
-          <div className="ptm-card" style={{ marginTop: 16 }}>
+          <motion.div
+            initial={{ opacity: 0, scale: 0.98 }}
+            animate={{ opacity: 1, scale: 1 }}
+            className="ptm-card mt-4 rounded-2xl border border-[var(--border-subtle)]"
+          >
             <div className="ptm-section-title">Attendance active · {effectiveActiveSession.roomId}</div>
-            <div className="ptm-list-sub">{effectiveActiveSession.courseCode} · {formatElapsed(effectiveActiveSession.startedAt, now)} · {selectedBeacon?.checkedInCount || 0} checked in</div>
-            <Button type="button" variant="danger" onClick={endSession} disabled={loading !== ''}>
+            <div className="ptm-list-sub tabular-nums">{effectiveActiveSession.courseCode} · {formatElapsed(effectiveActiveSession.startedAt, now)} · {selectedBeacon?.checkedInCount || 0} checked in</div>
+            <Button type="button" variant="danger" className="mt-3 w-full" onClick={endSession} disabled={loading !== ''}>
               {loading === 'dump' ? 'Offloading from beacon…' : 'End & Offload from Beacon'}
             </Button>
-          </div>
+          </motion.div>
         ) : (
-          <Button type="button" onClick={beginSession} disabled={!ticketValid || !nearestBeacon || weakBeacon || loading !== ''}>
+          <Button type="button" className="w-full" onClick={beginSession} disabled={!ticketValid || !nearestBeacon || weakBeacon || loading !== ''}>
             {loading === 'start' ? 'Starting…' : 'Start Attendance'}
           </Button>
         )}
       </Card>
 
-      <Card className="ptm-card" style={{ marginTop: 16 }}>
+      <Card className="ptm-card rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
         <div className="ptm-section-title">Synced classroom sessions</div>
         {sessions.length === 0
           ? <p className="ptm-list-sub">No synced BLE sessions yet.</p>
@@ -560,11 +579,11 @@ export default function FacultyAttendancePortal({
             <div className="ptm-list-row" key={session.session_id}>
               <div className="ptm-list-main">
                 <div className="ptm-list-title">{session.course_code} · {session.room_id}</div>
-                <div className="ptm-list-sub">{session.started_at} · {session.verified_count}/{session.total_packets} verified · {session.flagged_count} flagged</div>
+                <div className="ptm-list-sub tabular-nums">{session.started_at} · {session.verified_count}/{session.total_packets} verified · {session.flagged_count} flagged</div>
               </div>
             </div>
           ))}</div>}
       </Card>
-    </div>
+    </motion.div>
   );
 }

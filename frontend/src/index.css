@@ -1,7 +1,10 @@
+@import "tailwindcss";
+@custom-variant dark (&:where([data-theme="dark"], .dark, [data-theme="dark"] *, .dark *));
+
 :root {
-  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  color: #111827;
-  background: #f5f7fa;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  color: var(--text-primary, #111827);
+  background: var(--bg-canvas, #f5f7fa);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
@@ -12,18 +15,151 @@
   box-sizing: border-box;
 }
 
+h1,
+h2,
+h3,
+h4,
+.ptm-page-title,
+.ptm-section-title,
+.av-heading h1,
+.av-panel h2 {
+  font-family: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.tabular-nums,
+.av-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
 html,
 body,
 #root {
   min-width: 320px;
   min-height: 100%;
   margin: 0;
+  background: var(--bg-canvas, #f8fafc);
+  color: var(--text-primary, #0b1320);
 }
 
 body {
   min-height: 100vh;
   padding-top: env(safe-area-inset-top);
   padding-bottom: env(safe-area-inset-bottom);
+}
+
+[data-theme="dark"] .ptm-root,
+.dark .ptm-root {
+  --vidyut-ink: var(--text-primary);
+  --vidyut-muted: var(--text-secondary);
+  --vidyut-canvas: var(--bg-canvas);
+  --vidyut-surface: var(--bg-surface);
+  --vidyut-border: var(--border-subtle);
+  --vidyut-primary: var(--accent-primary);
+  background: var(--bg-canvas) !important;
+  color: var(--text-primary) !important;
+}
+
+[data-theme="dark"] .ptm-card,
+[data-theme="dark"] .ptm-mini-card,
+[data-theme="dark"] .ptm-modal-card,
+[data-theme="dark"] .ptm-header,
+[data-theme="dark"] .ptm-login-box,
+[data-theme="dark"] .ptm-skeleton-card,
+[data-theme="dark"] .ptm-bottom-nav,
+[data-theme="dark"] .ptm-campus-bar,
+[data-theme="dark"] .ptm-search-pill,
+.dark .ptm-card,
+.dark .ptm-mini-card,
+.dark .ptm-modal-card,
+.dark .ptm-header,
+.dark .ptm-login-box,
+.dark .ptm-skeleton-card,
+.dark .ptm-bottom-nav,
+.dark .ptm-campus-bar,
+.dark .ptm-search-pill {
+  background: var(--bg-surface) !important;
+  border-color: var(--border-subtle) !important;
+  color: var(--text-primary) !important;
+}
+
+[data-theme="dark"] .ptm-input,
+[data-theme="dark"] .ptm-cal-cell,
+[data-theme="dark"] .ptm-list-row,
+[data-theme="dark"] .ptm-mini-btn,
+[data-theme="dark"] .ptm-back-btn,
+[data-theme="dark"] .ptm-profile-request-change,
+.dark .ptm-input,
+.dark .ptm-cal-cell,
+.dark .ptm-list-row,
+.dark .ptm-mini-btn,
+.dark .ptm-back-btn,
+.dark .ptm-profile-request-change {
+  background: var(--bg-elevated) !important;
+  border-color: var(--border-subtle) !important;
+  color: var(--text-primary) !important;
+}
+
+[data-theme="dark"] .av-root,
+.dark .av-root {
+  --av-ink: var(--text-primary);
+  --av-muted: var(--text-secondary);
+  --av-line: var(--border-subtle);
+  --av-blue: var(--accent-primary);
+  --av-green: var(--status-success);
+  --av-red: var(--status-danger);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+[data-theme="dark"] .av-panel,
+[data-theme="dark"] .av-course-card,
+[data-theme="dark"] .av-tabs,
+[data-theme="dark"] .av-bottom-tabs,
+[data-theme="dark"] .av-home-button,
+[data-theme="dark"] .av-brand-mark,
+[data-theme="dark"] .av-secondary,
+[data-theme="dark"] .av-form-grid input,
+[data-theme="dark"] .av-form-grid select,
+[data-theme="dark"] .av-form-grid textarea,
+[data-theme="dark"] .av-inline-form input,
+[data-theme="dark"] .av-roster-forms input,
+[data-theme="dark"] .av-roster-forms select,
+[data-theme="dark"] .av-division-select,
+[data-theme="dark"] .av-start-meta-row select,
+[data-theme="dark"] .av-live-absent-card,
+.dark .av-panel,
+.dark .av-course-card,
+.dark .av-tabs,
+.dark .av-bottom-tabs,
+.dark .av-home-button,
+.dark .av-brand-mark,
+.dark .av-secondary,
+.dark .av-form-grid input,
+.dark .av-form-grid select,
+.dark .av-form-grid textarea,
+.dark .av-inline-form input,
+.dark .av-roster-forms input,
+.dark .av-roster-forms select,
+.dark .av-division-select,
+.dark .av-start-meta-row select,
+.dark .av-live-absent-card {
+  background: var(--bg-surface) !important;
+  border-color: var(--border-subtle) !important;
+  color: var(--text-primary) !important;
+}
+
+[data-theme="dark"] .av-tabs button.is-active,
+[data-theme="dark"] .av-room-card,
+.dark .av-tabs button.is-active,
+.dark .av-room-card {
+  background: var(--bg-elevated) !important;
+  color: var(--text-primary) !important;
+}
+
+[data-theme="dark"] .v-tab-bar,
+.dark .v-tab-bar {
+  background: var(--bg-surface) !important;
+  border-color: var(--border-subtle) !important;
 }
 
 button,

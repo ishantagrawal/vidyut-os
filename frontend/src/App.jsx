@@ -1,8 +1,17 @@
-import React, { Suspense, lazy, useState, useEffect, useCallback } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useCallback, useMemo } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
+import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client';
 import { apiFetch, API_URL, getRouteDiagnostics, switchToNextApiRoute } from './api';
 import { clearCache, getCached, setCached } from './cache';
-import BrandLoadingScreen from './components/BrandLoadingScreen';
+import {
+  buildPersistScopeKey,
+  createScopedPersister,
+  createVidyutQueryClient,
+  QUERY_CACHE_MAX_AGE_MS,
+  setActivePersistScope,
+} from './lib/queryClient';
+import { DashboardSkeletonCards, ThemeSwitcher } from './components/ui/primitives';
 import NetworkErrorBanner from './components/NetworkErrorBanner';
 import OfflineSyncBanner from './components/OfflineSyncBanner';
 import { registerNativePushNotifications, resetPushRegistrationState } from './utils/pushNotifications';
@@ -121,13 +130,23 @@ async function persistTenantPreferences(domain, tenantConfig) {
 }
 
 export default function App() {
+  const queryClient = useMemo(() => createVidyutQueryClient(), []);
+  const queryPersister = useMemo(() => createScopedPersister(), []);
   return (
-    <Routes>
-      <Route path="/" element={Capacitor.isNativePlatform() ? <Navigate to="/app" replace /> : <CompanyLandingPage />} />
-      <Route path="/app/*" element={<AuthenticatedApp />} />
-      <Route path="/privacy-and-data-deletion" element={<PrivacyAndDataDeletion />} />
-      <Route path="*" element={<Navigate to="/app" replace />} />
-    </Routes>
+    <PersistQueryClientProvider
+      client={queryClient}
+      persistOptions={{
+        persister: queryPersister,
+        maxAge: QUERY_CACHE_MAX_AGE_MS,
+      }}
+    >
+      <Routes>
+        <Route path="/" element={Capacitor.isNativePlatform() ? <Navigate to="/app" replace /> : <CompanyLandingPage />} />
+        <Route path="/app/*" element={<AuthenticatedApp />} />
+        <Route path="/privacy-and-data-deletion" element={<PrivacyAndDataDeletion />} />
+        <Route path="*" element={<Navigate to="/app" replace />} />
+      </Routes>
+    </PersistQueryClientProvider>
   );
 }
 
@@ -163,6 +182,13 @@ function AuthenticatedApp() {
     }
     return '';
   });
+  const queryClient = useQueryClient();
+  const scopeCollege = tenant?.college_id || tenantDomain || 'PUBLIC';
+  const scopeUser = user?.user_id || 'ANON';
+  const persistScopeKey = buildPersistScopeKey(scopeCollege, scopeUser);
+  useEffect(() => {
+    setActivePersistScope(scopeCollege, scopeUser);
+  }, [persistScopeKey, scopeCollege, scopeUser]);
   const [tenantDomainConnected, setTenantDomainConnected] = useState(
     () => !isNativeApp || Boolean(localStorage.getItem(TENANT_DOMAIN_STORAGE_KEY) || DEFAULT_CAMPUS_DOMAIN)
   );
@@ -640,6 +666,7 @@ function AuthenticatedApp() {
       setDeferredPrompt(e);
     };
     const handleAuthExpired = () => {
+      queryClient.clear();
       localStorage.removeItem('vidyut_session_token');
       localStorage.removeItem('vidyut_google_credential');
       localStorage.removeItem('vidyut_user');
@@ -759,6 +786,7 @@ function AuthenticatedApp() {
       }).catch(() => {});
     }
     clearCache();
+    queryClient.clear();
     resetPushRegistrationState();
     localStorage.removeItem('vidyut_user');
     localStorage.removeItem('vidyut_session_token');
@@ -813,7 +841,7 @@ function AuthenticatedApp() {
   };
 
   if (!authReady) {
-    return <BrandLoadingScreen label="Preparing your secure portal" />;
+    return <DashboardSkeletonCards count={3} />;
   }
   if (user?.password_reset_required) {
     return (
@@ -1167,6 +1195,7 @@ function AuthenticatedApp() {
                 </div>
               </button>
               <div className="ptm-header-actions">
+                <ThemeSwitcher compact />
                 {!hideInstallButton && (
                   <button className="ptm-install-chip" onClick={handleInstallClick}>
                     <Icon name="arrow" size={16} /><span className="ptm-hide-xs">Install Vidyut OS</span>
@@ -1195,7 +1224,7 @@ function AuthenticatedApp() {
               <StudentEnrollmentWindowPrompt apiUrl={API_URL} modules={modules} />
             )}
             <Suspense fallback={
-              <BrandLoadingScreen />
+              <DashboardSkeletonCards count={3} />
             }>
               {isFounder && <FounderPortal user={user} apiUrl={API_URL} onLogout={handleLogout} tenantName={tenant?.college_name} />}
               {['admin', 'dean'].includes(String(user.role || '').toLowerCase()) && (
@@ -1267,7 +1296,11 @@ function AuthenticatedApp() {
                 <button type="button" className="ptm-btn-secondary" onClick={() => setShowPasswordChange(true)}>
                   Change password
                 </button>
-                <div style={{ marginTop: '14px', paddingTop: '12px', borderTop: '1px solid #E2E8F0', display: 'grid', gap: '8px' }}>
+                <div style={{ marginTop: '14px', paddingTop: '12px', borderTop: '1px solid var(--border-subtle, #E2E8F0)', display: 'grid', gap: '8px' }}>
+                  <div style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-secondary, #64748B)' }}>Appearance</div>
+                  <ThemeSwitcher />
+                </div>
+                <div style={{ marginTop: '14px', paddingTop: '12px', borderTop: '1px solid var(--border-subtle, #E2E8F0)', display: 'grid', gap: '8px' }}>
                   <a
                     href="/privacy-and-data-deletion"
                     target="_blank"
@@ -1458,8 +1491,8 @@ const PAYTM_APPLE_CSS = `
     width: 100%;
     overflow-x: hidden;
     overscroll-behavior-x: none;
-    background: #F5F7FA;
-    color: #111827;
+    background: var(--bg-canvas, #F5F7FA);
+    color: var(--text-primary, #111827);
     font-size: 14px;
     line-height: 1.45;
   }
@@ -1467,7 +1500,7 @@ const PAYTM_APPLE_CSS = `
   h1, h2, h3, h4, .ptm-page-title, .ptm-section-title {
     font-family: 'Plus Jakarta Sans', 'Inter', sans-serif !important;
     letter-spacing: -0.02em;
-    color: #111827;
+    color: var(--text-primary, #111827);
   }
 
   @keyframes ptmSpin {
@@ -1522,12 +1555,12 @@ const PAYTM_APPLE_CSS = `
     box-shadow: 0 2px 8px rgba(0, 41, 112, 0.18);
   }
 
-  .ptm-root { width: 100%; min-width: 0; min-height: 100vh; min-height: 100svh; display: flex; flex-direction: column; background: #F5F7FA; }
+  .ptm-root { width: 100%; min-width: 0; min-height: 100vh; min-height: 100svh; display: flex; flex-direction: column; background: var(--bg-canvas, #F5F7FA); }
   .ptm-profile-trigger { padding: 0; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
   .ptm-modal-backdrop { position: fixed; inset: 0; z-index: 300; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(15, 23, 42, 0.62); }
-  .ptm-modal-card { position: relative; width: min(100%, 520px); max-height: min(90vh, 760px); overflow-y: auto; padding: 24px; border-radius: 20px; background: #FFFFFF; color: #111827; box-shadow: 0 24px 70px rgba(0, 0, 0, 0.25); }
-  .ptm-modal-close { position: absolute; top: 10px; right: 12px; border: 0; background: transparent; color: #64748B; font-size: 28px; cursor: pointer; }
-  .ptm-header { position: sticky; top: 0; z-index: 100; background: #FFFFFF; border-bottom: 1px solid #E5E7EB; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.03); }
+  .ptm-modal-card { position: relative; width: min(100%, 520px); max-height: min(90vh, 760px); overflow-y: auto; padding: 24px; border-radius: 20px; border: 1px solid var(--border-subtle, #E5E7EB); background: var(--bg-surface, #FFFFFF); color: var(--text-primary, #111827); box-shadow: 0 24px 70px rgba(0, 0, 0, 0.25); }
+  .ptm-modal-close { position: absolute; top: 10px; right: 12px; border: 0; background: transparent; color: var(--text-secondary, #64748B); font-size: 28px; cursor: pointer; }
+  .ptm-header { position: sticky; top: 0; z-index: 100; padding-top: env(safe-area-inset-top); background: var(--bg-surface, #FFFFFF); border-bottom: 1px solid var(--border-subtle, #E5E7EB); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.03); }
   .ptm-header-inner { width: 100%; max-width: 1280px; min-width: 0; margin: 0 auto; min-height: 60px; padding: 8px 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .ptm-header-left { display: flex; align-items: center; gap: 10px; width: 0; min-width: 0; flex: 1 1 0; overflow: hidden; }
   .ptm-user-avatar { width: 38px; height: 38px; border-radius: 50%; background: #E8EAF6; color: #002970; font-weight: 800; font-size: 13px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
@@ -1560,8 +1593,8 @@ const PAYTM_APPLE_CSS = `
   .ptm-back-btn { width: 36px; height: 36px; border-radius: 50%; background: #FFFFFF; border: 1px solid #D1D5DB; color: #111827; font-size: 18px; font-weight: 700; display: flex; align-items: center; justify-content: center; cursor: pointer; }
   .ptm-page-title { margin: 2px 0 0 0; font-size: 22px; font-weight: 800; color: #111827; text-align: left; line-height: 1.25; }
   .ptm-page-sub { margin: 0; font-size: 13px; color: #6B7280; text-align: left; }
-  .ptm-card { min-width: 0; background: #FFFFFF; border: 1px solid #E5E7EB; border-radius: 18px; padding: 16px; margin-bottom: 14px; box-shadow: 0 1px 4px rgba(0, 41, 112, 0.03); text-align: left; overflow-wrap: anywhere; }
-  .ptm-section-title { font-size: 16px; font-weight: 800; color: #111827; margin: 0 0 12px 0; text-align: left; }
+  .ptm-card { min-width: 0; background: var(--bg-surface, #FFFFFF); border: 1px solid var(--border-subtle, #E5E7EB); border-radius: 16px; padding: 16px; margin-bottom: 16px; box-shadow: 0 1px 4px rgba(0, 41, 112, 0.03); text-align: left; overflow-wrap: anywhere; }
+  .ptm-section-title { font-size: 16px; font-weight: 800; color: var(--text-primary, #111827); margin: 0 0 12px 0; text-align: left; }
   .ptm-icon-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; text-align: center; }
   .ptm-icon-grid > *, .ptm-mini-grid > *, .ptm-grid-2 > * { min-width: 0; }
   .ptm-icon-tile { background: transparent; border: none; padding: 6px 2px; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 6px; border-radius: 12px; }
@@ -1626,7 +1659,7 @@ const PAYTM_APPLE_CSS = `
   .ptm-profile-request-change { display: flex; justify-content: space-between; gap: 12px; padding: 8px 10px; border-radius: 9px; background: #F8FAFC; color: #64748B; font-size: 12px; }
   .ptm-profile-request-change strong { color: #1D4ED8; }
   .ptm-profile-request-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
-  .ptm-bottom-nav { display: none; position: fixed; bottom: 0; left: 0; right: 0; height: calc(64px + env(safe-area-inset-bottom)); padding: 0 4px env(safe-area-inset-bottom); background: rgba(255, 255, 255, 0.96); border-top: 1px solid #E5E7EB; justify-content: space-around; align-items: center; z-index: 150; backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }
+  .ptm-bottom-nav { display: none; position: fixed; bottom: 0; left: 0; right: 0; height: calc(64px + env(safe-area-inset-bottom)); padding: 0 4px env(safe-area-inset-bottom); background: var(--bg-surface, rgba(255, 255, 255, 0.96)); border-top: 1px solid var(--border-subtle, #E5E7EB); justify-content: space-around; align-items: center; z-index: 150; backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }
   .ptm-bnav-btn { background: none; border: none; display: flex; flex-direction: column; align-items: center; gap: 2px; font-size: 11px; font-weight: 600; color: #6B7280; cursor: pointer; flex: 1; }
   .ptm-bnav-btn.active { color: #002970; font-weight: 800; }
   .ptm-bnav-btn:focus-visible, .ptm-back-btn:focus-visible, .ptm-side-btn:focus-visible, .ptm-icon-tile:focus-visible { outline: 3px solid #38BDF8; outline-offset: 2px; }

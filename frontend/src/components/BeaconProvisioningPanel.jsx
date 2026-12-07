@@ -327,7 +327,10 @@ export default function BeaconProvisioningPanel({ apiUrl, onRegistered }) {
   };
 
   return (
-    <section className="av-panel" aria-labelledby="beacon-provisioning-title">
+    <section
+      className="av-panel mx-auto grid w-full max-w-2xl gap-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4"
+      aria-labelledby="beacon-provisioning-title"
+    >
       <h2 id="beacon-provisioning-title">ESP32 Flash &amp; Provisioning</h2>
       <p className="av-subtitle">
         Single-step USB provisioning assigns the room, generates the beacon code and signing secret, provisions the tenant HMAC key, and syncs the hardware clock.
@@ -396,14 +399,14 @@ export default function BeaconProvisioningPanel({ apiUrl, onRegistered }) {
         <div className="av-list-row" role="status">
           <div>
             <strong>{usbInfo.room_id || 'Connected ESP32'} · {usbInfo.provisioned ? 'Provisioned' : 'Unprovisioned'}</strong>
-            <small>
+            <small className="tabular-nums">
               {usbInfo.mac_address || 'MAC unavailable'}
               {usbInfo.beacon_code ? ` · Beacon code ${usbInfo.beacon_code}` : ''}
               {` · ${usbInfo.mode || 'unknown mode'} · ${usbInfo.state || 'unknown state'}`}
               {usbInfo.time_synced ? ' · Clock synced' : ''}
             </small>
           </div>
-          <span>{usbInfo.checked_in_count ?? 0} check-ins</span>
+          <span className="tabular-nums">{usbInfo.checked_in_count ?? 0} check-ins</span>
         </div>
       )}
       {terminal.length > 0 && <pre className="av-terminal" aria-label="ESP32 flash log">{terminal.join('\n')}</pre>}
@@ -429,7 +432,7 @@ export default function BeaconProvisioningPanel({ apiUrl, onRegistered }) {
         <label className="av-list-row" key={beacon.deviceAddress}>
           <span>
             <strong>{beacon.room_id}</strong>
-            <small>{beacon.state} · {formatBeaconRssi(beacon.rssi)} · {beacon.checkedInCount} check-ins{beacon.beacon_code ? ` · Code ${beacon.beacon_code}` : ''} · {beacon.deviceAddress}</small>
+            <small className="tabular-nums">{beacon.state} · {formatBeaconRssi(beacon.rssi)} · {beacon.checkedInCount} check-ins{beacon.beacon_code ? ` · Code ${beacon.beacon_code}` : ''} · {beacon.deviceAddress}</small>
           </span>
           <input
             type="radio"

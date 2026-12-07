@@ -24,7 +24,7 @@
 .v-button--primary { min-height: 54px; background: var(--vidyut-primary); color: #fff; }
 .v-button--primary:hover:not(:disabled) { background: var(--vidyut-primary-hover); }
 .v-button--secondary { background: var(--vidyut-ink); color: #fff; }
-.v-button--outline { border-color: var(--vidyut-border-input); background: #fff; color: var(--vidyut-ink); }
+.v-button--outline { border-color: var(--vidyut-border-input); background: var(--bg-surface, #fff); color: var(--vidyut-ink); }
 .v-button--text { border-color: transparent; background: transparent; color: var(--vidyut-primary); }
 .v-field { display: grid; min-width: 0; gap: 8px; color: var(--vidyut-ink); }
 .v-field__label { font-size: 14px; font-weight: 600; }
@@ -36,7 +36,7 @@
 .v-card { min-width: 0; padding: 18px; border: 1px solid var(--vidyut-border); border-radius: var(--vidyut-radius-card); background: var(--vidyut-surface); }
 .v-stat-tile { display: grid; min-height: 116px; align-content: start; gap: 8px; }
 .v-stat-tile__label { color: var(--vidyut-muted); font-size: 12px; font-weight: 500; }
-.v-stat-tile__value { color: var(--vidyut-ink); font-size: 28px; font-weight: 600; line-height: 1.1; }
+.v-stat-tile__value { color: var(--vidyut-ink); font-size: 28px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums; }
 .v-stat-tile__detail { color: var(--vidyut-muted); font-size: 12px; }
 .v-stat-tile--success .v-stat-tile__detail { color: var(--vidyut-success); }
 .v-stat-tile--warning .v-stat-tile__detail { color: var(--vidyut-warning); }
@@ -45,8 +45,8 @@
 .v-status--success { background: var(--vidyut-success-bg); color: var(--vidyut-success); }
 .v-status--warning { background: var(--vidyut-warning-bg); color: var(--vidyut-warning); }
 .v-status--live { background: #183c36; color: var(--vidyut-success-on-dark); }
-.v-chip { display: inline-flex; min-height: 44px; align-items: center; justify-content: center; gap: 8px; padding: 0 18px; border: 1px solid var(--vidyut-border-input); border-radius: 999px; background: #fff; color: var(--vidyut-ink); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; }
-.v-chip.is-active { border-color: var(--vidyut-ink); background: var(--vidyut-ink); color: #fff; }
+.v-chip { display: inline-flex; min-height: 44px; align-items: center; justify-content: center; gap: 8px; padding: 0 18px; border: 1px solid var(--vidyut-border-input); border-radius: 999px; background: var(--bg-surface, #fff); color: var(--vidyut-ink); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; }
+.v-chip.is-active { border-color: var(--vidyut-ink); background: var(--vidyut-ink); color: var(--bg-surface, #fff); }
 .v-toggle { position: relative; width: 44px; height: 26px; flex: 0 0 44px; padding: 0; border: 0; border-radius: 999px; background: var(--vidyut-border-input); cursor: pointer; transition: background-color 150ms ease-out; }
 .v-toggle span { position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; transition: transform 150ms ease-out; }
 .v-toggle.is-on { background: var(--vidyut-primary); }
@@ -57,7 +57,7 @@
 .v-progress--dark { background: #26324d; }
 .v-progress--dark > span { background: var(--vidyut-success-on-dark); }
 .v-skeleton { display: block; min-width: 24px; min-height: 12px; border-radius: 8px; background: var(--vidyut-subtle); animation: v-skeleton-pulse 1.4s ease-in-out infinite; }
-.v-tab-bar { position: fixed; right: 0; bottom: 0; left: 0; z-index: 180; display: flex; min-height: calc(78px + env(safe-area-inset-bottom)); justify-content: space-around; padding: 8px 8px calc(8px + env(safe-area-inset-bottom)); border-top: 1px solid var(--vidyut-border); background: #fff; }
+.v-tab-bar { position: fixed; right: 0; bottom: 0; left: 0; z-index: 180; display: flex; min-height: calc(78px + env(safe-area-inset-bottom)); justify-content: space-around; padding: 8px 8px calc(8px + env(safe-area-inset-bottom)); border-top: 1px solid var(--vidyut-border); background: var(--bg-surface, #fff); }
 .v-tab { display: flex; min-width: 56px; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: 3px; border: 0; background: transparent; color: var(--vidyut-muted); font: inherit; font-size: 11px; cursor: pointer; }
 .v-tab.is-active { color: var(--vidyut-primary); font-weight: 600; }
 .v-sidebar { display: flex; width: 248px; min-height: 100vh; flex-direction: column; padding: 20px 14px; background: var(--vidyut-ink); color: #fff; }

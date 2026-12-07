@@ -1512,3 +1512,49 @@ test('Student Attendance tab shows Live Class In Progress and standard Chrome Ve
   expect(writes[0].epoch_sec).toBeGreaterThan(1700000000);
 });
 
+test('Light and Dark theme switcher persists cleanly with zero console errors or horizontal overflow', async ({ page }) => {
+  const consoleErrors = [];
+  const pageErrors = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await signIn(page, 'Student');
+  await expectNoHorizontalOverflow(page);
+
+  await page.getByRole('button', { name: 'Switch to dark theme' }).click();
+  await expect.poll(() => page.evaluate(() => ({
+    attr: document.documentElement.dataset.theme,
+    hasClass: document.documentElement.classList.contains('dark'),
+    stored: localStorage.getItem('vidyut_theme')
+  }))).toEqual({ attr: 'dark', hasClass: true, stored: 'dark' });
+
+  const darkBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  expect(darkBg).not.toBe('rgb(255, 255, 255)');
+  await expectNoHorizontalOverflow(page);
+
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Home', exact: true })).toBeVisible();
+  const persistedTheme = await page.evaluate(() => document.documentElement.dataset.theme);
+  expect(persistedTheme).toBe('dark');
+
+  await page.getByRole('button', { name: 'Switch to light theme' }).click();
+  await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme)).toBe('light');
+  await expectNoHorizontalOverflow(page);
+
+  await page.evaluate(() => {
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+  await signIn(page, 'Faculty');
+  await page.getByRole('button', { name: 'Switch to dark theme' }).click();
+  await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme)).toBe('dark');
+  await expectNoHorizontalOverflow(page);
+
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
+
+

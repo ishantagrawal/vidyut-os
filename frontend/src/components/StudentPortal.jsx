@@ -27,6 +27,7 @@ import StudentClassroomAttendance from './StudentClassroomAttendance';
 import usePortalBackNavigation from '../hooks/usePortalBackNavigation';
 import { safeExternalUrl } from '../utils/html';
 import { Button, Icon, ProgressBar, Sidebar, StatTile, TabBar } from './ui/DesignSystem';
+import { ThemeSwitcher } from './ui/primitives';
 
 const StudentBiometricAttendancePanel = lazy(() =>
   import('./StudentSecurityServices').then((module) => ({ default: module.StudentBiometricAttendancePanel }))
@@ -918,10 +919,13 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                       <h1>{safeUser.full_name || studentName}</h1>
                     </div>
                   </div>
-                  <button className="ptm-notification-button" type="button" aria-label="Open notices" onClick={() => setPage('notices')}>
-                    <Icon name="bell" />
-                    {notices.length > 0 && <span>{notices.length}</span>}
-                  </button>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <ThemeSwitcher compact className="lg:hidden" />
+                    <button className="ptm-notification-button" type="button" aria-label="Open notices" onClick={() => setPage('notices')}>
+                      <Icon name="bell" />
+                      {notices.length > 0 && <span>{notices.length}</span>}
+                    </button>
+                  </div>
                 </section>
 
                 <section className="ptm-attendance-hero">
@@ -1605,10 +1609,15 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
             )}
 
             {page === 'profile' && (
-              <div>
+              <div className="mx-auto grid w-full max-w-2xl gap-4 px-4">
                 <div className="ptm-drill-header">
                   <button className="ptm-back-btn" onClick={() => setPage('home')}>←</button>
                   <h1 className="ptm-page-title">My Resident Profile</h1>
+                </div>
+                <div className="ptm-card">
+                  <div className="ptm-section-title">Appearance</div>
+                  <p className="ptm-list-sub" style={{ marginBottom: 10 }}>Choose Light, Dark, or match your device setting.</p>
+                  <ThemeSwitcher />
                 </div>
                 <div className="ptm-card">
                   <div className="ptm-list">

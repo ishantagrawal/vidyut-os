@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '../api';
 import { getCached, setCached } from '../cache';
 import { Capacitor } from '@capacitor/core';
@@ -23,6 +24,14 @@ import StaffAccountAccess from './StaffAccountAccess';
 import BeaconProvisioningPanel from './BeaconProvisioningPanel';
 import { impactSuccess } from '../utils/nativeFeedback';
 import { Button, Icon, ProgressBar, StatusPill } from './ui/DesignSystem';
+import {
+  Drawer,
+  DrawerClose,
+  DrawerContent,
+  DrawerDescription,
+  DrawerHeader,
+  DrawerTitle,
+} from './ui/primitives';
 import { probeServerHealth } from '../utils/networkHealth';
 import { readSwrCache } from '../utils/swrCache';
 import { enqueueOfflineMutation, getOfflineQueueCount, replayOfflineQueue } from '../utils/offlineQueue';
@@ -1554,9 +1563,30 @@ function AttendanceHistorySheet({ course, onClose }) {
   );
 }
 
+function applyOptimisticOverride(sessionsList, sessionId, studentId, nextStatus) {
+  return (sessionsList || []).map((sessionItem) => {
+    if (sessionItem.id !== sessionId) return sessionItem;
+    const updatedStudents = (sessionItem.students || []).map((student) => (
+      student.student_id === studentId
+        ? { ...student, status: nextStatus, method: 'MANUAL_OVERRIDE' }
+        : student
+    ));
+    const presentCount = updatedStudents.filter((student) => student.status === 'PRESENT').length;
+    return {
+      ...sessionItem,
+      students: updatedStudents,
+      present_count: presentCount,
+    };
+  });
+}
+
+function applyOptimisticSessionClose(sessionsList, sessionId) {
+  return (sessionsList || []).filter((sessionItem) => sessionItem.id !== sessionId);
+}
+
 function AttendanceShell({ title, tabs, tab, setTab, children, error, message, setMessage, bottomTabs = false, onHome, onRetry }) {
   return (
-    <div className="av-root">
+    <div className="av-root mx-auto grid w-full max-w-2xl gap-4 px-4">
       <header className="av-heading">
         <span className="av-brand-mark">VO</span>
         <div><p className="av-kicker">VIDYUT OS</p><h1>{title}</h1></div>
@@ -1756,11 +1786,17 @@ function makeOfflineSessionHex() {
 }
 
 function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
+  const queryClient = useQueryClient();
+  const facultyBootstrapQueryKey = useMemo(
+    () => ['faculty', 'attendance-bootstrap', user?.user_id || 'faculty', apiUrl],
+    [apiUrl, user?.user_id],
+  );
+  const cachedBootstrap = queryClient.getQueryData(facultyBootstrapQueryKey);
   const [tab, setTab] = useState('session');
-  const [courses, setCourses] = useState(() => getCached('att_v2_fac_courses') || []);
-  const [beacons, setBeacons] = useState(() => getCached('att_v2_fac_beacons') || []);
-  const [classGroups, setClassGroups] = useState(() => getCached('att_v2_fac_groups') || []);
-  const [sessions, setSessions] = useState([]);
+  const [courses, setCourses] = useState(() => cachedBootstrap?.courses || getCached('att_v2_fac_courses') || []);
+  const [beacons, setBeacons] = useState(() => cachedBootstrap?.beacons || getCached('att_v2_fac_beacons') || []);
+  const [classGroups, setClassGroups] = useState(() => cachedBootstrap?.classGroups || getCached('att_v2_fac_groups') || []);
+  const [sessions, setSessions] = useState(() => cachedBootstrap?.sessions || getCached('att_v2_fac_sessions') || []);
   const [courseForm, setCourseForm] = useState({ code: '', title: '' });
   const [activeCourse, setActiveCourse] = useState('');
   const [activeGroup, setActiveGroup] = useState('');
@@ -1821,8 +1857,15 @@ function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
       setBeacons(beaconList);
       setCached('att_v2_fac_beacons', beaconList);
       setSessions(liveSessions);
+      setCached('att_v2_fac_sessions', liveSessions);
       setClassGroups(groupList);
       setCached('att_v2_fac_groups', groupList);
+      queryClient.setQueryData(facultyBootstrapQueryKey, {
+        courses: courseList,
+        beacons: beaconList,
+        sessions: liveSessions,
+        classGroups: groupList,
+      });
       setActiveCourse((current) => current && courseList.some((course) => course.id === current) ? current : '');
       setActiveGroup((current) => current && groupList.some((group) => classGroupKey(group) === current)
         ? current
@@ -1835,7 +1878,7 @@ function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
     } finally {
       reloadInFlightRef.current = false;
     }
-  }, [apiUrl]);
+  }, [apiUrl, facultyBootstrapQueryKey, queryClient]);
   useEffect(() => {
     let active = true;
     let activeController = null;
@@ -2051,6 +2094,11 @@ function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
   };
   const close = async (session) => {
     setError('');
+    const prevSessions = sessions;
+    setSessions((current) => applyOptimisticSessionClose(current, session.id));
+    queryClient.setQueryData(facultyBootstrapQueryKey, (old) => (
+      old ? { ...old, sessions: applyOptimisticSessionClose(old.sessions, session.id) } : old
+    ));
     try {
       const result = await requestJson(apiUrl, `/sessions/${encodeURIComponent(session.id)}/close`, { method: 'POST' });
       setMessage(result.report_queued
@@ -2067,6 +2115,8 @@ function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
       }
       await reload().catch((loadError) => setError(`Session closed, but the live roster could not refresh: ${extractErrorMessage(loadError)}`));
     } catch (closeError) {
+      setSessions(prevSessions);
+      queryClient.setQueryData(facultyBootstrapQueryKey, (old) => (old ? { ...old, sessions: prevSessions } : old));
       setError(extractErrorMessage(closeError));
     }
   };
@@ -2077,9 +2127,25 @@ function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
       setError('Enter an audit reason of at least 3 characters.');
       return;
     }
-    await run(() => requestJson(apiUrl, `/sessions/${encodeURIComponent(session.id)}/override`, {
-      method: 'POST', body: JSON.stringify({ student_id: item.student_id, status: item.status === 'PRESENT' ? 'ABSENT' : 'PRESENT', reason })
-    }), 'Attendance override recorded.');
+    const nextStatus = item.status === 'PRESENT' ? 'ABSENT' : 'PRESENT';
+    const prevSessions = sessions;
+    setSessions((current) => applyOptimisticOverride(current, session.id, item.student_id, nextStatus));
+    queryClient.setQueryData(facultyBootstrapQueryKey, (old) => (
+      old ? { ...old, sessions: applyOptimisticOverride(old.sessions, session.id, item.student_id, nextStatus) } : old
+    ));
+    setError('');
+    try {
+      await requestJson(apiUrl, `/sessions/${encodeURIComponent(session.id)}/override`, {
+        method: 'POST',
+        body: JSON.stringify({ student_id: item.student_id, status: nextStatus, reason }),
+      });
+      setMessage('Attendance override recorded.');
+      void reload().catch(() => {});
+    } catch (overrideError) {
+      setSessions(prevSessions);
+      queryClient.setQueryData(facultyBootstrapQueryKey, (old) => (old ? { ...old, sessions: prevSessions } : old));
+      setError(extractErrorMessage(overrideError));
+    }
   };
   const activeBeacons = beacons.filter((beacon) => beacon.is_active && beacon.is_provisioned);
   const matchingClassGroups = classGroups.filter((group) => (
@@ -2522,19 +2588,33 @@ function SessionCards({ apiUrl, sessions, onClose, onOverride }) {
                 {auditLoading[session.id] ? 'Loading audit…' : auditOpen[session.id] ? 'Hide audit trail' : 'View audit trail'}
               </button>
               {auditErrors[session.id] && <p className="av-error" role="alert">{auditErrors[session.id]}</p>}
-              {auditOpen[session.id] && (
+            </div>
+
+            <Drawer open={Boolean(auditOpen[session.id])} onOpenChange={(open) => {
+              if (!open) setAuditOpen((current) => ({ ...current, [session.id]: false }));
+            }}>
+              <DrawerContent>
+                <DrawerHeader>
+                  <DrawerTitle>Audit Trail · {contextLabel || 'Live session'}</DrawerTitle>
+                  <DrawerDescription>Manual overrides and timestamps recorded for this session.</DrawerDescription>
+                </DrawerHeader>
                 <div className="av-history-list" aria-live="polite">
                   {(auditRows[session.id] || []).map((entry) => (
                     <div className="av-history-row" key={entry.id}>
                       <span><strong>{entry.roll_no || entry.student_id}</strong> · {entry.previous_status || 'Unmarked'} → {entry.new_status}</span>
                       <span>{entry.actor_name || entry.actor_id}</span>
-                      <small>{entry.reason} · {new Date(entry.created_at).toLocaleString()}</small>
+                      <small className="tabular-nums">{entry.reason} · {new Date(entry.created_at).toLocaleString()}</small>
                     </div>
                   ))}
                   {auditRows[session.id]?.length === 0 && <p className="av-empty">No manual attendance changes have been recorded.</p>}
                 </div>
-              )}
-            </div>
+                <div className="mt-4">
+                  <DrawerClose asChild>
+                    <Button type="button" variant="secondary">Close</Button>
+                  </DrawerClose>
+                </div>
+              </DrawerContent>
+            </Drawer>
 
             <div className="av-live-end-dock">
               <button
@@ -2841,6 +2921,8 @@ export function WardenAttendance({ apiUrl, modules, user }) {
   };
   const close = async (session) => {
     setError('');
+    const prevSessions = sessions;
+    setSessions((current) => applyOptimisticSessionClose(current, session.id));
     try {
       const result = await requestJson(apiUrl, `/sessions/${encodeURIComponent(session.id)}/close`, { method: 'POST' });
       setMessage(result.report_queued
@@ -2857,6 +2939,7 @@ export function WardenAttendance({ apiUrl, modules, user }) {
       }
       await reload().catch((loadError) => setError(extractErrorMessage(loadError)));
     } catch (closeError) {
+      setSessions(prevSessions);
       setError(extractErrorMessage(closeError));
     }
   };
@@ -2867,7 +2950,21 @@ export function WardenAttendance({ apiUrl, modules, user }) {
       setError('Enter an audit reason of at least 3 characters.');
       return;
     }
-    await run(() => requestJson(apiUrl, `/sessions/${encodeURIComponent(session.id)}/override`, { method: 'POST', body: JSON.stringify({ student_id: item.student_id, status: item.status === 'PRESENT' ? 'ABSENT' : 'PRESENT', reason }) }), 'Roll-call override recorded.');
+    const nextStatus = item.status === 'PRESENT' ? 'ABSENT' : 'PRESENT';
+    const prevSessions = sessions;
+    setSessions((current) => applyOptimisticOverride(current, session.id, item.student_id, nextStatus));
+    setError('');
+    try {
+      await requestJson(apiUrl, `/sessions/${encodeURIComponent(session.id)}/override`, {
+        method: 'POST',
+        body: JSON.stringify({ student_id: item.student_id, status: nextStatus, reason }),
+      });
+      setMessage('Roll-call override recorded.');
+      void reload().catch(() => {});
+    } catch (overrideError) {
+      setSessions(prevSessions);
+      setError(extractErrorMessage(overrideError));
+    }
   };
   const tabs = [
     ...(modules?.hostel_attendance ? [{ id: 'rollcall', label: 'Wing Roll Call' }] : []),
