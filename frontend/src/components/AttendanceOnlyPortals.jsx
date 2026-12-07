@@ -23,11 +23,23 @@ import StaffAccountAccess from './StaffAccountAccess';
 import BeaconProvisioningPanel from './BeaconProvisioningPanel';
 import { impactSuccess } from '../utils/nativeFeedback';
 import { Button, Icon, ProgressBar, StatusPill } from './ui/DesignSystem';
+import { probeServerHealth } from '../utils/networkHealth';
+import { readSwrCache } from '../utils/swrCache';
+import { enqueueOfflineMutation, getOfflineQueueCount, replayOfflineQueue } from '../utils/offlineQueue';
+import {
+  endAndDumpClassroomSession,
+  formatBeaconRssi,
+  isRealRssi,
+  scanClassroomBeacons,
+  startClassroomSession,
+  syncBeaconClock,
+} from '../utils/classroomBle';
 import './AttendanceOnlyPortals.css';
 
 const ROOT = '/api/attendance-v2';
-const DEFAULT_REQUEST_TIMEOUT_MS = 75000;
-const STATUS_POLL_TIMEOUT_MS = 75000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
+const STATUS_POLL_TIMEOUT_MS = 15000;
+const FACULTY_TICKET_CACHE_KEY = 'classroom_ble_faculty_ticket_v1';
 
 function isTransientRequestError(error) {
   if (!error || error?.name === 'AbortError') return false;
@@ -56,56 +68,6 @@ async function captureAlignedFaceImage(video, onStatus, signal) {
   );
   const landmarks = await faceBiometrics.verifyLocalBlinkGesture(video, onStatus, signal);
   return faceEmbedding.encodeAlignedFaceReference(video, landmarks);
-}
-
-async function readSerialProvisioningResponse(reader, onLine) {
-  const decoder = new TextDecoder();
-  let pending = '';
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) throw new Error('ESP32 disconnected before confirming provisioning.');
-    pending += decoder.decode(value, { stream: true });
-    const lines = pending.split(/\r?\n/);
-    pending = lines.pop() || '';
-    if (pending.length > 4096) throw new Error('ESP32 sent an invalid serial response.');
-    if (pending.trim()) onLine(pending.trim());
-    for (const line of lines) {
-      if (line.trim()) onLine(line.trim());
-      let response;
-      try {
-        response = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (response.status === 'OK') return response;
-      if (response.status === 'ERROR') throw new Error(response.error || 'ESP32 rejected the configuration.');
-    }
-  }
-}
-
-function waitForSerialResponse(responsePromise, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    const timerId = window.setTimeout(() => resolve(null), timeoutMs);
-    responsePromise.then(
-      (response) => {
-        window.clearTimeout(timerId);
-        resolve(response);
-      },
-      (error) => {
-        window.clearTimeout(timerId);
-        reject(error);
-      }
-    );
-  });
-}
-
-async function writeSerialChunks(writer, bytes) {
-  for (let offset = 0; offset < bytes.length; offset += 64) {
-    await writer.write(bytes.subarray(offset, Math.min(offset + 64, bytes.length)));
-    if (offset + 64 < bytes.length) {
-      await new Promise((resolve) => window.setTimeout(resolve, 10));
-    }
-  }
 }
 
 async function withRequestTimeout(
@@ -282,7 +244,7 @@ function useDismissSheet(onClose) {
   };
 }
 
-function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
+export function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
   const videoRef = useRef(null);
   const streamRef = useRef(null);
   const checkInAbortRef = useRef(null);
@@ -406,7 +368,8 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
       setFaceStatus('Blink confirmed. Checking the attendance session…');
       const currentSession = (await requestJson(apiUrl, '/student/open-sessions', {
         signal: controller.signal,
-        timeoutMs: 75000
+        timeoutMs: 15000,
+        retryOnTransient: true
       }))
         .find((item) => item.id === session.id);
       if (!currentSession) {
@@ -503,7 +466,7 @@ function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
         {
           method: 'POST',
           signal: controller.signal,
-          timeoutMs: 75000,
+          timeoutMs: 15000,
           body: JSON.stringify({
             session_nonce: currentSession.current_nonce,
             credential: {
@@ -1106,7 +1069,7 @@ export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
     void refresh();
     const timer = window.setInterval(() => {
       if (!document.hidden) void refresh();
-    }, 5000);
+    }, 15000);
     return () => {
       active = false;
       window.clearInterval(timer);
@@ -1307,7 +1270,7 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
     poll(false);
     const timer = window.setInterval(() => {
       if (!document.hidden) poll(true);
-    }, 10000);
+    }, 15000);
     return () => {
       active = false;
       window.clearInterval(timer);
@@ -1616,50 +1579,10 @@ function BeaconManager({ apiUrl, scope, refreshTrigger = 0 }) {
   const [beacons, setBeacons] = useState([]);
   const [hostels, setHostels] = useState([]);
   const [form, setForm] = useState({ name: '', hostel_block: '', wing_name: '', min_rssi: -78 });
-  const [wifiConfig, setWifiConfig] = useState(() => ({
-    wifiSsid: localStorage.getItem('vidyut_esp32_wifi_ssid') || '',
-    wifiPassword: '',
-    apiBaseUrl: localStorage.getItem('vidyut_esp32_api_base_url') || apiUrl,
-    campusDomain: ''
-  }));
-  const legacyWifiPasswordCleared = useRef(false);
   const [provisioning, setProvisioning] = useState(null);
-  const [serialBusy, setSerialBusy] = useState(false);
-  const [serialStatus, setSerialStatus] = useState({ beaconId: '', message: '' });
   const [editingBeaconId, setEditingBeaconId] = useState('');
   const [editingBeaconName, setEditingBeaconName] = useState('');
   const [error, setError] = useState('');
-  useEffect(() => {
-    let active = true;
-    try {
-      localStorage.removeItem('vidyut_esp32_wifi_password');
-      localStorage.removeItem('vidyut_esp32_tenant_domain');
-      legacyWifiPasswordCleared.current = true;
-    } catch {
-      legacyWifiPasswordCleared.current = false;
-    }
-    apiFetch(`${apiUrl}/api/auth/me`)
-      .then(async (response) => {
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(extractErrorMessage(data, `Session request failed (${response.status}).`));
-        const campusDomain = data.tenant?.primary_domain
-          || data.user?.tenant?.primary_domain
-          || data.user?.college?.primary_domain;
-        if (typeof campusDomain !== 'string' || !campusDomain.trim()) {
-          throw new Error('The signed-in session did not identify a campus domain.');
-        }
-        if (active) {
-          const domain = campusDomain.trim().toLowerCase();
-          setWifiConfig((current) => ({ ...current, campusDomain: domain }));
-        }
-      })
-      .catch((sessionError) => {
-        if (active) {
-          setError(`Could not resolve the campus domain from the signed-in session: ${extractErrorMessage(sessionError)}`);
-        }
-      });
-    return () => { active = false; };
-  }, [apiUrl]);
   const load = useCallback(async () => setBeacons(await requestJson(apiUrl, `/beacons?scope=${scope}`)), [apiUrl, scope]);
   useEffect(() => { void load().catch((loadError) => setError(extractErrorMessage(loadError))); }, [load, refreshTrigger]);
   useEffect(() => {
@@ -1714,157 +1637,6 @@ function BeaconManager({ apiUrl, scope, refreshTrigger = 0 }) {
       await load();
     } catch (provisionError) { setError(extractErrorMessage(provisionError)); }
   };
-  const saveProvisioningSettings = () => {
-    setError('');
-    const wifiSsid = wifiConfig.wifiSsid.trim();
-    const wifiPassword = wifiConfig.wifiPassword;
-    const apiBaseUrl = wifiConfig.apiBaseUrl.trim().replace(/\/+$/, '');
-    const tenantDomain = wifiConfig.campusDomain.trim().toLowerCase();
-    let parsedApiUrl;
-    try {
-      parsedApiUrl = new URL(apiBaseUrl);
-    } catch {
-      setError('Enter a valid HTTPS API base URL.');
-      return null;
-    }
-    if (!wifiSsid || wifiSsid.length > 32 || wifiPassword.length > 64) {
-      setError('Enter a Wi-Fi SSID (up to 32 characters) and a password of up to 64 characters, if required.');
-      return null;
-    }
-    if (parsedApiUrl.protocol !== 'https:' || parsedApiUrl.username || parsedApiUrl.password
-        || (parsedApiUrl.pathname !== '/' && parsedApiUrl.pathname !== '')
-        || parsedApiUrl.search || parsedApiUrl.hash) {
-      setError('The API base URL must be an HTTPS origin without a path, query, or credentials.');
-      return null;
-    }
-    if (!legacyWifiPasswordCleared.current) {
-      setError("The browser could not remove a previously saved Wi-Fi password. Clear this site's saved data before provisioning.");
-      return null;
-    }
-    if (!tenantDomain || wifiConfig.campusDomain.trim().toLowerCase() !== tenantDomain
-        || /[/:?#@\s]/.test(tenantDomain)) {
-      setError('The campus portal domain is unavailable. Sign in through the campus portal before provisioning.');
-      return null;
-    }
-    try {
-      localStorage.setItem('vidyut_esp32_wifi_ssid', wifiSsid);
-      localStorage.setItem('vidyut_esp32_api_base_url', apiBaseUrl);
-      setWifiConfig((current) => ({ ...current, apiBaseUrl, campusDomain: tenantDomain }));
-    } catch (storageError) {
-      setError(`Could not save Wi-Fi settings in this browser: ${extractErrorMessage(storageError)}`);
-      return null;
-    }
-    return { wifiSsid, wifiPassword, apiBaseUrl, tenantDomain };
-  };
-  const provisionViaUsb = async (beacon, knownProvisioning = provisioning) => {
-    setError('');
-    setSerialStatus({ beaconId: beacon.id, message: '' });
-    if (!navigator.serial) {
-      setSerialStatus({
-        beaconId: beacon.id,
-        message: 'Web Serial is unavailable. Open this portal in a supported Chromium browser over HTTPS to provision by USB.'
-      });
-      return;
-    }
-    const settings = saveProvisioningSettings();
-    if (!settings) return;
-    setSerialBusy(true);
-    setSerialStatus({ beaconId: beacon.id, message: 'Connecting...' });
-    let port;
-    let reader;
-    let writer;
-    let timeoutId;
-    try {
-      port = await navigator.serial.requestPort();
-      let credentials = knownProvisioning?.id === beacon.id
-        && knownProvisioning.provisioning_secret ? knownProvisioning : null;
-      if (!credentials) {
-        const rotated = await requestJson(apiUrl, `/beacons/${encodeURIComponent(beacon.id)}/provision`, { method: 'POST' });
-        credentials = { ...beacon, ...rotated };
-        setProvisioning(credentials);
-        await load();
-      }
-
-      const beaconId = credentials.beacon_id || credentials.id;
-      const signingSecret = credentials.provisioning_secret;
-      if (!beaconId || !/^[0-9a-f]{64}$/i.test(signingSecret || '')) {
-        throw new Error('The one-time beacon signing secret is missing or invalid. Rotate the beacon key and try again.');
-      }
-      const payload = {
-        cmd: 'PROVISION',
-        node_id: `node-${String(credentials.beacon_code || beacon.beacon_code || beaconId).toLowerCase()}`,
-        beacon_id: beaconId,
-        signing_secret: signingSecret,
-        tenant_domain: settings.tenantDomain,
-        wifi_ssid: settings.wifiSsid,
-        wifi_password: settings.wifiPassword,
-        api_base_url: settings.apiBaseUrl
-      };
-      const rootCaPemOverride = localStorage.getItem('vidyut_esp32_root_ca_pem')?.trim();
-      if (rootCaPemOverride) payload.root_ca_pem = rootCaPemOverride;
-      await port.open({ baudRate: 115200 });
-      try {
-        await port.setSignals?.({ dataTerminalReady: false, requestToSend: false });
-      } catch {
-        // Ignore signal control errors on adapters that do not expose DTR/RTS lines.
-      }
-      await new Promise((resolve) => window.setTimeout(resolve, 2000));
-      if (!port.readable || !port.writable) throw new Error('The selected serial port is not available.');
-      reader = port.readable.getReader();
-      writer = port.writable.getWriter();
-      let lastSerialLine = '';
-      const serialResponsePromise = readSerialProvisioningResponse(reader, (line) => {
-        lastSerialLine = line.slice(-300);
-      });
-      const commandLine = new TextEncoder().encode(`${JSON.stringify(payload)}\n`);
-      let timedOut = false;
-      const timeoutPromise = new Promise((resolve, reject) => {
-        timeoutId = window.setTimeout(() => {
-          timedOut = true;
-          const lastLine = lastSerialLine ? JSON.stringify(lastSerialLine) : '<none>';
-          reject(new Error(`Timed out waiting for the ESP32 provisioning response. Last received serial line: ${lastLine}`));
-        }, 10000);
-      });
-      const sendWithRetries = async () => {
-        for (let attempt = 0; attempt <= 3; attempt += 1) {
-          if (timedOut) return serialResponsePromise;
-          await writeSerialChunks(writer, commandLine);
-          const response = await waitForSerialResponse(serialResponsePromise, 2500);
-          if (response) return response;
-        }
-        return serialResponsePromise;
-      };
-      const responsePromise = Promise.race([sendWithRetries(), timeoutPromise]);
-      const response = await responsePromise;
-      if (response.beacon_id !== beaconId) throw new Error('The ESP32 confirmed a different beacon ID.');
-      setSerialStatus({ beaconId: beacon.id, message: 'Provisioned & Rebooting' });
-    } catch (provisionError) {
-      setSerialStatus({
-        beaconId: beacon.id,
-        message: `USB provisioning failed: ${extractErrorMessage(provisionError)}`
-      });
-    } finally {
-      if (timeoutId) window.clearTimeout(timeoutId);
-      if (reader) {
-        try {
-          await reader.cancel();
-        } catch (cleanupError) {
-          console.error('Could not close the ESP32 serial reader cleanly.', cleanupError);
-        }
-        reader.releaseLock();
-      }
-      if (writer) writer.releaseLock();
-      if (port?.readable || port?.writable) {
-        try {
-          await port.close();
-        } catch (cleanupError) {
-          console.error('Could not close the ESP32 serial port cleanly.', cleanupError);
-        }
-      }
-      setSerialBusy(false);
-      setWifiConfig((current) => ({ ...current, wifiPassword: '' }));
-    }
-  };
   const renameBeacon = async (beacon) => {
     const name = editingBeaconName.trim();
     if (!name) {
@@ -1896,8 +1668,7 @@ function BeaconManager({ apiUrl, scope, refreshTrigger = 0 }) {
   return (
     <section className="av-panel">
       <h2>{scope === 'CLASS' ? 'Room Beacons' : 'Hostel Beacons'}</h2>
-      <p className="av-subtitle">Beacon names are display labels in Vidyut OS. Renaming a label does not reflash the ESP32; its signed rotating ID stays linked to this record.</p>
-      <p className="av-subtitle">ESP32 iBeacon IDs rotate every 30 seconds and are validated server-side. Rotation rejects stale captures, but not live BLE relays or cloning after a signing key is extracted from a physically accessed device.</p>
+      <p className="av-subtitle">Beacon names are display labels in Vidyut OS. Use the unified ESP32 Flash &amp; Provisioning panel below to provision hardware over USB in a single step.</p>
       {error && (
         <div className="av-error av-inline-error" role="alert">
           <span>{error}</span>
@@ -1912,36 +1683,20 @@ function BeaconManager({ apiUrl, scope, refreshTrigger = 0 }) {
         </div>
       )}
       <form className="av-form-grid" onSubmit={save}>
-        <label>Display name<input required maxLength="100" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} placeholder={scope === 'CLASS' ? 'Lecture Hall 1' : 'Gajjar · Wing A beacon 1'} /></label>
+        <label>Display name<input required maxLength="100" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} placeholder={scope === 'CLASS' ? 'Room-101' : 'Gajjar · Wing A beacon 1'} /></label>
         {scope === 'HOSTEL' && <>
           <label>Hostel<select required value={form.hostel_block} onChange={(event) => updateHostel(event.target.value)}><option value="">Choose a hostel</option>{hostels.map((hostel) => <option key={hostel.hostel_id} value={hostel.name}>{hostel.name}</option>)}</select></label>
           <label>Wing<select required value={form.wing_name} onChange={(event) => setForm({ ...form, wing_name: event.target.value })}><option value="">Choose a wing</option>{(selectedHostel?.wings || []).map((wing) => <option key={wing} value={wing}>{wing}</option>)}</select></label>
         </>}
         <label>Minimum RSSI <b className="av-tabular">{form.min_rssi} dBm</b><input type="range" min="-85" max="-65" value={form.min_rssi} onChange={(event) => setForm({ ...form, min_rssi: event.target.value })} /></label>
-        <button className="av-primary" disabled={scope === 'HOSTEL' && !form.wing_name}>Add and provision ESP32 beacon</button>
+        <button className="av-primary" disabled={scope === 'HOSTEL' && !form.wing_name}>Register room record</button>
       </form>
-      <div className="av-credentials av-provisioning-settings">
-        <strong>USB provisioning network settings</strong>
-        <p>The SSID and API URL stay in this browser; the Wi-Fi password is kept only in this page's memory and cleared after provisioning. Enter a 2.4 GHz WPA/WPA2-Personal network (enterprise/802.1X Wi-Fi is not supported). The campus domain comes from your signed-in portal.</p>
-        <div className="av-form-grid">
-          <label>Campus 2.4 GHz Wi-Fi SSID<input maxLength="32" autoComplete="off" value={wifiConfig.wifiSsid} onChange={(event) => setWifiConfig({ ...wifiConfig, wifiSsid: event.target.value })} /></label>
-          <label>Wi-Fi password<input type="password" maxLength="64" autoComplete="new-password" value={wifiConfig.wifiPassword} onChange={(event) => setWifiConfig({ ...wifiConfig, wifiPassword: event.target.value })} /></label>
-          <label>Campus domain<input type="text" value={wifiConfig.campusDomain} readOnly placeholder="Loaded from your signed-in portal" /></label>
-          <label>API base URL<input type="url" value={wifiConfig.apiBaseUrl} onChange={(event) => setWifiConfig({ ...wifiConfig, apiBaseUrl: event.target.value })} placeholder="https://api.example.edu" /></label>
-          <button type="button" className="av-secondary" onClick={saveProvisioningSettings}>Save Wi-Fi settings</button>
-        </div>
-      </div>
       {provisioning?.provisioning_secret && (
         <div className="av-credentials" role="status">
           <strong>One-time ESP32 provisioning values</strong>
-          <p>Vidyut OS stores only an encrypted copy and will never show this secret again. Provision the connected ESP32 now or keep this secret private for your records.</p>
+          <p>Vidyut OS stores only an encrypted copy. Use &ldquo;Provision ESP32 via USB&rdquo; in the unified panel below to push room credentials and tenant key to the board.</p>
           <div className="av-list-row"><span>Beacon code</span><code>{provisioning.beacon_code}</code></div>
           <div className="av-list-row"><span>Signing secret</span><code className="av-temp-password">{provisioning.provisioning_secret}</code></div>
-          <button type="button" className="av-primary" disabled={serialBusy} onClick={() => provisionViaUsb(provisioning, provisioning)}>
-            {serialBusy ? 'Connecting...' : 'Provision ESP32 via USB'}
-          </button>
-          {serialStatus.beaconId === provisioning.id && serialStatus.message && <p role="status">{serialStatus.message}</p>}
-          <p className="av-subtitle">Keep the secret private and unique to this beacon. Rotate it here if the device is replaced or the secret is exposed.</p>
         </div>
       )}
       <div className="av-list">
@@ -1950,17 +1705,13 @@ function BeaconManager({ apiUrl, scope, refreshTrigger = 0 }) {
             <div>
               {editingBeaconId === beacon.id
                 ? <form className="av-inline-form" onSubmit={(event) => { event.preventDefault(); void renameBeacon(beacon); }}><label>Display name<input required maxLength="100" value={editingBeaconName} onChange={(event) => setEditingBeaconName(event.target.value)} /></label><button className="av-secondary">Save name</button></form>
-                : <><strong>{beacon.name}</strong><small>{beacon.scope === 'HOSTEL' ? `${beacon.hostel_block} · ${beacon.wing_name} · ` : ''}Device code {beacon.beacon_code || 'not provisioned'}</small></>}
+                : <><strong>{beacon.name}</strong><small>{beacon.scope === 'HOSTEL' ? `${beacon.hostel_block} · ${beacon.wing_name} · ` : ''}Beacon code {beacon.beacon_code || 'not provisioned'} · {beacon.is_active ? 'Active' : 'Inactive'}</small></>}
             </div>
             <label className="av-rssi-slider">Min {beacon.min_rssi} dBm<input type="range" min="-85" max="-65" value={beacon.min_rssi} onChange={(event) => updateRssi(beacon, event.target.value)} /></label>
             {!beacon.is_provisioned && <span className="av-status is-absent">Provisioning required</span>}
             <button type="button" className="av-secondary" onClick={() => { setEditingBeaconId(editingBeaconId === beacon.id ? '' : beacon.id); setEditingBeaconName(beacon.name); }}>Rename</button>
-            <button className="av-secondary" onClick={() => rotateKey(beacon)}>{beacon.is_provisioned ? 'Rotate key' : 'Provision ESP32'}</button>
-            <button type="button" className="av-secondary" disabled={serialBusy} onClick={() => provisionViaUsb(beacon)}>
-              {serialBusy ? 'Connecting...' : 'Provision ESP32 via USB'}
-            </button>
-            {serialStatus.beaconId === beacon.id && serialStatus.message && <small role="status">{serialStatus.message}</small>}
-            <button className="av-secondary" onClick={() => toggle(beacon)}>{beacon.is_active ? 'Deactivate' : 'Activate'}</button>
+            <button type="button" className="av-secondary" onClick={() => rotateKey(beacon)}>{beacon.is_provisioned ? 'Rotate key' : 'Generate code'}</button>
+            <button type="button" className="av-secondary" onClick={() => toggle(beacon)}>{beacon.is_active ? 'Deactivate' : 'Activate'}</button>
           </div>
         ))}
         {!beacons.length && <p className="av-empty">No beacons configured for this scope.</p>}
@@ -1996,11 +1747,17 @@ function classGroupLabel(group) {
   return `${group.department} · Year ${group.year} · Division ${group.division}`;
 }
 
-function FacultyAttendance({ apiUrl, onSelectionChange }) {
+function makeOfflineSessionHex() {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
   const [tab, setTab] = useState('session');
-  const [courses, setCourses] = useState([]);
-  const [beacons, setBeacons] = useState([]);
-  const [classGroups, setClassGroups] = useState([]);
+  const [courses, setCourses] = useState(() => getCached('att_v2_fac_courses') || []);
+  const [beacons, setBeacons] = useState(() => getCached('att_v2_fac_beacons') || []);
+  const [classGroups, setClassGroups] = useState(() => getCached('att_v2_fac_groups') || []);
   const [sessions, setSessions] = useState([]);
   const [courseForm, setCourseForm] = useState({ code: '', title: '' });
   const [activeCourse, setActiveCourse] = useState('');
@@ -2008,15 +1765,48 @@ function FacultyAttendance({ apiUrl, onSelectionChange }) {
   const [classSearch, setClassSearch] = useState('');
   const [selectedBeaconIds, setSelectedBeaconIds] = useState([]);
   const [duration, setDuration] = useState('manual');
+  const [starting, setStarting] = useState(false);
+  const [isOnline, setIsOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine !== false));
+  const [forceOffline, setForceOffline] = useState(false);
+  const [offlineBleSession, setOfflineBleSession] = useState(null);
+  const [offloadingBle, setOffloadingBle] = useState(false);
+  const [cachedTicket, setCachedTicket] = useState(() => readSwrCache(FACULTY_TICKET_CACHE_KEY, { maxAgeMs: 86400000 })?.data || null);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
+
+  const checkHealth = useCallback(async () => {
+    const result = await probeServerHealth(apiUrl, 2500);
+    setIsOnline(result.online);
+    return result.online;
+  }, [apiUrl]);
+
+  useEffect(() => {
+    void checkHealth();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void checkHealth();
+    }, 15000);
+    const onOnline = () => void checkHealth();
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, [checkHealth]);
 
   const reloadInFlightRef = useRef(false);
   const reload = useCallback(async ({ signal, skipIfInFlight = false } = {}) => {
     if (skipIfInFlight && reloadInFlightRef.current) return;
     reloadInFlightRef.current = true;
     try {
-      const reqOpts = { signal, timeoutMs: STATUS_POLL_TIMEOUT_MS, retryOnTransient: true };
+      const reqOpts = {
+        signal,
+        timeoutMs: STATUS_POLL_TIMEOUT_MS,
+        retryOnTransient: true,
+        suppressNetworkErrorBanner: true,
+      };
       const [courseList, beaconList, liveSessions, groupList] = await Promise.all([
         requestJson(apiUrl, '/courses', reqOpts),
         requestJson(apiUrl, '/beacons?scope=CLASS', reqOpts),
@@ -2025,9 +1815,12 @@ function FacultyAttendance({ apiUrl, onSelectionChange }) {
       ]);
       if (signal?.aborted) return;
       setCourses(courseList);
+      setCached('att_v2_fac_courses', courseList);
       setBeacons(beaconList);
+      setCached('att_v2_fac_beacons', beaconList);
       setSessions(liveSessions);
       setClassGroups(groupList);
+      setCached('att_v2_fac_groups', groupList);
       setActiveCourse((current) => current && courseList.some((course) => course.id === current) ? current : '');
       setActiveGroup((current) => current && groupList.some((group) => classGroupKey(group) === current)
         ? current
@@ -2051,7 +1844,9 @@ function FacultyAttendance({ apiUrl, onSelectionChange }) {
       void reload({ signal: controller.signal, skipIfInFlight })
         .catch((loadError) => {
           if (!active || controller.signal.aborted || loadError?.name === 'AbortError') return;
-          setError(extractErrorMessage(loadError));
+          if (!isTransientRequestError(loadError)) {
+            setError(extractErrorMessage(loadError));
+          }
         })
         .finally(() => {
           if (activeController === controller) activeController = null;
@@ -2060,13 +1855,133 @@ function FacultyAttendance({ apiUrl, onSelectionChange }) {
     poll(false);
     const timer = window.setInterval(() => {
       if (!document.hidden) poll(true);
-    }, 5000);
+    }, 15000);
     return () => {
       active = false;
       window.clearInterval(timer);
       activeController?.abort();
     };
   }, [reload]);
+
+  const syncNearbyBeaconClockBestEffort = useCallback(async (roomNames = []) => {
+    try {
+      const scanResult = await scanClassroomBeacons({ durationMs: 1800 });
+      const candidates = scanResult?.beacons || [];
+      const epochSec = Math.floor(Date.now() / 1000);
+      const targets = candidates.filter((beacon) => {
+        if (!beacon || beacon.simulated) return false;
+        if (!roomNames.length) return beacon.timeSynced === false;
+        return beacon.timeSynced === false || roomNames.some((name) => name && beacon.room_id?.toLowerCase() === name.toLowerCase());
+      });
+      await Promise.allSettled(
+        targets.map((beacon) => syncBeaconClock({ deviceAddress: beacon.deviceAddress, epochSec })),
+      );
+    } catch {
+      // Background clock sync is best-effort during online start
+    }
+  }, []);
+
+  const executeOfflineBleStart = useCallback(async (selectedRoomName, resolvedCourseCode, resolvedSection) => {
+    const ticket = cachedTicket || readSwrCache(FACULTY_TICKET_CACHE_KEY, { maxAgeMs: 86400000 })?.data;
+    if (!ticket?.faculty_hmac_ticket || Number(ticket.expires_at) <= Math.floor(Date.now() / 1000)) {
+      throw new Error('Offline BLE mode requires an unexpired cached faculty ticket. Connect once to refresh your ticket.');
+    }
+    setCachedTicket(ticket);
+    const scanResult = await scanClassroomBeacons({ durationMs: 2500 });
+    const nearby = scanResult?.beacons || [];
+    const targetBeacon = nearby.find((beacon) => (
+      selectedRoomName && beacon.room_id?.toLowerCase() === selectedRoomName.toLowerCase()
+    )) || nearby[0];
+    if (!targetBeacon) {
+      throw new Error('No nearby ESP32 classroom beacon was detected over Bluetooth.');
+    }
+    if (isRealRssi(targetBeacon.rssi) && targetBeacon.rssi < -68) {
+      throw new Error(`Beacon signal is too weak (${targetBeacon.rssi} dBm). Move closer to ${targetBeacon.room_id}.`);
+    }
+    const facultyId = String(user?.user_id || ticket.faculty_id || '').toUpperCase();
+    const sessionId = makeOfflineSessionHex();
+    await startClassroomSession({
+      deviceAddress: targetBeacon.deviceAddress,
+      sessionId,
+      facultyId,
+      courseCode: resolvedCourseCode,
+      expiresAt: Number(ticket.expires_at),
+      facultyTicket: ticket.faculty_hmac_ticket,
+      minRssi: -68,
+    });
+    const nextBleSession = {
+      sessionId,
+      roomId: targetBeacon.room_id || selectedRoomName || 'Classroom',
+      courseCode: resolvedCourseCode,
+      section: resolvedSection,
+      startedAt: Date.now(),
+      deviceAddress: targetBeacon.deviceAddress,
+      simulated: Boolean(targetBeacon.simulated),
+      state: 'ACTIVE',
+      rssi: targetBeacon.rssi,
+    };
+    setOfflineBleSession(nextBleSession);
+    setMessage(`Offline BLE attendance started on ${nextBleSession.roomId} (ACTIVE).`);
+    return nextBleSession;
+  }, [cachedTicket, user?.user_id]);
+
+  const offloadOfflineBleSession = async () => {
+    if (!offlineBleSession || offloadingBle) return;
+    const ticket = cachedTicket || readSwrCache(FACULTY_TICKET_CACHE_KEY, { maxAgeMs: 86400000 })?.data;
+    if (!ticket?.faculty_hmac_ticket) {
+      setError('The cached faculty ticket is missing; the beacon dump has not been acknowledged.');
+      return;
+    }
+    setOffloadingBle(true);
+    setError('');
+    try {
+      const facultyId = String(user?.user_id || ticket.faculty_id || '').toUpperCase();
+      const dump = await endAndDumpClassroomSession({
+        deviceAddress: offlineBleSession.deviceAddress,
+        sessionId: offlineBleSession.sessionId,
+        facultyId,
+        expiresAt: Number(ticket.expires_at),
+        facultyTicket: ticket.faculty_hmac_ticket,
+        minRssi: -68,
+      });
+      const batch = {
+        session_id: offlineBleSession.sessionId,
+        room_id: offlineBleSession.roomId,
+        course_code: offlineBleSession.courseCode,
+        section: offlineBleSession.section,
+        started_at: new Date(offlineBleSession.startedAt).toISOString(),
+        ended_at: new Date().toISOString(),
+        records: dump.records || [],
+        raw_payload: dump.rawPayload || '',
+        simulated: Boolean(dump.simulated),
+      };
+      if (dump.simulated) {
+        localStorage.setItem(
+          `classroom_ble_simulator_dump_${offlineBleSession.sessionId}`,
+          JSON.stringify(batch),
+        );
+        setMessage(`Browser simulator offloaded ${dump.count} sample records locally.`);
+      } else {
+        await enqueueOfflineMutation({
+          url: `${apiUrl}/api/classroom-attendance/sync-batch`,
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(batch),
+        });
+        if (navigator.onLine !== false) await replayOfflineQueue();
+        const remaining = await getOfflineQueueCount();
+        setMessage(remaining
+          ? `Offloaded ${dump.count} records. Saved for automatic sync (${remaining} queued).`
+          : `Offloaded ${dump.count} records and synchronized them.`);
+      }
+      setOfflineBleSession(null);
+    } catch (dumpError) {
+      setError(extractErrorMessage(dumpError, 'Could not offload attendance from the classroom beacon.'));
+    } finally {
+      setOffloadingBle(false);
+    }
+  };
+
   const run = async (action, success) => {
     setError('');
     try {
@@ -2080,22 +1995,57 @@ function FacultyAttendance({ apiUrl, onSelectionChange }) {
     event.preventDefault();
     return run(() => requestJson(apiUrl, '/courses', { method: 'POST', body: JSON.stringify(courseForm) }), 'Course created.');
   };
-  const start = (event) => {
+  const start = async (event) => {
     event.preventDefault();
+    if (starting) return;
+    setStarting(true);
+    setError('');
+    setMessage('');
     const selectedGroup = classGroups.find((group) => classGroupKey(group) === activeGroup);
-    return run(() => requestJson(apiUrl, '/sessions', {
-      method: 'POST',
-      body: JSON.stringify({
-        scope: 'CLASS',
-        course_id: activeCourse || null,
-        department: selectedGroup?.department,
-        year: selectedGroup?.year,
-        division: selectedGroup?.division,
-        beacon_id: selectedBeaconIds[0],
-        beacon_ids: selectedBeaconIds,
-        duration_minutes: duration === 'manual' ? null : Number(duration)
-      })
-    }), 'Class session started for the selected division.');
+    const selectedCourseObj = courses.find((course) => course.id === activeCourse);
+    const resolvedCourseCode = String(selectedCourseObj?.code || selectedGroup?.department || 'CLASS').trim();
+    const resolvedSection = String(selectedGroup?.division || '').replace(/^division\s+/i, '').trim();
+    const selectedBeaconNames = beacons
+      .filter((beacon) => selectedBeaconIds.includes(beacon.id))
+      .map((beacon) => beacon.name);
+    const primaryRoomName = selectedBeaconNames[0] || '';
+
+    try {
+      const reachable = forceOffline ? false : await checkHealth();
+      if (reachable && !forceOffline) {
+        try {
+          await requestJson(apiUrl, '/sessions', {
+            method: 'POST',
+            retryOnTransient: true,
+            timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
+            body: JSON.stringify({
+              scope: 'CLASS',
+              course_id: activeCourse || null,
+              department: selectedGroup?.department,
+              year: selectedGroup?.year,
+              division: selectedGroup?.division,
+              beacon_id: selectedBeaconIds[0],
+              beacon_ids: selectedBeaconIds,
+              duration_minutes: duration === 'manual' ? null : Number(duration)
+            })
+          });
+          setMessage('Class session started for the selected division.');
+          void syncNearbyBeaconClockBestEffort(selectedBeaconNames);
+          await reload();
+          return;
+        } catch (onlineError) {
+          if (!isTransientRequestError(onlineError) && onlineError?.code !== 'NETWORK_BLOCKED' && onlineError?.code !== 'TIMEOUT') {
+            throw onlineError;
+          }
+          setIsOnline(false);
+        }
+      }
+      await executeOfflineBleStart(primaryRoomName, resolvedCourseCode, resolvedSection);
+    } catch (startError) {
+      setError(extractErrorMessage(startError, 'Could not start attendance session.'));
+    } finally {
+      setStarting(false);
+    }
   };
   const close = async (session) => {
     setError('');
@@ -2141,10 +2091,16 @@ function FacultyAttendance({ apiUrl, onSelectionChange }) {
     onSelectionChange?.({
       courseCode: derivedCourseCode,
       section: derivedSection,
+      courses,
+      sections: classGroups.map((group) => group.division),
+      liveSessions: sessions,
     });
-  }, [derivedCourseCode, derivedSection, onSelectionChange]);
+  }, [classGroups, courses, derivedCourseCode, derivedSection, onSelectionChange, sessions]);
   const selectedClassIsHidden = selectedClassGroup
     && !matchingClassGroups.some((group) => classGroupKey(group) === activeGroup);
+  const effectiveOnline = isOnline && !forceOffline;
+  const [ticketCheckTs] = useState(() => Math.floor(Date.now() / 1000));
+  const ticketReady = Boolean(cachedTicket?.faculty_hmac_ticket && Number(cachedTicket.expires_at) > ticketCheckTs);
   return (
     <AttendanceShell title="Faculty attendance" tabs={[
       { id: 'session', label: 'Class Sessions' },
@@ -2172,8 +2128,37 @@ function FacultyAttendance({ apiUrl, onSelectionChange }) {
               <SessionCards apiUrl={apiUrl} sessions={sessions} onClose={close} onOverride={override} />
             </div>
           </section>
+        ) : offlineBleSession ? (
+          <section className="av-panel">
+            <div className="av-row-between">
+              <div>
+                <h2>Offline BLE Session · {offlineBleSession.roomId}</h2>
+                <p className="av-subtitle">{offlineBleSession.courseCode}{offlineBleSession.section ? ` · Section ${offlineBleSession.section}` : ''} · {formatBeaconRssi(offlineBleSession.rssi)}</p>
+              </div>
+              <StatusPill tone="success">ACTIVE</StatusPill>
+            </div>
+            <p className="av-subtitle">Students can check in directly over Bluetooth without campus internet. Tap below at class end to offload and sync records.</p>
+            <Button type="button" variant="danger" onClick={offloadOfflineBleSession} disabled={offloadingBle}>
+              {offloadingBle ? 'Offloading from beacon…' : 'End & Offload from Beacon'}
+            </Button>
+          </section>
         ) : (
           <form className="av-start-form" onSubmit={start} noValidate>
+            <div className="av-row-between" style={{ marginBottom: 12 }}>
+              <StatusPill tone={effectiveOnline ? 'success' : 'warning'}>
+                {effectiveOnline
+                  ? 'Online Mode'
+                  : (ticketReady ? 'Offline BLE Mode · Cached Ticket Ready' : 'Offline BLE Mode · Ticket Unavailable')}
+              </StatusPill>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={forceOffline}
+                  onChange={(event) => setForceOffline(event.target.checked)}
+                />
+                Force Offline BLE Mode
+              </label>
+            </div>
             {/* ── Step 1 · Where is the class? ── */}
             <div className="av-setup-step">
               <span className="av-step-num">1</span>
@@ -2334,9 +2319,9 @@ function FacultyAttendance({ apiUrl, onSelectionChange }) {
               <Button
                 className="av-start-button"
                 type="submit"
-                disabled={!activeGroup || !selectedBeaconIds.length}
+                disabled={starting || !activeGroup || (!selectedBeaconIds.length && effectiveOnline)}
               >
-                <Icon name="attendance" size={18} /> Start attendance
+                <Icon name="attendance" size={18} /> {starting ? 'Starting…' : 'Start attendance'}
               </Button>
               <p className="av-start-hint">Students nearby will be able to mark themselves present.</p>
             </div>
@@ -2768,6 +2753,7 @@ export function WardenAttendance({ apiUrl, modules, user }) {
   const [wing, setWing] = useState('');
   const [selectedBeaconIds, setSelectedBeaconIds] = useState([]);
   const [duration, setDuration] = useState('3');
+  const [starting, setStarting] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const reloadInFlightRef = useRef(false);
@@ -2827,23 +2813,29 @@ export function WardenAttendance({ apiUrl, modules, user }) {
     }
     catch (actionError) { setError(extractErrorMessage(actionError)); }
   };
-  const start = (event) => {
+  const start = async (event) => {
     event.preventDefault();
+    if (starting) return;
     if (!selectedBeaconIds.length) {
       setError('Choose at least one active beacon for this hostel and wing.');
       return;
     }
-    return run(() => requestJson(apiUrl, '/sessions', {
-      method: 'POST',
-      body: JSON.stringify({
-        scope: 'HOSTEL',
-        hostel_block: hostelBlock,
-        wing_name: wing,
-        beacon_id: selectedBeaconIds[0],
-        beacon_ids: selectedBeaconIds,
-        duration_minutes: duration === 'manual' ? null : Number(duration)
-      })
-    }), `${wing === 'ALL' ? 'All-wing' : 'Wing'} roll call started.`);
+    setStarting(true);
+    try {
+      await run(() => requestJson(apiUrl, '/sessions', {
+        method: 'POST',
+        body: JSON.stringify({
+          scope: 'HOSTEL',
+          hostel_block: hostelBlock,
+          wing_name: wing,
+          beacon_id: selectedBeaconIds[0],
+          beacon_ids: selectedBeaconIds,
+          duration_minutes: duration === 'manual' ? null : Number(duration)
+        })
+      }), `${wing === 'ALL' ? 'All-wing' : 'Wing'} roll call started.`);
+    } finally {
+      setStarting(false);
+    }
   };
   const close = async (session) => {
     setError('');
@@ -2927,7 +2919,7 @@ export function WardenAttendance({ apiUrl, modules, user }) {
             ))}
             {!availableBeacons.length && <p className="av-empty">No active, provisioned beacon matches this hostel and wing. Ask the Beacon Manager to configure one.</p>}
           </fieldset>
-          <button className="av-primary" disabled={!hostelBlock || !wing || !selectedBeaconIds.length}>Start roll call</button>
+          <button className="av-primary" disabled={starting || !hostelBlock || !wing || !selectedBeaconIds.length}>{starting ? 'Starting…' : 'Start roll call'}</button>
         </form>
           </>
         )}
@@ -2946,7 +2938,7 @@ function DeanAttendance({ apiUrl, user }) {
 
 export default function AttendanceOnlyPortals({ apiUrl, user, modules = {}, onFacultySelectionChange }) {
   if (user?.role === 'Student') return <StudentAttendance apiUrl={apiUrl} modules={modules} user={user} />;
-  if (user?.role === 'Faculty') return <FacultyAttendance apiUrl={apiUrl} onSelectionChange={onFacultySelectionChange} />;
+  if (user?.role === 'Faculty') return <FacultyAttendance apiUrl={apiUrl} user={user} onSelectionChange={onFacultySelectionChange} />;
   if (user?.role === 'Warden') return <WardenAttendance apiUrl={apiUrl} modules={modules} user={user} />;
   if (user?.role === 'Dean') return <DeanAttendance apiUrl={apiUrl} user={user} />;
   if (user?.role === 'BeaconManager') return <BeaconManagerPortal apiUrl={apiUrl} modules={modules} />;

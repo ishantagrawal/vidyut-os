@@ -43,16 +43,19 @@ static const char *CTRL_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
 static const char *CHECKIN_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
 static const char *DUMP_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
 static const char *ADMIN_UUID = "6e400004-b5a3-f393-e0a9-e50e24dcca9e";
+static const char *TIME_SYNC_UUID = "6e400005-b5a3-f393-e0a9-e50e24dcca9e";
 static const char *RECORDS_PATH = "/session_records.bin";
 static const char *STATE_PATH = "/session_state.txt";
 static const uint32_t NONCE_ROTATION_MS = 15000;
 static const uint8_t RECORD_BYTES = 64;
-static const char *FIRMWARE_VERSION = "1.2.0";
+static const size_t MAX_GATT_RX_BYTES = 2048;
+static const char *FIRMWARE_VERSION = "1.2.1";
 
 NimBLECharacteristic *controlCharacteristic;
 NimBLECharacteristic *checkinCharacteristic;
 NimBLECharacteristic *dumpCharacteristic;
 NimBLECharacteristic *adminCharacteristic;
+NimBLECharacteristic *timeSyncCharacteristic;
 Preferences configPreferences;
 String roomId;
 String hmacSecret;
@@ -69,10 +72,17 @@ String legacyApiBaseUrl;
 bool wifiNtpStarted = false;
 bool wifiNtpCompleted = false;
 uint32_t wifiNtpStartedMs = 0;
+uint64_t syncedEpochBase = 0;
+uint32_t syncedMillisBase = 0;
+String ctrlRxBuffer;
+uint32_t ctrlRxUpdatedMs = 0;
+String adminRxBuffer;
+uint32_t adminRxUpdatedMs = 0;
 bool primaryAdvUsesIBeacon = false;
 bool advertiseIBeaconPhase = false;
 uint32_t lastPrimaryAdvSwitchMs = 0;
 void updateAdvertisingFrame();
+void updateTimeSyncCharacteristicValue();
 bool activeSession = false;
 bool dumpStreamed = false;
 bool rtcReady = false;
@@ -305,6 +315,44 @@ String readHardwareMacAddress() {
   return String(formatted);
 }
 
+uint64_t currentEpochSec() {
+  time_t sysNow = time(nullptr);
+  if (sysNow >= 1700000000) return static_cast<uint64_t>(sysNow);
+  if (syncedEpochBase >= 1700000000ULL) {
+    return syncedEpochBase + static_cast<uint64_t>((millis() - syncedMillisBase) / 1000UL);
+  }
+  return 0;
+}
+
+bool isClockSynced() {
+  return rtcReady || currentEpochSec() >= 1700000000ULL;
+}
+
+bool syncInternalClock(uint64_t epochSec) {
+  if (epochSec < 1700000000ULL || epochSec > 4102444800ULL) return false;
+  syncedEpochBase = epochSec;
+  syncedMillisBase = millis();
+  struct timeval currentTime = { static_cast<time_t>(epochSec), 0 };
+  settimeofday(&currentTime, nullptr);
+  rtcReady = true;
+  updateTimeSyncCharacteristicValue();
+  updateAdvertisingFrame();
+  return true;
+}
+
+void updateTimeSyncCharacteristicValue() {
+  if (!timeSyncCharacteristic) return;
+  JsonDocument status;
+  status["epoch_sec"] = currentEpochSec();
+  status["time_synced"] = isClockSynced();
+  status["room_id"] = roomId;
+  status["beacon_code"] = legacyBeaconCode;
+  String serialized;
+  serializeJson(status, serialized);
+  timeSyncCharacteristic->setValue(
+      reinterpret_cast<const uint8_t *>(serialized.c_str()), serialized.length());
+}
+
 void emitSerialInfo(const char *status = "OK", const char *error = nullptr) {
   JsonDocument response;
   response["ok"] = strcmp(status, "OK") == 0;
@@ -317,9 +365,11 @@ void emitSerialInfo(const char *status = "OK", const char *error = nullptr) {
   response["checked_in_count"] = checkedInCount;
   response["firmware_version"] = FIRMWARE_VERSION;
   response["mac_address"] = readHardwareMacAddress();
+  response["epoch_sec"] = currentEpochSec();
+  response["time_synced"] = isClockSynced();
+  response["beacon_code"] = legacyBeaconCode;
   if (legacyBeaconId.length()) response["beacon_id"] = legacyBeaconId;
   if (legacyNodeId.length()) response["node_id"] = legacyNodeId;
-  if (legacyBeaconCode.length()) response["beacon_code"] = legacyBeaconCode;
   bool offlineProvisioned = validRoomId(roomId) && hmacSecret.length() >= 32;
   bool onlineProvisioned = legacySigningSecret.length() == 64
       && (legacyBeaconCode.length() > 0 || legacyBeaconId.length() > 0 || legacyNodeId.length() > 0);
@@ -365,8 +415,8 @@ bool verifyAdminSignature(const String &op, const String &nonce,
   String randomPart = nonce.substring(firstDot + 1, secondDot);
   String signedDigest = nonce.substring(secondDot + 1);
   uint8_t randomBytes[8];
-  uint64_t now = static_cast<uint64_t>(time(nullptr));
-  if (!rtcReady || expiresAt <= now || expiresAt > now + 300
+  uint64_t now = currentEpochSec();
+  if (!isClockSynced() || expiresAt <= now || expiresAt > now + 300
       || !fromHex(randomPart, randomBytes, sizeof(randomBytes))
       || signedDigest != payloadDigest(op, parameter)
       || wasAdminNonceUsed(nonce)) return false;
@@ -457,8 +507,8 @@ bool initializeTrustedClock() {
 }
 
 bool verifyFacultyTicket(const String &id, uint64_t expiresAt, const String &ticket) {
-  bool clockTrusted = rtcReady || time(nullptr) >= 1735689600;
-  if (!clockTrusted || expiresAt <= static_cast<uint64_t>(time(nullptr))) return false;
+  uint64_t now = currentEpochSec();
+  if (!isClockSynced() || expiresAt <= now) return false;
   String message = id + ":" + String(static_cast<unsigned long>(expiresAt));
   String candidateKeys[2] = {hmacSecret, previousHmacSecret};
   int signatureStart = 0;
@@ -541,44 +591,62 @@ void rotateNonceIfNeeded() {
 }
 
 bool hasLegacyIBeaconReady() {
-  return legacyBeaconCode.length() == 8
-      && legacySigningSecret.length() == 64
-      && time(nullptr) >= 1700000000;
+  return (legacyBeaconCode.length() == 8 && legacySigningSecret.length() == 64)
+      || validRoomId(roomId)
+      || legacyBeaconCode.length() == 8;
 }
 
 bool buildRotatingIBeaconData(NimBLEAdvertisementData &advData) {
   uint8_t code[4] = {0};
-  uint8_t secretBytes[32] = {0};
-  if (!fromHex(legacyBeaconCode, code, sizeof(code))
-      || !fromHex(legacySigningSecret, secretBytes, sizeof(secretBytes))) {
-    return false;
+  bool haveCode = (legacyBeaconCode.length() == 8 && fromHex(legacyBeaconCode, code, sizeof(code)));
+  if (!haveCode) {
+    if (!validRoomId(roomId)) return false;
+    uint8_t roomDigest[32] = {0};
+    const mbedtls_md_info_t *shaInfo = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (!shaInfo || mbedtls_md(
+                        shaInfo,
+                        reinterpret_cast<const unsigned char *>(roomId.c_str()),
+                        roomId.length(), roomDigest) != 0) {
+      return false;
+    }
+    memcpy(code, roomDigest, sizeof(code));
   }
-  time_t now = time(nullptr);
-  if (now < 1700000000) return false;
-  uint32_t slot = static_cast<uint32_t>(now / 30);
-  String upperCode = legacyBeaconCode;
-  upperCode.toUpperCase();
-  char message[32];
-  int messageLength = snprintf(
-      message, sizeof(message), "%s:%lu", upperCode.c_str(), static_cast<unsigned long>(slot));
-  uint8_t digest[32] = {0};
-  const mbedtls_md_info_t *mdInfo = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-  if (!mdInfo || mbedtls_md_hmac(
-                     mdInfo, secretBytes, sizeof(secretBytes),
-                     reinterpret_cast<const unsigned char *>(message),
-                     static_cast<size_t>(messageLength), digest) != 0) {
-    return false;
-  }
+
   uint8_t manufacturerData[25] = {
       0x4c, 0x00, 0x02, 0x15,
       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
       0x00, 0x01, 0x00, 0x01, 0xc5};
   memcpy(manufacturerData + 4, code, sizeof(code));
-  manufacturerData[8] = static_cast<uint8_t>(slot >> 24);
-  manufacturerData[9] = static_cast<uint8_t>(slot >> 16);
-  manufacturerData[10] = static_cast<uint8_t>(slot >> 8);
-  manufacturerData[11] = static_cast<uint8_t>(slot);
-  memcpy(manufacturerData + 12, digest, 8);
+
+  uint64_t now = currentEpochSec();
+  uint8_t secretBytes[32] = {0};
+  if (isClockSynced() && legacyBeaconCode.length() == 8
+      && legacySigningSecret.length() == 64
+      && fromHex(legacySigningSecret, secretBytes, sizeof(secretBytes))) {
+    uint32_t slot = static_cast<uint32_t>(now / 30);
+    String upperCode = legacyBeaconCode;
+    upperCode.toUpperCase();
+    char message[32];
+    int messageLength = snprintf(
+        message, sizeof(message), "%s:%lu", upperCode.c_str(), static_cast<unsigned long>(slot));
+    uint8_t digest[32] = {0};
+    const mbedtls_md_info_t *mdInfo = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (!mdInfo || mbedtls_md_hmac(
+                       mdInfo, secretBytes, sizeof(secretBytes),
+                       reinterpret_cast<const unsigned char *>(message),
+                       static_cast<size_t>(messageLength), digest) != 0) {
+      return false;
+    }
+    manufacturerData[8] = static_cast<uint8_t>(slot >> 24);
+    manufacturerData[9] = static_cast<uint8_t>(slot >> 16);
+    manufacturerData[10] = static_cast<uint8_t>(slot >> 8);
+    manufacturerData[11] = static_cast<uint8_t>(slot);
+    memcpy(manufacturerData + 12, digest, 8);
+  } else {
+    // Valid fallback iBeacon frame before clock sync (slot 0 + room marker)
+    manufacturerData[12] = activeSession ? 0x01 : 0x00;
+  }
+
   advData.setFlags(0x06);
   advData.setManufacturerData(std::string(
       reinterpret_cast<const char *>(manufacturerData), sizeof(manufacturerData)));
@@ -610,14 +678,23 @@ void updateAdvertisingFrame() {
 
   bool alternateOnline = hasLegacyIBeaconReady();
   uint32_t nowMs = millis();
-  if ((alternateOnline && nowMs - lastPrimaryAdvSwitchMs >= 1000)
-      || (!alternateOnline && primaryAdvUsesIBeacon)) {
+  if ((alternateOnline && nowMs - lastPrimaryAdvSwitchMs >= 500)
+      || (!alternateOnline && primaryAdvUsesIBeacon)
+      || lastPrimaryAdvSwitchMs == 0) {
     NimBLEAdvertisementData primaryAdv;
     bool nextIsIBeacon = alternateOnline && advertiseIBeaconPhase;
     bool built = nextIsIBeacon ? buildRotatingIBeaconData(primaryAdv) : false;
     if (!built) {
       primaryAdv.setFlags(0x06);
       primaryAdv.setCompleteServices(NimBLEUUID(SERVICE_UUID));
+      uint8_t svcMeta[5] = {0};
+      if (legacyBeaconCode.length() == 8) {
+        fromHex(legacyBeaconCode, svcMeta, 4);
+      }
+      svcMeta[4] = static_cast<uint8_t>((isClockSynced() ? 0x01 : 0x00) | (activeSession ? 0x02 : 0x00));
+      primaryAdv.setServiceData(
+          NimBLEUUID(static_cast<uint16_t>(0x564F)),
+          std::string(reinterpret_cast<const char *>(svcMeta), sizeof(svcMeta)));
       nextIsIBeacon = false;
     }
     if (advertising->isAdvertising()) advertising->stop();
@@ -628,7 +705,7 @@ void updateAdvertisingFrame() {
   }
 
   advertising->setScanResponseData(scanResponse);
-  if (!advertising->isAdvertising()) advertising->start();
+  if (!advertising->isAdvertising()) NimBLEDevice::startAdvertising();
 }
 
 void sendIndication(NimBLECharacteristic *characteristic, const uint8_t *bytes, size_t length) {
@@ -647,36 +724,63 @@ bool sessionMatches(const uint8_t *bytes) {
       && memcmp(bytes, expected, sizeof(expected)) == 0;
 }
 
-class ControlCallbacks : public NimBLECharacteristicCallbacks {
-  void onWrite(NimBLECharacteristic *characteristic, NimBLEConnInfo &info) override {
-    String command = characteristic->getValue().c_str();
-    std::vector<String> fields;
-    int start = 0;
-    while (true) {
-      int separator = command.indexOf('|', start);
-      fields.push_back(command.substring(start, separator < 0 ? command.length() : separator));
-      if (separator < 0) break;
-      start = separator + 1;
-    }
+bool applyControlPayload(NimBLECharacteristic *characteristic, const String &rawCommand) {
+  String command = rawCommand;
+  command.trim();
+  if (!command.length()) return false;
 
-    if (fields.size() == 6 && fields[0] == "START_SESSION") {
-      uint64_t expires = strtoull(fields[4].c_str(), nullptr, 10);
+  // Support JSON commands (including large/chunked payloads with epoch_sec)
+  if (command.startsWith("{")) {
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, command);
+    if (err) {
+      sendTextIndication(characteristic, "ERR");
+      return true;
+    }
+    uint64_t incomingEpoch = doc["epoch_sec"] | 0ULL;
+    if (incomingEpoch >= 1700000000ULL) {
+      syncInternalClock(incomingEpoch);
+    }
+    String op = String(doc["cmd"] | (doc["op"] | ""));
+    op.trim();
+    op.toUpperCase();
+    if (op == "INSPECT" || op == "TIME_SYNC") {
+      JsonDocument infoDoc;
+      infoDoc["ok"] = true;
+      infoDoc["room_id"] = roomId;
+      infoDoc["mode"] = nodeMode;
+      infoDoc["state"] = activeSession ? "ACTIVE" : "IDLE";
+      infoDoc["session_id"] = sessionId;
+      infoDoc["checked_in_count"] = checkedInCount;
+      infoDoc["epoch_sec"] = currentEpochSec();
+      infoDoc["time_synced"] = isClockSynced();
+      infoDoc["beacon_code"] = legacyBeaconCode;
+      String out;
+      serializeJson(infoDoc, out);
+      sendTextIndication(characteristic, out);
+      return true;
+    }
+    if (op == "START_SESSION") {
+      String facId = String(doc["faculty_id"] | (doc["facultyId"] | ""));
+      String sesId = String(doc["session_id"] | (doc["sessionId"] | ""));
+      uint64_t expires = doc["expires_at"] | (doc["expiresAt"] | 0ULL);
+      String ticket = String(doc["faculty_ticket"] | (doc["facultyTicket"] | ""));
       uint8_t session[8];
       bool recordsPending = filesystemReady && LittleFS.exists(RECORDS_PATH);
       if (!filesystemReady || activeSession || recordsPending
-          || !fromHex(fields[3], session, sizeof(session))
-          || !verifyFacultyTicket(fields[1], expires, fields[5])) {
+          || !fromHex(sesId, session, sizeof(session))
+          || !verifyFacultyTicket(facId, expires, ticket)) {
         sendTextIndication(characteristic, "ERR");
-        return;
+        return true;
       }
       File records = LittleFS.open(RECORDS_PATH, "w");
       if (!records) {
         sendTextIndication(characteristic, "ERR");
-        return;
+        return true;
       }
       records.close();
-      sessionId = fields[3];
-      facultyId = fields[1];
+      sessionId = sesId;
+      facultyId = facId;
       sessionStartedMs = millis();
       activeSession = true;
       dumpStreamed = false;
@@ -686,48 +790,49 @@ class ControlCallbacks : public NimBLECharacteristicCallbacks {
       if (!persistState()) {
         resetSessionState();
         sendTextIndication(characteristic, "ERR");
-        return;
+        return true;
       }
       sendTextIndication(characteristic, "OK");
       updateAdvertisingFrame();
-      return;
+      NimBLEDevice::startAdvertising();
+      return true;
     }
-
-    if (fields.size() == 5 && fields[0] == "END_SESSION") {
-      uint64_t expires = strtoull(fields[3].c_str(), nullptr, 10);
-      if (!filesystemReady || fields[2] != sessionId || !LittleFS.exists(RECORDS_PATH)
-          || !verifyFacultyTicket(fields[1], expires, fields[4])) {
+    if (op == "END_SESSION") {
+      String facId = String(doc["faculty_id"] | (doc["facultyId"] | ""));
+      String sesId = String(doc["session_id"] | (doc["sessionId"] | ""));
+      uint64_t expires = doc["expires_at"] | (doc["expiresAt"] | 0ULL);
+      String ticket = String(doc["faculty_ticket"] | (doc["facultyTicket"] | ""));
+      if (!filesystemReady || sesId != sessionId || !LittleFS.exists(RECORDS_PATH)
+          || !verifyFacultyTicket(facId, expires, ticket)) {
         sendTextIndication(characteristic, "ERR");
-        return;
+        return true;
       }
       activeSession = false;
       dumpStreamed = false;
       if (!persistState()) {
         activeSession = true;
         sendTextIndication(characteristic, "ERR");
-        return;
+        return true;
       }
       uint16_t count = 0;
       bool streamOk = false;
-      if (LittleFS.exists(RECORDS_PATH)) {
-        File records = LittleFS.open(RECORDS_PATH, "r");
-        if (records) {
-          size_t bytes = records.size();
-          streamOk = (bytes % RECORD_BYTES) == 0 && bytes / RECORD_BYTES <= 65535;
-          count = static_cast<uint16_t>(bytes / RECORD_BYTES);
-          uint8_t record[RECORD_BYTES];
-          while (streamOk && records.read(record, RECORD_BYTES) == RECORD_BYTES) {
-            dumpCharacteristic->setValue(record, RECORD_BYTES);
-            dumpCharacteristic->notify();
-            delay(25);
-          }
-          streamOk = streamOk && records.available() == 0;
-          records.close();
+      File records = LittleFS.open(RECORDS_PATH, "r");
+      if (records) {
+        size_t bytes = records.size();
+        streamOk = (bytes % RECORD_BYTES) == 0 && bytes / RECORD_BYTES <= 65535;
+        count = static_cast<uint16_t>(bytes / RECORD_BYTES);
+        uint8_t record[RECORD_BYTES];
+        while (streamOk && records.read(record, RECORD_BYTES) == RECORD_BYTES) {
+          dumpCharacteristic->setValue(record, RECORD_BYTES);
+          dumpCharacteristic->notify();
+          delay(25);
         }
+        streamOk = streamOk && records.available() == 0;
+        records.close();
       }
       if (!streamOk) {
         sendTextIndication(characteristic, "ERR");
-        return;
+        return true;
       }
       dumpStreamed = true;
       uint8_t countBytes[2] = {
@@ -736,19 +841,22 @@ class ControlCallbacks : public NimBLECharacteristicCallbacks {
       };
       sendIndication(characteristic, countBytes, sizeof(countBytes));
       updateAdvertisingFrame();
-      return;
+      NimBLEDevice::startAdvertising();
+      return true;
     }
-
-    if (fields.size() == 5 && fields[0] == "ACK_DUMP") {
-      uint64_t expires = strtoull(fields[3].c_str(), nullptr, 10);
-      if (!filesystemReady || activeSession || !dumpStreamed || fields[2] != sessionId
-          || !verifyFacultyTicket(fields[1], expires, fields[4])) {
+    if (op == "ACK_DUMP") {
+      String facId = String(doc["faculty_id"] | (doc["facultyId"] | ""));
+      String sesId = String(doc["session_id"] | (doc["sessionId"] | ""));
+      uint64_t expires = doc["expires_at"] | (doc["expiresAt"] | 0ULL);
+      String ticket = String(doc["faculty_ticket"] | (doc["facultyTicket"] | ""));
+      if (!filesystemReady || activeSession || !dumpStreamed || sesId != sessionId
+          || !verifyFacultyTicket(facId, expires, ticket)) {
         sendTextIndication(characteristic, "ERR");
-        return;
+        return true;
       }
       if (!removeSessionFiles()) {
         sendTextIndication(characteristic, "ERR");
-        return;
+        return true;
       }
       activeSession = false;
       dumpStreamed = false;
@@ -760,9 +868,203 @@ class ControlCallbacks : public NimBLECharacteristicCallbacks {
       seenDeviceHashes.clear();
       sendTextIndication(characteristic, "ACK");
       updateAdvertisingFrame();
-      return;
+      NimBLEDevice::startAdvertising();
+      return true;
     }
     sendTextIndication(characteristic, "ERR");
+    return true;
+  }
+
+  std::vector<String> fields;
+  int start = 0;
+  while (true) {
+    int separator = command.indexOf('|', start);
+    fields.push_back(command.substring(start, separator < 0 ? command.length() : separator));
+    if (separator < 0) break;
+    start = separator + 1;
+  }
+
+  if ((fields.size() == 6 || fields.size() == 7) && fields[0] == "START_SESSION") {
+    if (fields.size() == 7) {
+      uint64_t incomingEpoch = strtoull(fields[6].c_str(), nullptr, 10);
+      if (incomingEpoch >= 1700000000ULL) syncInternalClock(incomingEpoch);
+    }
+    uint64_t expires = strtoull(fields[4].c_str(), nullptr, 10);
+    uint8_t session[8];
+    bool recordsPending = filesystemReady && LittleFS.exists(RECORDS_PATH);
+    if (!filesystemReady || activeSession || recordsPending
+        || !fromHex(fields[3], session, sizeof(session))
+        || !verifyFacultyTicket(fields[1], expires, fields[5])) {
+      sendTextIndication(characteristic, "ERR");
+      return true;
+    }
+    File records = LittleFS.open(RECORDS_PATH, "w");
+    if (!records) {
+      sendTextIndication(characteristic, "ERR");
+      return true;
+    }
+    records.close();
+    sessionId = fields[3];
+    facultyId = fields[1];
+    sessionStartedMs = millis();
+    activeSession = true;
+    dumpStreamed = false;
+    checkedInCount = 0;
+    seenRollNumbers.clear();
+    seenDeviceHashes.clear();
+    if (!persistState()) {
+      resetSessionState();
+      sendTextIndication(characteristic, "ERR");
+      return true;
+    }
+    sendTextIndication(characteristic, "OK");
+    updateAdvertisingFrame();
+    NimBLEDevice::startAdvertising();
+    return true;
+  }
+
+  if ((fields.size() == 5 || fields.size() == 6) && fields[0] == "END_SESSION") {
+    if (fields.size() == 6) {
+      uint64_t incomingEpoch = strtoull(fields[5].c_str(), nullptr, 10);
+      if (incomingEpoch >= 1700000000ULL) syncInternalClock(incomingEpoch);
+    }
+    uint64_t expires = strtoull(fields[3].c_str(), nullptr, 10);
+    if (!filesystemReady || fields[2] != sessionId || !LittleFS.exists(RECORDS_PATH)
+        || !verifyFacultyTicket(fields[1], expires, fields[4])) {
+      sendTextIndication(characteristic, "ERR");
+      return true;
+    }
+    activeSession = false;
+    dumpStreamed = false;
+    if (!persistState()) {
+      activeSession = true;
+      sendTextIndication(characteristic, "ERR");
+      return true;
+    }
+    uint16_t count = 0;
+    bool streamOk = false;
+    if (LittleFS.exists(RECORDS_PATH)) {
+      File records = LittleFS.open(RECORDS_PATH, "r");
+      if (records) {
+        size_t bytes = records.size();
+        streamOk = (bytes % RECORD_BYTES) == 0 && bytes / RECORD_BYTES <= 65535;
+        count = static_cast<uint16_t>(bytes / RECORD_BYTES);
+        uint8_t record[RECORD_BYTES];
+        while (streamOk && records.read(record, RECORD_BYTES) == RECORD_BYTES) {
+          dumpCharacteristic->setValue(record, RECORD_BYTES);
+          dumpCharacteristic->notify();
+          delay(25);
+        }
+        streamOk = streamOk && records.available() == 0;
+        records.close();
+      }
+    }
+    if (!streamOk) {
+      sendTextIndication(characteristic, "ERR");
+      return true;
+    }
+    dumpStreamed = true;
+    uint8_t countBytes[2] = {
+      static_cast<uint8_t>(count & 0xff),
+      static_cast<uint8_t>((count >> 8) & 0xff)
+    };
+    sendIndication(characteristic, countBytes, sizeof(countBytes));
+    updateAdvertisingFrame();
+    NimBLEDevice::startAdvertising();
+    return true;
+  }
+
+  if ((fields.size() == 5 || fields.size() == 6) && fields[0] == "ACK_DUMP") {
+    if (fields.size() == 6) {
+      uint64_t incomingEpoch = strtoull(fields[5].c_str(), nullptr, 10);
+      if (incomingEpoch >= 1700000000ULL) syncInternalClock(incomingEpoch);
+    }
+    uint64_t expires = strtoull(fields[3].c_str(), nullptr, 10);
+    if (!filesystemReady || activeSession || !dumpStreamed || fields[2] != sessionId
+        || !verifyFacultyTicket(fields[1], expires, fields[4])) {
+      sendTextIndication(characteristic, "ERR");
+      return true;
+    }
+    if (!removeSessionFiles()) {
+      sendTextIndication(characteristic, "ERR");
+      return true;
+    }
+    activeSession = false;
+    dumpStreamed = false;
+    sessionId = "";
+    facultyId = "";
+    sessionStartedMs = 0;
+    checkedInCount = 0;
+    seenRollNumbers.clear();
+    seenDeviceHashes.clear();
+    sendTextIndication(characteristic, "ACK");
+    updateAdvertisingFrame();
+    NimBLEDevice::startAdvertising();
+    return true;
+  }
+  sendTextIndication(characteristic, "ERR");
+  return true;
+}
+
+class ControlCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic *characteristic, NimBLEConnInfo &info) override {
+    (void)info;
+    std::string raw = characteristic->getValue();
+    uint32_t nowMs = millis();
+    if (ctrlRxBuffer.length() && (nowMs - ctrlRxUpdatedMs > 2000)) {
+      ctrlRxBuffer = "";
+    }
+    if (ctrlRxBuffer.length() + raw.size() > MAX_GATT_RX_BYTES) {
+      ctrlRxBuffer = "";
+      sendTextIndication(characteristic, "ERR");
+      return;
+    }
+    ctrlRxBuffer += String(raw.c_str());
+    ctrlRxUpdatedMs = nowMs;
+
+    bool hasNewline = ctrlRxBuffer.endsWith("\n") || ctrlRxBuffer.endsWith("\r");
+    if (hasNewline) {
+      String payload = ctrlRxBuffer;
+      ctrlRxBuffer = "";
+      applyControlPayload(characteristic, payload);
+      return;
+    }
+    // Complete JSON without trailing newline?
+    if (ctrlRxBuffer.startsWith("{")) {
+      JsonDocument probe;
+      if (deserializeJson(probe, ctrlRxBuffer) == DeserializationError::Ok) {
+        String payload = ctrlRxBuffer;
+        ctrlRxBuffer = "";
+        applyControlPayload(characteristic, payload);
+      }
+      return;
+    }
+    // Backward-compatible single-write pipe-delimited command without trailing newline
+    if (ctrlRxBuffer.startsWith("START_SESSION|") || ctrlRxBuffer.startsWith("END_SESSION|")
+        || ctrlRxBuffer.startsWith("ACK_DUMP|")) {
+      // Check if it looks truncated (only wait if incomplete pipe field count)
+      int pipeCount = 0;
+      for (size_t i = 0; i < ctrlRxBuffer.length(); ++i) {
+        if (ctrlRxBuffer[i] == '|') ++pipeCount;
+      }
+      int minPipes = ctrlRxBuffer.startsWith("START_SESSION|") ? 5 : 4;
+      if (pipeCount >= minPipes) {
+        int lastPipe = ctrlRxBuffer.lastIndexOf('|');
+        String tail = ctrlRxBuffer.substring(lastPipe + 1);
+        if (tail.length() >= 10 || pipeCount > minPipes) {
+          String payload = ctrlRxBuffer;
+          ctrlRxBuffer = "";
+          applyControlPayload(characteristic, payload);
+        }
+      }
+      return;
+    }
+    // Otherwise wait for more chunks or process immediately if short unrecognized command
+    if (ctrlRxBuffer.length() < 64) {
+      String payload = ctrlRxBuffer;
+      ctrlRxBuffer = "";
+      applyControlPayload(characteristic, payload);
+    }
   }
 };
 
@@ -883,22 +1185,44 @@ void handleSerialCommand(const String &line) {
     emitSerialInfo();
     return;
   }
-  bool isTenantConfig = opUpper == "SET_CONFIG" || opUpper == "CONFIGURE"
-      || (opUpper.isEmpty() && command["secret"].is<const char *>() && command["room_id"].is<const char *>());
-  if (isTenantConfig) {
-    String newSecret = command["secret"] | "";
-    String previousSecret = command["previous_secret"] | "";
+  bool isCombinedConfig = opUpper == "SET_CONFIG" || opUpper == "CONFIGURE"
+      || (opUpper == "PROVISION" && (command["tenant_hmac_key"].is<const char *>() || command["secret"].is<const char *>()))
+      || (opUpper.isEmpty() && (command["tenant_hmac_key"].is<const char *>() || command["secret"].is<const char *>()) && command["room_id"].is<const char *>());
+  if (isCombinedConfig) {
+    String newSecret = command["tenant_hmac_key"] | (command["secret"] | "");
+    String previousSecret = command["previous_tenant_hmac_key"] | (command["previous_secret"] | "");
     String newRoomId = command["room_id"] | "";
     String newMode = String(command["mode"] | "");
     if (!newMode.length()) newMode = nodeMode;
+    String newBeaconId = command["beacon_id"] | "";
+    String newNodeId = command["node_id"] | "";
+    String newBeaconCode = command["beacon_code"] | (command["device_code"] | "");
+    String newSigningSecret = command["signing_secret"] | "";
+    String newTenantDomain = command["tenant_domain"] | "";
+    String newWifiSsid = command["wifi_ssid"] | "";
+    String newWifiPassword = command["wifi_password"] | "";
+    String newApiBaseUrl = command["api_base_url"] | "";
+    uint64_t newEpochSec = command["epoch_sec"] | 0ULL;
     if (activeSession && (newSecret != hmacSecret || previousSecret != previousHmacSecret
         || newRoomId != roomId || newMode != nodeMode)) {
       emitSerialInfo("ERROR", "End or reset the active session before changing beacon configuration.");
       return;
     }
     if (!applyConfiguration(newRoomId, newSecret, previousSecret, newMode)) {
-      emitSerialInfo("ERROR", "room_id, secret, or mode is invalid, or NVS could not save the configuration.");
+      emitSerialInfo("ERROR", "room_id, tenant_hmac_key/secret, or mode is invalid, or NVS could not save the configuration.");
       return;
+    }
+    if (newSigningSecret.length() || newBeaconCode.length() || newBeaconId.length() || newNodeId.length()) {
+      if (!applyLegacyProvision(
+              newBeaconId, newNodeId, newBeaconCode, newSigningSecret,
+              newTenantDomain, newWifiSsid, newWifiPassword, newApiBaseUrl,
+              newRoomId, newMode)) {
+        emitSerialInfo("ERROR", "Invalid beacon_code or signing_secret in provisioning payload.");
+        return;
+      }
+    }
+    if (newEpochSec >= 1700000000ULL) {
+      syncInternalClock(newEpochSec);
     }
     emitSerialInfo();
     return;
@@ -918,6 +1242,7 @@ void handleSerialCommand(const String &line) {
     String newApiBaseUrl = command["api_base_url"] | "";
     String preferredRoomId = command["room_id"] | "";
     String preferredMode = command["mode"] | "";
+    uint64_t newEpochSec = command["epoch_sec"] | 0ULL;
     if (activeSession) {
       emitSerialInfo("ERROR", "End or reset the active session before provisioning the beacon.");
       return;
@@ -929,17 +1254,77 @@ void handleSerialCommand(const String &line) {
       emitSerialInfo("ERROR", "Invalid provisioning payload or NVS could not save credentials.");
       return;
     }
+    if (newEpochSec >= 1700000000ULL) {
+      syncInternalClock(newEpochSec);
+    }
     emitSerialInfo();
     return;
   }
   emitSerialInfo("ERROR", "Unsupported serial command.");
 }
 
+class TimeSyncCallbacks : public NimBLECharacteristicCallbacks {
+  void onRead(NimBLECharacteristic *characteristic, NimBLEConnInfo &info) override {
+    (void)info;
+    updateTimeSyncCharacteristicValue();
+  }
+
+  void onWrite(NimBLECharacteristic *characteristic, NimBLEConnInfo &info) override {
+    (void)info;
+    std::string raw = characteristic->getValue();
+    uint64_t epochSec = 0;
+    if (raw.size() == 4) {
+      epochSec = static_cast<uint32_t>(static_cast<uint8_t>(raw[0]))
+          | (static_cast<uint32_t>(static_cast<uint8_t>(raw[1])) << 8)
+          | (static_cast<uint32_t>(static_cast<uint8_t>(raw[2])) << 16)
+          | (static_cast<uint32_t>(static_cast<uint8_t>(raw[3])) << 24);
+    } else if (raw.size() == 8) {
+      for (int i = 0; i < 8; ++i) {
+        epochSec |= (static_cast<uint64_t>(static_cast<uint8_t>(raw[i])) << (i * 8));
+      }
+    } else {
+      String text(raw.c_str());
+      text.trim();
+      if (text.startsWith("{")) {
+        JsonDocument doc;
+        if (deserializeJson(doc, text) == DeserializationError::Ok) {
+          epochSec = doc["epoch_sec"] | 0ULL;
+        }
+      } else {
+        epochSec = strtoull(text.c_str(), nullptr, 10);
+      }
+    }
+    syncInternalClock(epochSec);
+  }
+};
+
 class AdminCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic *characteristic, NimBLEConnInfo &info) override {
-    std::string input = characteristic->getValue();
+    (void)info;
+    std::string raw = characteristic->getValue();
+    uint32_t nowMs = millis();
+    if (adminRxBuffer.length() && (nowMs - adminRxUpdatedMs > 2000)) {
+      adminRxBuffer = "";
+    }
+    if (adminRxBuffer.length() + raw.size() > MAX_GATT_RX_BYTES) {
+      adminRxBuffer = "";
+      sendTextIndication(characteristic, "{\"status\":\"ERROR\",\"error\":\"Admin payload exceeds 2048 bytes.\"}");
+      return;
+    }
+    adminRxBuffer += String(raw.c_str());
+    adminRxUpdatedMs = nowMs;
+
     JsonDocument command;
-    DeserializationError parseError = deserializeJson(command, input);
+    DeserializationError parseError = deserializeJson(command, adminRxBuffer);
+    if (parseError == DeserializationError::IncompleteInput && !adminRxBuffer.endsWith("\n")) {
+      return;
+    }
+    adminRxBuffer = "";
+
+    uint64_t incomingEpoch = command["epoch_sec"] | 0ULL;
+    if (incomingEpoch >= 1700000000ULL) {
+      syncInternalClock(incomingEpoch);
+    }
     String op = command["op"] | "";
     String nonce = command["nonce"] | "";
     String signatures = command["signature"] | "";
@@ -996,6 +1381,7 @@ class AdminCallbacks : public NimBLECharacteristicCallbacks {
       hmacSecret = parameter;
     }
     rememberAdminNonce(nonce);
+    NimBLEDevice::startAdvertising();
     JsonDocument response;
     response["status"] = "OK";
     response["op"] = op;
@@ -1006,6 +1392,17 @@ class AdminCallbacks : public NimBLECharacteristicCallbacks {
     String serialized;
     serializeJson(response, serialized);
     sendTextIndication(characteristic, serialized);
+  }
+};
+
+class ServerCallbacks : public NimBLEServerCallbacks {
+  void onDisconnect(NimBLEServer *pServer, NimBLEConnInfo &connInfo, int reason) override {
+    (void)pServer;
+    (void)connInfo;
+    (void)reason;
+    ctrlRxBuffer = "";
+    adminRxBuffer = "";
+    NimBLEDevice::startAdvertising();
   }
 };
 
@@ -1080,6 +1477,10 @@ void setup() {
     NimBLEDevice::setPower(3);
     NimBLEDevice::setMTU(517);
     NimBLEServer *server = NimBLEDevice::createServer();
+    if (server) {
+      server->setCallbacks(new ServerCallbacks());
+      server->advertiseOnDisconnect(true);
+    }
     NimBLEService *service = server ? server->createService(SERVICE_UUID) : nullptr;
     if (server && service) {
       controlCharacteristic = service->createCharacteristic(
@@ -1090,17 +1491,21 @@ void setup() {
           DUMP_UUID, NIMBLE_PROPERTY::NOTIFY);
       adminCharacteristic = service->createCharacteristic(
           ADMIN_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::INDICATE);
-      if (controlCharacteristic && checkinCharacteristic && dumpCharacteristic && adminCharacteristic) {
+      timeSyncCharacteristic = service->createCharacteristic(
+          TIME_SYNC_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+      if (controlCharacteristic && checkinCharacteristic && dumpCharacteristic && adminCharacteristic && timeSyncCharacteristic) {
         controlCharacteristic->setCallbacks(new ControlCallbacks());
         checkinCharacteristic->setCallbacks(new CheckInCallbacks());
         adminCharacteristic->setCallbacks(new AdminCallbacks());
+        timeSyncCharacteristic->setCallbacks(new TimeSyncCallbacks());
+        updateTimeSyncCharacteristicValue();
         server->start();
         NimBLEAdvertising *advertising = NimBLEDevice::getAdvertising();
         if (advertising) {
           advertising->addServiceUUID(SERVICE_UUID);
           advertising->enableScanResponse(true);
-          advertising->setMinInterval(800);
-          advertising->setMaxInterval(800);
+          advertising->setMinInterval(160);
+          advertising->setMaxInterval(240);
           bleReady = true;
           Serial.println("[BOOT] 3-ble");
           updateAdvertisingFrame();

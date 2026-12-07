@@ -2,16 +2,24 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { swrApiGet } from '../api';
 import { enqueueOfflineMutation, getOfflineQueueCount, replayOfflineQueue } from '../utils/offlineQueue';
 import { readSwrCache } from '../utils/swrCache';
+import { probeServerHealth } from '../utils/networkHealth';
 import {
   endAndDumpClassroomSession,
+  formatBeaconRssi,
+  hasBluetoothPairSupport,
+  hasLiveBleScanSupport,
+  isRealRssi,
   mergeRetainedBeacons,
+  pairClassroomBeacon,
   scanClassroomBeacons,
   startClassroomSession,
+  syncBeaconClock,
 } from '../utils/classroomBle';
 import { Button, Card, ProgressBar, StatusPill } from './ui/DesignSystem';
 
 const TICKET_CACHE_KEY = 'classroom_ble_faculty_ticket_v1';
 const HISTORY_CACHE_KEY = 'classroom_ble_faculty_sessions_v1';
+const DEFAULT_SECTIONS = ['A', 'B', 'C', 'D'];
 
 function makeSessionId() {
   const bytes = new Uint8Array(8);
@@ -31,6 +39,11 @@ export default function FacultyAttendancePortal({
   adminView = false,
   suggestedCourseCode = '',
   suggestedSection = '',
+  suggestedCourses = [],
+  suggestedSections = [],
+  liveSessions = [],
+  externalActiveSession = null,
+  onExternalSessionEnd = null,
 }) {
   const [beacons, setBeacons] = useState([]);
   const beaconsRef = useRef([]);
@@ -47,36 +60,109 @@ export default function FacultyAttendancePortal({
   const [loading, setLoading] = useState('');
   const loadingRef = useRef('');
   const scanInFlightRef = useRef(false);
+  const [scanAttempted, setScanAttempted] = useState(false);
+  const [isOnline, setIsOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine !== false));
+  const [forceOffline, setForceOffline] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [now, setNow] = useState(Date.now());
+  const [now, setNow] = useState(() => Date.now());
   const minRssi = -68;
 
+  const effectiveActiveSession = activeSession || externalActiveSession;
+
+  const checkHealth = useCallback(async () => {
+    const result = await probeServerHealth(apiUrl, 2500);
+    setIsOnline(result.online);
+    return result.online;
+  }, [apiUrl]);
+
   useEffect(() => {
-    const next = String(suggestedCourseCode || '').trim();
+    void checkHealth();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void checkHealth();
+    }, 15000);
+    const onOnline = () => void checkHealth();
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, [checkHealth]);
+
+  const activeLiveCourse = useMemo(
+    () => String(liveSessions?.[0]?.course_code || '').trim(),
+    [liveSessions],
+  );
+  const activeLiveSection = useMemo(
+    () => String(liveSessions?.[0]?.division || '').replace(/^division\s+/i, '').trim(),
+    [liveSessions],
+  );
+
+  useEffect(() => {
+    const next = String(suggestedCourseCode || activeLiveCourse || '').trim();
     const prev = prevSuggestedCourseRef.current;
     prevSuggestedCourseRef.current = next;
     if (!next || next === prev) return;
     if (!prev && courseCodeEditedRef.current) return;
     courseCodeEditedRef.current = false;
     setCourseCode(next);
-  }, [suggestedCourseCode]);
+  }, [activeLiveCourse, suggestedCourseCode]);
 
   useEffect(() => {
-    const next = String(suggestedSection || '').trim();
+    const next = String(suggestedSection || activeLiveSection || ticket?.assigned_sections?.[0] || '').trim();
     const prev = prevSuggestedSectionRef.current;
     prevSuggestedSectionRef.current = next;
     if (!next || next === prev) return;
     if (!prev && sectionEditedRef.current) return;
     sectionEditedRef.current = false;
     setSection(next);
-  }, [suggestedSection]);
+  }, [activeLiveSection, suggestedSection, ticket?.assigned_sections]);
 
   const facultyId = String(user?.user_id || ticket?.faculty_id || '').toUpperCase();
-  const assignedCourses = useMemo(
-    () => Array.isArray(ticket?.assigned_courses) ? ticket.assigned_courses : [],
-    [ticket],
-  );
+  const courseOptions = useMemo(() => {
+    const seen = new Set();
+    const items = [];
+    const add = (code, title = '') => {
+      const normalized = String(code || '').trim();
+      if (!normalized) return;
+      const key = normalized.toUpperCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      items.push({ code: normalized, title: String(title || '').trim() });
+    };
+    for (const course of (Array.isArray(ticket?.assigned_courses) ? ticket.assigned_courses : [])) {
+      add(course.course_code || course.code, course.title || course.name);
+    }
+    for (const course of (Array.isArray(suggestedCourses) ? suggestedCourses : [])) {
+      add(course.course_code || course.code, course.title || course.name);
+    }
+    if (suggestedCourseCode) add(suggestedCourseCode);
+    if (activeLiveCourse) add(activeLiveCourse);
+    if (ticket?.department) add(ticket.department, 'Department fallback');
+    return items;
+  }, [activeLiveCourse, suggestedCourseCode, suggestedCourses, ticket?.assigned_courses, ticket?.department]);
+
+  const sectionOptions = useMemo(() => {
+    const seen = new Set();
+    const items = [];
+    const add = (val) => {
+      const cleaned = String(val || '').replace(/^division\s+/i, '').trim();
+      if (!cleaned) return;
+      const key = cleaned.toUpperCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      items.push(cleaned);
+    };
+    if (suggestedSection) add(suggestedSection);
+    if (activeLiveSection) add(activeLiveSection);
+    for (const item of (Array.isArray(ticket?.assigned_sections) ? ticket.assigned_sections : [])) add(item);
+    for (const item of (Array.isArray(suggestedSections) ? suggestedSections : [])) add(item);
+    for (const item of DEFAULT_SECTIONS) add(item);
+    return items;
+  }, [activeLiveSection, suggestedSection, suggestedSections, ticket?.assigned_sections]);
 
   const loadTicket = useCallback(async () => {
     const cached = readSwrCache(TICKET_CACHE_KEY, { maxAgeMs: 86400000 });
@@ -84,6 +170,7 @@ export default function FacultyAttendancePortal({
       await swrApiGet(`${apiUrl}/api/faculty/beacon-ticket`, {
         cacheKey: TICKET_CACHE_KEY,
         maxAgeMs: 86400000,
+        suppressNetworkErrorBanner: true,
         onData: (data) => setTicket(data),
       });
     } catch (requestError) {
@@ -98,6 +185,7 @@ export default function FacultyAttendancePortal({
       await swrApiGet(`${apiUrl}/api/faculty/classroom-sessions`, {
         cacheKey: HISTORY_CACHE_KEY,
         maxAgeMs: 60000,
+        suppressNetworkErrorBanner: true,
         onData: (data) => setSessions(data.sessions || []),
       });
     } catch (requestError) {
@@ -111,14 +199,23 @@ export default function FacultyAttendancePortal({
   }, [loadHistory, loadTicket]);
 
   useEffect(() => {
-    if (!activeSession) return undefined;
+    if (!effectiveActiveSession) return undefined;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [activeSession]);
+  }, [effectiveActiveSession]);
 
   useEffect(() => {
     loadingRef.current = loading;
   }, [loading]);
+
+  const syncUnsyncedBeacons = useCallback((beaconList) => {
+    const unsynced = (beaconList || []).filter((beacon) => beacon && beacon.timeSynced === false && !beacon.simulated);
+    if (!unsynced.length) return;
+    const epochSec = Math.floor(Date.now() / 1000);
+    for (const beacon of unsynced) {
+      void syncBeaconClock({ deviceAddress: beacon.deviceAddress, epochSec }).catch(() => {});
+    }
+  }, []);
 
   const refreshBeacons = useCallback(async (silent = false) => {
     if (scanInFlightRef.current) return;
@@ -127,17 +224,20 @@ export default function FacultyAttendancePortal({
       setError('');
       setNotice('');
       setLoading('scan');
+      setScanAttempted(true);
     }
     try {
       const result = await scanClassroomBeacons({ durationMs: 2500 });
-      const mergedBeacons = mergeRetainedBeacons(beaconsRef.current, result.beacons || [], Date.now());
+      const pinned = effectiveActiveSession?.deviceAddress ? [effectiveActiveSession.deviceAddress] : [];
+      const mergedBeacons = mergeRetainedBeacons(beaconsRef.current, result.beacons || [], Date.now(), undefined, pinned);
       beaconsRef.current = mergedBeacons;
       setBeacons(mergedBeacons);
       setSelectedBeacon((current) => mergedBeacons.find((beacon) => beacon.deviceAddress === current?.deviceAddress) || mergedBeacons[0] || null);
+      syncUnsyncedBeacons(result.beacons || []);
       if (mergedBeacons.length > 0) {
         setNotice((current) => (current === 'No classroom beacons found nearby.' ? '' : current));
-        if (mergedBeacons.some((beacon) => beacon.rssi >= minRssi)) {
-          setError((current) => (/No classroom beacons found|-127\s*dBm|Beacon signal is too weak/i.test(current) ? '' : current));
+        if (mergedBeacons.some((beacon) => !isRealRssi(beacon.rssi) || beacon.rssi >= minRssi)) {
+          setError((current) => (/No classroom beacons found|Beacon signal is too weak/i.test(current) ? '' : current));
         }
       } else if (!silent) {
         setNotice('No classroom beacons found nearby.');
@@ -148,48 +248,86 @@ export default function FacultyAttendancePortal({
       scanInFlightRef.current = false;
       if (!silent) setLoading('');
     }
-  }, [minRssi]);
+  }, [effectiveActiveSession?.deviceAddress, minRssi, syncUnsyncedBeacons]);
+
+  const connectViaBluetoothPicker = async () => {
+    setError('');
+    setNotice('');
+    setLoading('scan');
+    try {
+      const result = await pairClassroomBeacon();
+      const pinned = effectiveActiveSession?.deviceAddress ? [effectiveActiveSession.deviceAddress] : [];
+      const mergedBeacons = mergeRetainedBeacons(beaconsRef.current, result.beacons || [], Date.now(), undefined, pinned);
+      beaconsRef.current = mergedBeacons;
+      setBeacons(mergedBeacons);
+      if (result.beacons?.[0]) setSelectedBeacon(result.beacons[0]);
+      setNotice(`Connected to ${result.beacons?.[0]?.room_id || 'classroom beacon'} via Bluetooth.`);
+    } catch (pairError) {
+      setError(pairError.message || 'Bluetooth beacon pairing failed.');
+    } finally {
+      setLoading('');
+    }
+  };
 
   useEffect(() => {
     const timer = window.setInterval(() => {
-      if (!loadingRef.current) void refreshBeacons(true);
-    }, 5000);
+      if (!document.hidden && !loadingRef.current) void refreshBeacons(true);
+    }, 15000);
     return () => window.clearInterval(timer);
   }, [refreshBeacons]);
 
   const beginSession = async () => {
-    if (!selectedBeacon || selectedBeacon.rssi < minRssi) return;
+    const targetBeacon = selectedBeacon || beacons[0] || null;
+    if (!targetBeacon) return;
+    if (isRealRssi(targetBeacon.rssi) && targetBeacon.rssi < minRssi) {
+      setError(`Beacon signal is too weak (${targetBeacon.rssi} dBm). Move closer (≥ ${minRssi} dBm).`);
+      return;
+    }
     if (!ticket?.faculty_hmac_ticket || Number(ticket.expires_at) <= Math.floor(Date.now() / 1000)) {
       setError('A current cached faculty ticket is required to start attendance.');
       return;
     }
-    if (!courseCode.trim()) {
+    const resolvedCourse = courseCode.trim() || courseOptions[0]?.code || '';
+    if (!resolvedCourse) {
       setError('Enter the course code before starting attendance.');
       return;
     }
+    if (!courseCode.trim()) setCourseCode(resolvedCourse);
     setLoading('start');
     setError('');
     try {
       const sessionId = makeSessionId();
       await startClassroomSession({
-        deviceAddress: selectedBeacon.deviceAddress,
+        deviceAddress: targetBeacon.deviceAddress,
         sessionId,
         facultyId,
-        courseCode: courseCode.trim(),
+        courseCode: resolvedCourse,
         expiresAt: Number(ticket.expires_at),
         facultyTicket: ticket.faculty_hmac_ticket,
         minRssi,
       });
+      const updatedBeacons = beaconsRef.current.map((beacon) => (
+        beacon.deviceAddress === targetBeacon.deviceAddress
+          ? { ...beacon, state: 'ACTIVE', sessionId, checkedInCount: 0, lastSeenAt: Date.now() }
+          : beacon
+      ));
+      beaconsRef.current = updatedBeacons;
+      setBeacons(updatedBeacons);
+      setSelectedBeacon((current) => (
+        current?.deviceAddress === targetBeacon.deviceAddress
+          ? { ...current, state: 'ACTIVE', sessionId, checkedInCount: 0 }
+          : current
+      ));
       setActiveSession({
         sessionId,
-        roomId: selectedBeacon.room_id,
-        courseCode: courseCode.trim(),
+        roomId: targetBeacon.room_id,
+        courseCode: resolvedCourse,
         section: section.trim(),
         startedAt: Date.now(),
-        deviceAddress: selectedBeacon.deviceAddress,
-        simulated: Boolean(selectedBeacon.simulated),
+        deviceAddress: targetBeacon.deviceAddress,
+        simulated: Boolean(targetBeacon.simulated),
       });
-      setNotice(`Attendance started in ${selectedBeacon.room_id}.`);
+      setNotice(`Attendance started in ${targetBeacon.room_id}.`);
     } catch (startError) {
       setError(startError.message || 'The beacon did not start attendance.');
     } finally {
@@ -198,8 +336,10 @@ export default function FacultyAttendancePortal({
   };
 
   const endSession = async () => {
-    if (!activeSession || !selectedBeacon || selectedBeacon.rssi < minRssi) {
-      setError('Reconnect to the classroom beacon with a signal of at least -68 dBm to offload.');
+    if (!effectiveActiveSession) return;
+    const matchedBeacon = beaconsRef.current.find((b) => b.deviceAddress === effectiveActiveSession.deviceAddress) || selectedBeacon;
+    if (matchedBeacon && isRealRssi(matchedBeacon.rssi) && matchedBeacon.rssi < minRssi) {
+      setError(`Reconnect to the classroom beacon with a signal of at least ${minRssi} dBm to offload.`);
       return;
     }
     if (!ticket?.faculty_hmac_ticket) {
@@ -211,27 +351,27 @@ export default function FacultyAttendancePortal({
     setNotice('');
     try {
       const dump = await endAndDumpClassroomSession({
-        deviceAddress: activeSession.deviceAddress,
-        sessionId: activeSession.sessionId,
+        deviceAddress: effectiveActiveSession.deviceAddress,
+        sessionId: effectiveActiveSession.sessionId,
         facultyId,
         expiresAt: Number(ticket.expires_at),
         facultyTicket: ticket.faculty_hmac_ticket,
         minRssi,
       });
       const batch = {
-          session_id: activeSession.sessionId,
-          room_id: activeSession.roomId,
-          course_code: activeSession.courseCode,
-          section: activeSession.section,
-          started_at: new Date(activeSession.startedAt).toISOString(),
-          ended_at: new Date().toISOString(),
-          records: dump.records || [],
-          raw_payload: dump.rawPayload || '',
-          simulated: Boolean(dump.simulated),
-        };
+        session_id: effectiveActiveSession.sessionId,
+        room_id: effectiveActiveSession.roomId,
+        course_code: effectiveActiveSession.courseCode,
+        section: effectiveActiveSession.section,
+        started_at: new Date(effectiveActiveSession.startedAt).toISOString(),
+        ended_at: new Date().toISOString(),
+        records: dump.records || [],
+        raw_payload: dump.rawPayload || '',
+        simulated: Boolean(dump.simulated),
+      };
       if (dump.simulated) {
         localStorage.setItem(
-          `classroom_ble_simulator_dump_${activeSession.sessionId}`,
+          `classroom_ble_simulator_dump_${effectiveActiveSession.sessionId}`,
           JSON.stringify(batch),
         );
         setNotice(`Browser simulator offloaded ${dump.count} sample records locally. Simulated records are not sent as verified attendance.`);
@@ -248,8 +388,15 @@ export default function FacultyAttendancePortal({
           ? `Offloaded ${dump.count} records. Saved for automatic sync (${remaining} queued).`
           : `Offloaded ${dump.count} records and synchronized them.`);
       }
+      const updatedBeacons = beaconsRef.current.map((beacon) => (
+        beacon.deviceAddress === effectiveActiveSession.deviceAddress
+          ? { ...beacon, state: 'IDLE', sessionId: '0000000000000000', checkedInCount: 0 }
+          : beacon
+      ));
+      beaconsRef.current = updatedBeacons;
+      setBeacons(updatedBeacons);
       setActiveSession(null);
-      setSelectedBeacon(null);
+      onExternalSessionEnd?.();
       await loadHistory();
       await refreshBeacons(true);
     } catch (dumpError) {
@@ -260,13 +407,39 @@ export default function FacultyAttendancePortal({
   };
 
   const nearestBeacon = selectedBeacon || beacons[0] || null;
-  const ticketValid = ticket?.faculty_hmac_ticket && Number(ticket.expires_at) > Math.floor(Date.now() / 1000);
+  const [renderTs] = useState(() => Math.floor(Date.now() / 1000));
+  const ticketValid = Boolean(ticket?.faculty_hmac_ticket && Number(ticket.expires_at) > renderTs);
+  const weakBeacon = Boolean(nearestBeacon && isRealRssi(nearestBeacon.rssi) && nearestBeacon.rssi < minRssi);
+  const effectiveOnline = isOnline && !forceOffline;
 
   return (
     <div className="ptm-page-wrap pb-28">
       <Card className="ptm-card">
-        <div className="ptm-section-title">{adminView ? 'Academics / Classroom BLE' : 'Classroom BLE Attendance'}</div>
-        <p className="ptm-list-sub">Start sessions and offload beacon records without classroom Internet access.</p>
+        <div className="ptm-row-between" style={{ alignItems: 'center', marginBottom: 8 }}>
+          <div className="ptm-section-title" style={{ marginBottom: 0 }}>
+            {adminView ? 'Academics / Classroom BLE' : 'Classroom BLE Attendance'}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <StatusPill tone={effectiveOnline ? 'success' : 'warning'}>
+              {effectiveOnline
+                ? 'Online Mode'
+                : (ticketValid ? 'Offline BLE Mode · Cached Ticket Ready' : 'Offline BLE Mode · Ticket Unavailable')}
+            </StatusPill>
+          </div>
+        </div>
+        <div className="ptm-row-between" style={{ alignItems: 'center', marginBottom: 10 }}>
+          <p className="ptm-list-sub" style={{ margin: 0 }}>
+            Start sessions and offload beacon records seamlessly online or over Bluetooth.
+          </p>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={forceOffline}
+              onChange={(event) => setForceOffline(event.target.checked)}
+            />
+            Force Offline BLE Mode
+          </label>
+        </div>
         <div className="ptm-list-row">
           <div className="ptm-list-main">
             <div className="ptm-list-title">Offline faculty ticket</div>
@@ -292,32 +465,51 @@ export default function FacultyAttendancePortal({
                 courseCodeEditedRef.current = true;
                 setCourseCode(event.target.value);
               }}
+              placeholder="Select or enter course"
             />
             <datalist id="classroom-courses">
-              {assignedCourses.map((course) => <option key={course.course_code || course.code} value={course.course_code || course.code}>{course.title || course.name}</option>)}
+              {courseOptions.map((course) => (
+                <option key={course.code} value={course.code}>
+                  {course.title || course.code}
+                </option>
+              ))}
             </datalist>
           </label>
           <label className="v-field">
             <span className="v-field__label">Section</span>
             <input
               className="v-input"
+              list="classroom-sections"
               value={section}
               onChange={(event) => {
                 sectionEditedRef.current = true;
                 setSection(event.target.value);
               }}
+              placeholder="A"
             />
+            <datalist id="classroom-sections">
+              {sectionOptions.map((item) => (
+                <option key={item} value={item}>{item}</option>
+              ))}
+            </datalist>
           </label>
           <Button type="button" variant="secondary" onClick={() => refreshBeacons()} disabled={loading !== ''}>
             {loading === 'scan' ? 'Scanning…' : 'Scan classroom beacons'}
           </Button>
+          {((scanAttempted && beacons.length === 0) || !hasLiveBleScanSupport()) && hasBluetoothPairSupport() && (
+            <Button type="button" variant="secondary" onClick={connectViaBluetoothPicker} disabled={loading !== ''}>
+              Pair beacon via Bluetooth
+            </Button>
+          )}
         </div>
 
         {beacons.length > 0 && (
           <div className="ptm-list">
             {beacons.map((beacon) => {
               const isSelected = selectedBeacon?.deviceAddress === beacon.deviceAddress;
-              const proximity = Math.max(0, Math.min(100, Math.round(((beacon.rssi + 100) / 40) * 100)));
+              const rssiKnown = isRealRssi(beacon.rssi);
+              const inRange = !rssiKnown || beacon.rssi >= minRssi;
+              const proximity = rssiKnown ? Math.max(0, Math.min(100, Math.round(((beacon.rssi + 100) / 40) * 100))) : 75;
               return (
                 <button
                   type="button"
@@ -329,11 +521,15 @@ export default function FacultyAttendancePortal({
                 >
                   <div className="ptm-list-main">
                     <div className="ptm-list-title">{beacon.room_id} · {beacon.state}</div>
-                    <div className="ptm-list-sub">{beacon.checkedInCount} checked in · {beacon.rssi} dBm {beacon.simulated ? '· browser simulator' : ''}</div>
+                    <div className="ptm-list-sub">
+                      {beacon.checkedInCount} checked in · {formatBeaconRssi(beacon.rssi)}
+                      {beacon.beacon_code ? ` · Code ${beacon.beacon_code}` : ''}
+                      {beacon.simulated ? ' · browser simulator' : ''}
+                    </div>
                     <ProgressBar value={proximity} label={`${beacon.room_id} BLE signal strength`} />
                   </div>
-                  <StatusPill tone={beacon.rssi >= minRssi ? 'success' : 'warning'}>
-                    {beacon.rssi >= minRssi ? 'In range' : `Move closer (≥ ${minRssi} dBm)`}
+                  <StatusPill tone={inRange ? 'success' : 'warning'}>
+                    {inRange ? (rssiKnown ? 'In range' : 'Connected') : `Move closer (≥ ${minRssi} dBm)`}
                   </StatusPill>
                 </button>
               );
@@ -341,16 +537,16 @@ export default function FacultyAttendancePortal({
           </div>
         )}
 
-        {activeSession ? (
+        {effectiveActiveSession ? (
           <div className="ptm-card" style={{ marginTop: 16 }}>
-            <div className="ptm-section-title">Attendance active · {activeSession.roomId}</div>
-            <div className="ptm-list-sub">{activeSession.courseCode} · {formatElapsed(activeSession.startedAt, now)} · {selectedBeacon?.checkedInCount || 0} checked in</div>
+            <div className="ptm-section-title">Attendance active · {effectiveActiveSession.roomId}</div>
+            <div className="ptm-list-sub">{effectiveActiveSession.courseCode} · {formatElapsed(effectiveActiveSession.startedAt, now)} · {selectedBeacon?.checkedInCount || 0} checked in</div>
             <Button type="button" variant="danger" onClick={endSession} disabled={loading !== ''}>
               {loading === 'dump' ? 'Offloading from beacon…' : 'End & Offload from Beacon'}
             </Button>
           </div>
         ) : (
-          <Button type="button" onClick={beginSession} disabled={!ticketValid || !nearestBeacon || nearestBeacon.rssi < minRssi || loading !== ''}>
+          <Button type="button" onClick={beginSession} disabled={!ticketValid || !nearestBeacon || weakBeacon || loading !== ''}>
             {loading === 'start' ? 'Starting…' : 'Start Attendance'}
           </Button>
         )}

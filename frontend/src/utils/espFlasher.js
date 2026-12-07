@@ -183,6 +183,30 @@ async function sendSerialJson(port, command, {
   return response;
 }
 
+function verifySerialConfigResponse(result) {
+  if (!result || result.status !== 'OK' || result.ok === false) {
+    throw new Error(result?.error || 'The ESP32 did not confirm provisioning ("ok": true).');
+  }
+  return result;
+}
+
+function buildCombinedConfigureCommand(configuration) {
+  const tenantHmacKey = configuration.tenant_hmac_key || configuration.secret || '';
+  return {
+    cmd: 'configure',
+    room_id: configuration.room_id,
+    mode: configuration.mode || 'classroom',
+    tenant_hmac_key: tenantHmacKey,
+    secret: tenantHmacKey,
+    previous_secret: configuration.previous_secret || configuration.previous_tenant_hmac_key || '',
+    ...(configuration.beacon_code ? { beacon_code: configuration.beacon_code } : {}),
+    ...(configuration.signing_secret ? { signing_secret: configuration.signing_secret } : {}),
+    ...(Number.isFinite(Number(configuration.epoch_sec)) && Number(configuration.epoch_sec) >= 1700000000
+      ? { epoch_sec: Math.floor(Number(configuration.epoch_sec)) }
+      : { epoch_sec: Math.floor(Date.now() / 1000) }),
+  };
+}
+
 export async function quickManageEsp32(command) {
   assertSerialSupport();
   const port = await navigator.serial.requestPort();
@@ -193,6 +217,31 @@ export async function quickManageEsp32(command) {
       retryIntervalMs: 600,
       timeoutMs: 6000,
     });
+  } finally {
+    if (port.readable || port.writable) await port.close();
+  }
+}
+
+export async function provisionEsp32OverUsb({ getConfiguration, onLog = () => {} }) {
+  assertSerialSupport();
+  const port = await navigator.serial.requestPort();
+  try {
+    await openSerialPort(port);
+    await delay(1500);
+    onLog('Reading hardware MAC address from connected ESP32…');
+    const info = await sendSerialJson(port, { cmd: 'GET_INFO' }, {
+      retryIntervalMs: 600,
+      timeoutMs: 6000,
+      onLog,
+    });
+    const configuration = await getConfiguration(info);
+    onLog('Writing combined room, beacon code, signing key, tenant HMAC key, and epoch_sec…');
+    const result = await sendSerialJson(port, buildCombinedConfigureCommand(configuration), {
+      retryIntervalMs: 600,
+      timeoutMs: 8000,
+      onLog,
+    });
+    return verifySerialConfigResponse(result);
   } finally {
     if (port.readable || port.writable) await port.close();
   }
@@ -264,20 +313,25 @@ export async function flashAndConfigureEsp32({
     await openSerialPort(port);
     onLog('Waiting 2s for ESP32 LittleFS and BLE startup…');
     await delay(2000);
-    onLog('Firmware flashed. Applying the room, mode, and tenant HMAC configuration…');
-    const result = await sendSerialJson(port, {
-      cmd: 'SET_CONFIG',
-      room_id: configuration.room_id,
-      secret: configuration.secret,
-      previous_secret: configuration.previous_secret || '',
-      mode: configuration.mode,
-    }, {
+    let resolvedConfiguration = configuration;
+    if (typeof configuration === 'function') {
+      onLog('Reading hardware MAC address from flashed ESP32…');
+      const info = await sendSerialJson(port, { cmd: 'GET_INFO' }, {
+        retryIntervalMs: 600,
+        timeoutMs: 6000,
+        onLog,
+      });
+      resolvedConfiguration = await configuration(info);
+    }
+    onLog('Firmware flashed. Applying combined room, beacon credentials, tenant HMAC key, and clock sync…');
+    const result = await sendSerialJson(port, buildCombinedConfigureCommand(resolvedConfiguration), {
       retryIntervalMs: 600,
-      timeoutMs: 6000,
+      timeoutMs: 8000,
       onLog,
     });
+    verifySerialConfigResponse(result);
     onProgress(100);
-    onLog(`Provisioned ${result.room_id} (${result.mode}), firmware ${result.firmware_version}.`);
+    onLog(`Provisioned ${result.room_id} (${result.mode}), beacon code ${result.beacon_code || 'pending'}, firmware ${result.firmware_version}.`);
     return result;
   } finally {
     try {

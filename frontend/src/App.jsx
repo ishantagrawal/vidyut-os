@@ -66,6 +66,29 @@ function profileDraftFromUser(user) {
 const DEFAULT_CAMPUS_DOMAIN = 'svnitcampus.in';
 const TENANT_DOMAIN_STORAGE_KEY = 'vidyut_tenant_domain';
 const TENANT_CACHE_STORAGE_KEY = 'vidyut_verified_tenant_config_v1';
+const BOOTSTRAP_CACHE_STORAGE_KEY = 'vidyut_verified_bootstrap_v1';
+
+function readStoredBootstrapCache() {
+  try {
+    const raw = localStorage.getItem(BOOTSTRAP_CACHE_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredBootstrapCache(payload) {
+  try {
+    if (payload) {
+      localStorage.setItem(BOOTSTRAP_CACHE_STORAGE_KEY, JSON.stringify({
+        ...payload,
+        cachedAt: Date.now(),
+      }));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function readStoredTenantCache() {
   try {
@@ -167,7 +190,13 @@ function AuthenticatedApp() {
     return failure && !failure.suppressed ? failure : null;
   });
   const [routeSwitching, setRouteSwitching] = useState(false);
-  const [facultyBleSelection, setFacultyBleSelection] = useState({ courseCode: '', section: '' });
+  const [facultyBleSelection, setFacultyBleSelection] = useState({
+    courseCode: '',
+    section: '',
+    courses: [],
+    sections: [],
+    liveSessions: [],
+  });
   const [routeRetrying, setRouteRetrying] = useState(false);
   const overlayBackHandlerRef = React.useRef(() => false);
   overlayBackHandlerRef.current = () => {
@@ -467,6 +496,7 @@ function AuthenticatedApp() {
       setStaffPassword('');
       setProfileDraft(profileDraftFromUser(signedInUser));
       setLoginProgress(100);
+      writeStoredBootstrapCache({ user: signedInUser, tenant: tenant || null });
       setUser(signedInUser);
     } catch (error) {
       setLoginProgress(0);
@@ -561,11 +591,15 @@ function AuthenticatedApp() {
       const credentialStore = localStorage.getItem('vidyut_session_token') ? localStorage : sessionStorage;
       const credential = credentialStore.getItem('vidyut_session_token');
       const cachedUser = credentialStore.getItem('vidyut_user');
-      if (credential && cachedUser) {
+      const cachedBootstrap = readStoredBootstrapCache();
+      if (credential && (cachedUser || cachedBootstrap?.user)) {
         try {
-          const parsed = JSON.parse(cachedUser);
+          const parsed = cachedUser ? JSON.parse(cachedUser) : cachedBootstrap.user;
           setProfileDraft(profileDraftFromUser(parsed));
           setUser(parsed);
+          if (!tenant && cachedBootstrap?.tenant) {
+            setTenant(cachedBootstrap.tenant);
+          }
         } catch {
           credentialStore.removeItem('vidyut_user');
         }
@@ -577,6 +611,7 @@ function AuthenticatedApp() {
             credentialStore.setItem('vidyut_session_token', credential);
             localStorage.removeItem('vidyut_google_credential');
             credentialStore.setItem('vidyut_user', JSON.stringify(data.user));
+            writeStoredBootstrapCache({ user: data.user, tenant: data.tenant || tenant || null });
             setProfileDraft(profileDraftFromUser(data.user));
             setUser(data.user);
           })
@@ -1182,6 +1217,9 @@ function AuthenticatedApp() {
                   apiUrl={API_URL}
                   suggestedCourseCode={facultyBleSelection.courseCode}
                   suggestedSection={facultyBleSelection.section}
+                  suggestedCourses={facultyBleSelection.courses}
+                  suggestedSections={facultyBleSelection.sections}
+                  liveSessions={facultyBleSelection.liveSessions}
                 />
               )}
               {user.role === 'BeaconManager' && (modules.class_attendance === true || modules.hostel_attendance === true) && <AttendanceOnlyPortals user={user} apiUrl={API_URL} modules={modules} />}

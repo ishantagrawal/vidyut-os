@@ -229,7 +229,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
           const timeoutId = window.setTimeout(() => {
             timedOut = true;
             reqController.abort();
-          }, 75000);
+          }, 15000);
           try {
             const response = await apiFetch(`${apiUrl}/api/attendance-v2${path}`, {
               signal: reqController.signal,
@@ -470,7 +470,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
     const timeoutId = window.setTimeout(() => {
       timedOut = true;
       controller.abort();
-    }, 75000);
+    }, 15000);
     apiFetch(`${apiUrl}/api/profile/requests`, {
       signal: controller.signal,
       suppressNetworkErrorBanner: profileRetry === 0 || hasProfileCache || isOffline,

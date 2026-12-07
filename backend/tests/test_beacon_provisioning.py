@@ -259,4 +259,130 @@ def test_register_classroom_hardware_auto_upserts_attendance_v2_beacon(provision
         request,
     )
     assert second["classroom_beacon_id"] == "BCN-HW-AABBCCDDEE01"
+    assert second["beacon_code"] == result["beacon_code"]
+    assert len(second["beacon_code"]) >= 6
+    assert second["signing_secret"] == result["signing_secret"]
+    assert len(second["tenant_hmac_key"]) >= 32
+    assert isinstance(second["epoch_sec"], int) and second["epoch_sec"] > 1_700_000_000
+
+
+def test_start_session_is_idempotent_within_ten_minutes(provisioning_db):
+    conn = main.get_conn()
+    try:
+        for ddl in attendance_v2.TABLES.values():
+            conn.executescript(ddl)
+        for idx in attendance_v2.INDEXES:
+            conn.executescript(idx)
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id TEXT NOT NULL,
+                college_id TEXT NOT NULL,
+                full_name TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT '',
+                email TEXT NOT NULL DEFAULT '',
+                password_hash TEXT NOT NULL DEFAULT '',
+                department TEXT NOT NULL DEFAULT '',
+                year TEXT NOT NULL DEFAULT '',
+                division TEXT NOT NULL DEFAULT '',
+                hostel_block TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'ACTIVE',
+                PRIMARY KEY (college_id, user_id)
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO users
+            (user_id, college_id, full_name, role, email, password_hash, department, year, division)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("FAC1", "TEST-COLLEGE", "Prof. Sharma", "Faculty", "fac1@test.edu", "hash", "CSE", "TY", "A"),
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO users
+            (user_id, college_id, full_name, role, email, password_hash, department, year, division)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("STU1", "TEST-COLLEGE", "Aarav Student", "Student", "stu1@test.edu", "hash", "CSE", "TY", "A"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    request = admin_request("Dean")
+    request.scope["app"] = main.app
+    request.state.user = {"user_id": "DEAN1", "role": "Dean"}
+    request.state.college_id = "TEST"
+    request.state.tenant = {"modules": {"class_attendance": True}}
+
+    hw = main.register_beacon_hardware(
+        main.BeaconHardwareRegistrationReq(
+            room_id="Room-101",
+            mac_address="AA:BB:CC:DD:EE:02",
+            node_mode="classroom",
+            firmware_version="1.2.0",
+            event="provisioned",
+        ),
+        request,
+    )
+
+    faculty_req = admin_request("Faculty")
+    faculty_req.scope["app"] = main.app
+    faculty_req.state.user = {"user_id": "FAC1", "role": "Faculty", "name": "Prof. Sharma", "department": "CSE"}
+    faculty_req.state.college_id = "TEST"
+    faculty_req.state.tenant = {"modules": {"class_attendance": True}}
+
+    original_app_state = getattr(faculty_req.app.state, "attendance_v2_backend", None)
+    faculty_req.app.state.attendance_v2_backend = {
+        "ACTIVE_COLLEGE_ID": main.ACTIVE_COLLEGE_ID,
+        "get_conn": main.get_conn,
+        "db_exec": main.db_exec,
+    }
+    try:
+        course = attendance_v2.create_course(
+            attendance_v2.CourseInput(
+                code="CS301",
+                title="Operating Systems",
+                default_beacon_id=hw["classroom_beacon_id"],
+            ),
+            faculty_req,
+        )
+        first = attendance_v2.start_session(
+            attendance_v2.SessionInput(
+                scope="CLASS",
+                beacon_id=hw["classroom_beacon_id"],
+                course_id=course["id"],
+                department="CSE",
+                year="TY",
+                division="A",
+            ),
+            faculty_req,
+        )
+        second = attendance_v2.start_session(
+            attendance_v2.SessionInput(
+                scope="CLASS",
+                beacon_id=hw["classroom_beacon_id"],
+                course_id=course["id"],
+                department="CSE",
+                year="TY",
+                division="A",
+            ),
+            faculty_req,
+        )
+    finally:
+        faculty_req.app.state.attendance_v2_backend = original_app_state
+
+    assert first["id"] == second["id"]
+    conn = main.get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT id FROM attendance_v2_sessions WHERE college_id = ? AND course_id = ? AND status = 'OPEN'",
+            ("TEST-COLLEGE", course["id"]),
+        ).fetchall()
+    finally:
+        conn.close()
+    assert len(rows) == 1
+
 

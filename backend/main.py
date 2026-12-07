@@ -625,6 +625,7 @@ def get_conn():
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
     conn.execute("PRAGMA cache_size=-64000;")
     return conn
 
@@ -3118,6 +3119,8 @@ def root():
 @app.get("/api/health")
 def health_check():
     return {
+        "ok": True,
+        "ts": int(time.time()),
         "status": "ok",
         "app": "svnitcampus",
         "database_mode": "Cloud PostgreSQL (Pooled)" if USE_POSTGRES else "Local SQLite (WAL)",
@@ -4793,13 +4796,7 @@ def create_dean_staff_account(req: DeanStaffCreateReq, request: Request):
         conn.close()
 
 
-@app.post("/api/dean/staff/csv")
-async def import_dean_staff_accounts(request: Request, file: UploadFile = File(...)):
-    if request.state.user.get("role") != "Dean":
-        raise HTTPException(status_code=403, detail="Dean access is required.")
-    raw = await file.read(2_000_001)
-    if len(raw) > 2_000_000:
-        raise HTTPException(status_code=413, detail="Staff CSV must be no larger than 2 MB.")
+def _import_dean_staff_accounts_sync(raw: bytes, actor_user_id: str) -> dict:
     try:
         rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
     except (UnicodeDecodeError, csv.Error) as error:
@@ -4817,7 +4814,7 @@ async def import_dean_staff_accounts(request: Request, file: UploadFile = File(.
         for row_number, raw_row in enumerate(rows, start=2):
             values = {str(key or "").strip().lower(): str(value or "").strip() for key, value in raw_row.items()}
             try:
-                created.append(_create_dean_staff_account(conn, values, request.state.user["user_id"]))
+                created.append(_create_dean_staff_account(conn, values, actor_user_id))
             except HTTPException as error:
                 raise HTTPException(
                     status_code=error.status_code,
@@ -4833,6 +4830,16 @@ async def import_dean_staff_accounts(request: Request, file: UploadFile = File(.
         raise HTTPException(status_code=409, detail="A staff username is already in use; no CSV rows were imported.") from error
     finally:
         conn.close()
+
+
+@app.post("/api/dean/staff/csv")
+async def import_dean_staff_accounts(request: Request, file: UploadFile = File(...)):
+    if request.state.user.get("role") != "Dean":
+        raise HTTPException(status_code=403, detail="Dean access is required.")
+    raw = await file.read(2_000_001)
+    if len(raw) > 2_000_000:
+        raise HTTPException(status_code=413, detail="Staff CSV must be no larger than 2 MB.")
+    return await asyncio.to_thread(_import_dean_staff_accounts_sync, raw, request.state.user["user_id"])
 
 
 def _create_or_update_student_account(
@@ -4928,6 +4935,7 @@ def _create_or_update_student_account(
     if link_v2:
         _link_attendance_v2_student(conn, user_id)
     invalidate_user_cache(user_id)
+    _HOT_READ_CACHE.invalidate_prefix(("v2_class_groups", college_id))
     result = {
         "user_id": user_id,
         "full_name": full_name,
@@ -5152,14 +5160,7 @@ def create_onboarding_student(req: StudentAccountCreateReq, request: Request):
         conn.close()
 
 
-@app.post("/api/onboarding/students/csv")
-@app.post("/api/dean/students/csv")
-async def import_onboarding_students(request: Request, file: UploadFile = File(...)):
-    if request.state.user.get("role") not in {"StudentOnboarding", "Dean"}:
-        raise HTTPException(status_code=403, detail="Student Onboarding Staff or Dean access is required.")
-    raw = await file.read(2_000_001)
-    if len(raw) > 2_000_000:
-        raise HTTPException(status_code=413, detail="Student CSV must be no larger than 2 MB.")
+def _import_onboarding_students_sync(raw: bytes, college_id: str) -> dict:
     try:
         rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
     except (UnicodeDecodeError, csv.Error) as error:
@@ -5170,7 +5171,6 @@ async def import_onboarding_students(request: Request, file: UploadFile = File(.
             status_code=400,
             detail="CSV must contain roll_no,name,department and no more than 1,000 student rows.",
         )
-    college_id = ACTIVE_COLLEGE_ID.get()
     conn = get_conn()
     accounts = []
     try:
@@ -5211,6 +5211,7 @@ async def import_onboarding_students(request: Request, file: UploadFile = File(.
             for acc in accounts:
                 _link_attendance_v2_student(conn, acc["user_id"])
         conn.commit()
+        _HOT_READ_CACHE.invalidate_prefix(("v2_class_groups", college_id))
         return {"success": True, "accounts": accounts}
     except HTTPException:
         conn.rollback()
@@ -5220,6 +5221,18 @@ async def import_onboarding_students(request: Request, file: UploadFile = File(.
         raise HTTPException(status_code=409, detail="A roll number is already in use; no CSV rows were imported.") from error
     finally:
         conn.close()
+
+
+@app.post("/api/onboarding/students/csv")
+@app.post("/api/dean/students/csv")
+async def import_onboarding_students(request: Request, file: UploadFile = File(...)):
+    if request.state.user.get("role") not in {"StudentOnboarding", "Dean"}:
+        raise HTTPException(status_code=403, detail="Student Onboarding Staff or Dean access is required.")
+    raw = await file.read(2_000_001)
+    if len(raw) > 2_000_000:
+        raise HTTPException(status_code=413, detail="Student CSV must be no larger than 2 MB.")
+    college_id = ACTIVE_COLLEGE_ID.get()
+    return await asyncio.to_thread(_import_onboarding_students_sync, raw, college_id)
 
 
 @app.put("/api/onboarding/students/{user_id}/password")
@@ -10333,12 +10346,33 @@ def get_beacon_provisioning_bundle(request: Request):
             """,
             (college_id,),
         ).fetchall()
+        beacon_meta_by_room = {}
+        if _attendance_v2_beacons_table_exists(conn):
+            for b_row in db_exec(
+                conn,
+                "SELECT id, name, beacon_code FROM attendance_v2_beacons WHERE college_id = ? AND scope = 'CLASS'",
+                (college_id,),
+            ).fetchall():
+                room_key = str(b_row["name"] or "").strip().lower()
+                if room_key:
+                    beacon_meta_by_room[room_key] = {
+                        "classroom_beacon_id": str(b_row["id"] or ""),
+                        "beacon_code": str(b_row["beacon_code"] or ""),
+                    }
+        inventory_items = []
+        for row in inventory:
+            item = dict(row)
+            meta = beacon_meta_by_room.get(str(item.get("room_id") or "").strip().lower(), {})
+            item["beacon_code"] = meta.get("beacon_code", "")
+            item["classroom_beacon_id"] = meta.get("classroom_beacon_id", "")
+            inventory_items.append(item)
         return {
             "college_id": college_id,
             "hmac_secret": active_secret,
             "previous_hmac_secret": previous_secret,
+            "epoch_sec": int(time.time()),
             "firmware": _classroom_firmware_metadata(request),
-            "inventory": [dict(row) for row in inventory],
+            "inventory": inventory_items,
         }
     finally:
         conn.close()
@@ -10358,7 +10392,7 @@ def _attendance_v2_beacons_table_exists(conn) -> bool:
     return bool(row)
 
 
-def _new_classroom_beacon_credentials(conn, college_id: str) -> tuple[str, str]:
+def _new_classroom_beacon_credentials(conn, college_id: str) -> tuple[str, str, str]:
     while True:
         beacon_code = secrets.token_hex(4).upper()
         exists = db_fetchone(
@@ -10370,7 +10404,7 @@ def _new_classroom_beacon_credentials(conn, college_id: str) -> tuple[str, str]:
             break
     secret_hex = secrets.token_hex(32)
     encrypted = _beacon_signing_cipher().encrypt(secret_hex.encode("ascii")).decode("ascii")
-    return beacon_code, encrypted
+    return beacon_code, encrypted, secret_hex
 
 
 def _sync_provisioned_classroom_beacon(
@@ -10382,9 +10416,9 @@ def _sync_provisioned_classroom_beacon(
     mac_address: str,
     actor_user_id: str,
     now: str,
-) -> Optional[str]:
+) -> tuple[Optional[str], str, str]:
     if not _attendance_v2_beacons_table_exists(conn):
-        return None
+        return None, "", ""
     mac_slug = re.sub(r"[^A-Z0-9]", "", mac_address.upper())[:16] or "NODE"
     hw_beacon_id = f"BCN-HW-{mac_slug}"
     existing = db_fetchone(
@@ -10410,8 +10444,14 @@ def _sync_provisioned_classroom_beacon(
         beacon_id = str(existing["id"])
         beacon_code = str(existing["beacon_code"] or "").strip()
         signing_secret_enc = str(existing["signing_secret_enc"] or "").strip()
-        if not beacon_code or not signing_secret_enc:
-            beacon_code, signing_secret_enc = _new_classroom_beacon_credentials(conn, college_id)
+        signing_secret = ""
+        if beacon_code and signing_secret_enc:
+            try:
+                signing_secret = _beacon_signing_cipher().decrypt(signing_secret_enc.encode("ascii")).decode("ascii")
+            except (InvalidToken, UnicodeDecodeError):
+                signing_secret = ""
+        if not beacon_code or not signing_secret_enc or not signing_secret:
+            beacon_code, signing_secret_enc, signing_secret = _new_classroom_beacon_credentials(conn, college_id)
         db_exec(
             conn,
             """
@@ -10421,9 +10461,9 @@ def _sync_provisioned_classroom_beacon(
             """,
             (room_id, beacon_code, signing_secret_enc, college_id, beacon_id),
         )
-        return beacon_id
+        return beacon_id, beacon_code, signing_secret
 
-    beacon_code, signing_secret_enc = _new_classroom_beacon_credentials(conn, college_id)
+    beacon_code, signing_secret_enc, signing_secret = _new_classroom_beacon_credentials(conn, college_id)
     db_exec(
         conn,
         """
@@ -10445,7 +10485,7 @@ def _sync_provisioned_classroom_beacon(
             now,
         ),
     )
-    return hw_beacon_id
+    return hw_beacon_id, beacon_code, signing_secret
 
 
 @app.post("/api/admin/beacons/register-hardware")
@@ -10471,6 +10511,7 @@ def register_beacon_hardware(body: BeaconHardwareRegistrationReq, request: Reque
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     conn = get_conn()
     try:
+        active_secret, previous_secret = _get_or_create_classroom_beacon_secrets(conn, college_id)
         existing = db_fetchone(
             conn,
             """
@@ -10523,9 +10564,11 @@ def register_beacon_hardware(body: BeaconHardwareRegistrationReq, request: Reque
                 ),
             )
         classroom_beacon_id = None
+        beacon_code = ""
+        signing_secret = ""
         if node_mode == "classroom" and event in {"provisioned", "registered"}:
             tenant_id = str(getattr(request.state, "college_id", None) or college_id).upper()
-            classroom_beacon_id = _sync_provisioned_classroom_beacon(
+            classroom_beacon_id, beacon_code, signing_secret = _sync_provisioned_classroom_beacon(
                 conn,
                 college_id=college_id,
                 tenant_id=tenant_id,
@@ -10543,6 +10586,9 @@ def register_beacon_hardware(body: BeaconHardwareRegistrationReq, request: Reque
             details=f"{node_mode}:{room_id}:{firmware_version}",
         )
         conn.commit()
+        _HOT_READ_CACHE.invalidate_prefix(("v2_beacons", college_id))
+        _HOT_READ_CACHE.invalidate_prefix(("esp32_beacon", college_id))
+        _HOT_READ_CACHE.invalidate_prefix(("esp32_session", college_id))
         return {
             "success": True,
             "mac_address": mac_address,
@@ -10550,6 +10596,11 @@ def register_beacon_hardware(body: BeaconHardwareRegistrationReq, request: Reque
             "node_mode": node_mode,
             "firmware_version": firmware_version,
             "classroom_beacon_id": classroom_beacon_id,
+            "beacon_code": beacon_code,
+            "signing_secret": signing_secret,
+            "tenant_hmac_key": active_secret,
+            "previous_tenant_hmac_key": previous_secret,
+            "epoch_sec": int(time.time()),
             "last_provisioned_at": now if event == "provisioned" else (
                 previous_provisioned
             ),

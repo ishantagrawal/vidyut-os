@@ -71,7 +71,12 @@ function installApiMock(page, role = 'Student', startLive = false, deviceResetTe
       const body = init.body ? JSON.parse(init.body) : {};
       let data = { success: true };
 
-      if (url.pathname === '/api/tenant') {
+      if (url.pathname === '/api/health') {
+        if (window.__forceHealthFailure) {
+          throw new Error('Network offline');
+        }
+        data = { ok: true, status: 'ok', ts: Math.floor(Date.now() / 1000) };
+      } else if (url.pathname === '/api/tenant') {
         data = {
           college_name: 'Test College',
           college_id: 'TEST',
@@ -150,7 +155,16 @@ function installApiMock(page, role = 'Student', startLive = false, deviceResetTe
         };
       } else if (url.pathname === '/api/admin/beacons/register-hardware' && method === 'POST') {
         window.__registeredHardware.push(body);
-        data = { success: true, ...body };
+        data = {
+          success: true,
+          classroom_beacon_id: 'BCN-HW-ROOM101',
+          beacon_code: 'VDY4K9',
+          signing_secret: 'sec-room101',
+          tenant_hmac_key: 'test-tenant-hmac-secret-with-at-least-32-characters',
+          previous_tenant_hmac_key: '',
+          epoch_sec: 1735689600,
+          ...body
+        };
       } else if (url.pathname === '/api/attendance-v2/device/status') {
         window.__deviceStatusReads += 1;
         data = deviceStatus;
@@ -241,6 +255,7 @@ test('Student login, password request, and attendance return navigation work on 
 });
 
 test('A staff-reset device lock reopens the same active enrollment prompt', async ({ page }) => {
+  test.setTimeout(45000);
   await installApiMock(page, 'Student', false, true);
   await page.goto('/app');
   await page.getByLabel('Roll number / username').fill('22CE047');
@@ -252,7 +267,7 @@ test('A staff-reset device lock reopens the same active enrollment prompt', asyn
 
   let reads = await page.evaluate(() => window.__deviceStatusReads);
   await page.evaluate(() => window.__setDeviceStatus({ device_locked: true }));
-  await expect.poll(() => page.evaluate(() => window.__deviceStatusReads), { timeout: 8000 })
+  await expect.poll(() => page.evaluate(() => window.__deviceStatusReads), { timeout: 17000 })
     .toBeGreaterThan(reads);
 
   reads = await page.evaluate(() => window.__deviceStatusReads);
@@ -261,7 +276,7 @@ test('A staff-reset device lock reopens the same active enrollment prompt', asyn
     enrollment_campaign_id: 'CAMPAIGN-1',
     enrollment_window_expires_at: '2030-01-01T12:00:00+00:00'
   }));
-  await expect.poll(() => page.evaluate(() => window.__deviceStatusReads), { timeout: 8000 })
+  await expect.poll(() => page.evaluate(() => window.__deviceStatusReads), { timeout: 17000 })
     .toBeGreaterThan(reads);
   await expect(page.getByRole('button', { name: 'Close enrollment' })).toBeVisible();
 });
@@ -348,7 +363,7 @@ test('Faculty page auto-populates editable Course code & Section and retains sca
   await page.setViewportSize({ width: 390, height: 844 });
   await signIn(page, 'Faculty');
   const courseInput = page.getByLabel('Course code');
-  const sectionInput = page.getByRole('textbox', { name: 'Section' });
+  const sectionInput = page.getByRole('combobox', { name: 'Section' });
   await expect(courseInput).toHaveValue('Civil');
   await expect(sectionInput).toHaveValue('A');
 
@@ -707,7 +722,12 @@ test('Multi-route API failover caches working worker route and shows Switch Rout
       }
 
       if (url.hostname === 'edge-api.svnitcampus.in') {
-        if (url.pathname === '/api/tenant') {
+        if (url.pathname === '/api/health') {
+        if (window.__forceHealthFailure) {
+          throw new Error('Network offline');
+        }
+        data = { ok: true, status: 'ok', ts: Math.floor(Date.now() / 1000) };
+      } else if (url.pathname === '/api/tenant') {
           return json({
             college_name: 'Worker Fallback College',
             college_id: 'TEST',
@@ -976,7 +996,12 @@ test('Failed edge-api.svnitcampus.in silently fails over and NetworkErrorBanner 
         throw new TypeError('DNS resolution failed');
       }
       if (url.hostname === 'direct-api.svnitcampus.in') {
-        if (url.pathname === '/api/tenant') {
+        if (url.pathname === '/api/health') {
+        if (window.__forceHealthFailure) {
+          throw new Error('Network offline');
+        }
+        data = { ok: true, status: 'ok', ts: Math.floor(Date.now() / 1000) };
+      } else if (url.pathname === '/api/tenant') {
           return json({
             college_name: 'Direct Backup Campus',
             college_id: 'TEST',
@@ -1091,7 +1116,12 @@ test('502/503 HTML error pages never trigger Campus Wi-Fi sign-in required and b
       if (!url.pathname.startsWith('/api/')) {
         return json({});
       }
-      if (url.pathname === '/api/tenant') {
+      if (url.pathname === '/api/health') {
+        if (window.__forceHealthFailure) {
+          throw new Error('Network offline');
+        }
+        data = { ok: true, status: 'ok', ts: Math.floor(Date.now() / 1000) };
+      } else if (url.pathname === '/api/tenant') {
         return json({
           college_name: 'Test College',
           college_id: 'TEST',
@@ -1196,3 +1226,162 @@ test('502/503 HTML error pages never trigger Campus Wi-Fi sign-in required and b
   await expect(detailsToggle).toHaveAttribute('aria-expanded', 'false');
   await expect(banner.locator('.v-net-banner__details')).toHaveCount(0);
 });
+
+test('Beacon Manager uses a single unified USB provisioning workflow and displays beacon_code', async ({ page }) => {
+  await signIn(page, 'BeaconManager');
+  await expect(page.getByRole('button', { name: 'Provision ESP32 via USB' })).toHaveCount(1);
+
+  await page.evaluate(() => {
+    window.__serialCommands = [];
+    const encoder = new TextEncoder();
+    let pendingResponses = [];
+    const port = {
+      open: async () => {},
+      close: async () => {},
+      readable: {
+        getReader: () => ({
+          read: async () => {
+            while (pendingResponses.length === 0) {
+              await new Promise((r) => setTimeout(r, 15));
+            }
+            return { value: encoder.encode(`${pendingResponses.shift()}\n`), done: false };
+          },
+          releaseLock: () => {},
+          cancel: async () => {}
+        })
+      },
+      writable: {
+        getWriter: () => ({
+          write: async (bytes) => {
+            const text = new TextDecoder().decode(bytes).trim();
+            for (const line of text.split('\n')) {
+              const trimmed = line.trim();
+              if (!trimmed) continue;
+              const parsed = JSON.parse(trimmed);
+              if (parsed.cmd === 'GET_INFO') {
+                pendingResponses.push(JSON.stringify({
+                  status: 'OK',
+                  ok: true,
+                  mac_address: 'AA:BB:CC:DD:EE:01',
+                  room_id: 'UNASSIGNED',
+                  mode: 'classroom',
+                  firmware_version: '1.2.0'
+                }));
+              } else {
+                window.__serialCommands.push(parsed);
+                pendingResponses.push(JSON.stringify({
+                  ok: true,
+                  status: 'OK',
+                  room_id: parsed.room_id,
+                  beacon_code: parsed.beacon_code,
+                  mode: parsed.mode || 'classroom'
+                }));
+              }
+            }
+          },
+          releaseLock: () => {}
+        })
+      }
+    };
+    Object.defineProperty(navigator, 'serial', {
+      configurable: true,
+      value: { requestPort: async () => port }
+    });
+  });
+
+  await page.getByLabel('Room / Wing ID').fill('Room-101');
+  await page.getByRole('button', { name: 'Provision ESP32 via USB' }).click();
+  await expect(page.getByText(/Room-101 provisioned over USB/i)).toBeVisible();
+  await expect(page.locator('small', { hasText: 'VDY4K9' })).toBeVisible();
+
+  const commands = await page.evaluate(() => window.__serialCommands);
+  expect(commands).toHaveLength(1);
+  expect(commands[0]).toMatchObject({
+    cmd: 'configure',
+    room_id: 'Room-101',
+    beacon_code: 'VDY4K9',
+    signing_secret: 'sec-room101',
+    epoch_sec: 1735689600
+  });
+});
+
+test('Faculty unified flow shows Online Mode pill, datalist options, and falls back to Offline BLE cleanly', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await signIn(page, 'Faculty');
+  await expect(page.getByText('Online Mode').first()).toBeVisible();
+
+  const courseInput = page.getByLabel('Course code');
+  const sectionInput = page.getByRole('combobox', { name: 'Section' });
+  await expect(courseInput).toHaveAttribute('list', /.+/);
+  await expect(sectionInput).toHaveAttribute('list', /.+/);
+
+  const sectionListId = await sectionInput.getAttribute('list');
+  const sectionOptions = await page.locator(`datalist#${sectionListId} option`).allTextContents();
+  expect(sectionOptions).toEqual(expect.arrayContaining(['A', 'B', 'C', 'D']));
+
+  await page.getByRole('button', { name: 'Scan classroom beacons' }).click();
+  await courseInput.fill('CE101');
+  await sectionInput.fill('A');
+
+  await page.locator('form').getByLabel(/Force Offline BLE Mode/i).check();
+  await expect(page.getByText(/Offline BLE Mode/).first()).toBeVisible();
+  await page.getByRole('button', { name: 'Start attendance', exact: true }).click();
+  await expect(page.getByText(/LHC-101/).first()).toBeVisible();
+  await expect(courseInput).toHaveValue('CE101');
+  await expect(sectionInput).toHaveValue('A');
+});
+
+test('Student unified BLE check-in shows both matching Online Live sessions and Offline beacon receipt', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.addInitScript(() => {
+    localStorage.setItem('vidyut_classroom_ble_simulator_v1', JSON.stringify({
+      beacon: {
+        deviceAddress: 'SIMULATOR:CLASSROOM-01',
+        room_id: 'LHC-101',
+        beacon_code: '0x564F',
+        state: 'ACTIVE',
+        sessionId: '0123456789abcdef',
+        rollingNonce: 'a1b2c3d4',
+        checkedInCount: 2
+      },
+      records: []
+    }));
+  });
+  await installApiMock(page, 'Student', { startLive: true });
+  await page.addInitScript(() => {
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const requestUrl = typeof input === 'string' ? input : input.url;
+      const url = new URL(requestUrl, window.location.href);
+      if (url.pathname === '/api/attendance-v2/student/open-sessions') {
+        return new Response(JSON.stringify([{
+          id: 'SES-LIVE-LHC101',
+          scope: 'CLASS',
+          status: 'OPEN',
+          course_id: 'COURSE-1',
+          course_code: 'CE101',
+          course_title: 'Civil Systems',
+          beacon_id: 'B-CLASS',
+          beacon_name: 'LHC-101',
+          beacon_code: '0x564F',
+          faculty_name: 'Test Faculty',
+          division: 'A',
+          already_marked: false
+        }]), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return origFetch(input, init);
+    };
+  });
+
+  await page.goto('/app');
+  await page.getByLabel('Roll number / username').fill('22CE047');
+  await page.getByLabel('Password', { exact: true }).fill('test-password');
+  await page.getByRole('button', { name: 'Sign in securely' }).click();
+  await expect(page.getByRole('button', { name: 'Home', exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Classroom Check-In (BLE)' }).click();
+  await expect(page.getByRole('button', { name: /Check In Online/i })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Mark classroom attendance' })).toBeVisible();
+  await expect(page.getByText('No active classroom beacon is in range')).toHaveCount(0);
+});
+

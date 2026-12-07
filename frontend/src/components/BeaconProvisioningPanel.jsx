@@ -5,9 +5,18 @@ import {
   fetchFirmwareImages,
   firmwareImagesFromFiles,
   flashAndConfigureEsp32,
+  provisionEsp32OverUsb,
   quickManageEsp32,
 } from '../utils/espFlasher.js';
-import { mergeRetainedBeacons, scanAdminBeacons, sendAdminBeaconCommand } from '../utils/classroomBle.js';
+import {
+  formatBeaconRssi,
+  hasBluetoothPairSupport,
+  hasLiveBleScanSupport,
+  mergeRetainedBeacons,
+  pairClassroomBeacon,
+  scanAdminBeacons,
+  sendAdminBeaconCommand,
+} from '../utils/classroomBle.js';
 
 async function responseJson(response) {
   const data = await response.json().catch(() => ({}));
@@ -31,6 +40,7 @@ export default function BeaconProvisioningPanel({ apiUrl, onRegistered }) {
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [pendingRotation, setPendingRotation] = useState(null);
+  const [scanAttempted, setScanAttempted] = useState(false);
 
   const request = useCallback(async (path, options = {}) => {
     const response = await apiFetch(`${apiUrl}${path}`, {
@@ -92,13 +102,14 @@ export default function BeaconProvisioningPanel({ apiUrl, onRegistered }) {
     }
   };
 
-  const registerHardware = async (hardware, event) => {
+  const registerHardware = useCallback(async (hardware, event) => {
     const address = String(hardware?.mac_address || hardware?.deviceAddress || '').trim();
     if (!address) throw new Error('The beacon did not provide a hardware address for inventory registration.');
-    await request('/api/admin/beacons/register-hardware', {
+    const targetRoomId = String(hardware.room_id || roomId.trim()).trim();
+    const registration = await request('/api/admin/beacons/register-hardware', {
       method: 'POST',
       body: JSON.stringify({
-        room_id: hardware.room_id || roomId.trim(),
+        room_id: targetRoomId,
         mac_address: address,
         node_mode: hardware.mode || mode,
         firmware_version: hardware.firmware_version || bundle?.firmware?.version || '',
@@ -107,33 +118,65 @@ export default function BeaconProvisioningPanel({ apiUrl, onRegistered }) {
     });
     await refreshBundle();
     onRegistered?.();
-  };
+    return registration;
+  }, [bundle?.firmware?.version, mode, onRegistered, refreshBundle, request, roomId]);
+
+  const getCombinedProvisionConfig = useCallback(async (hardwareInfo) => {
+    const targetRoomId = roomId.trim();
+    if (!targetRoomId) {
+      throw new Error('Enter a Room / Wing ID before provisioning.');
+    }
+    const address = String(hardwareInfo?.mac_address || usbInfo?.mac_address || '').trim();
+    if (!address) {
+      throw new Error('The connected ESP32 did not report a hardware MAC address.');
+    }
+    const registration = await request('/api/admin/beacons/register-hardware', {
+      method: 'POST',
+      body: JSON.stringify({
+        room_id: targetRoomId,
+        mac_address: address,
+        node_mode: mode,
+        firmware_version: hardwareInfo?.firmware_version || bundle?.firmware?.version || '',
+        event: 'provisioned',
+      }),
+    });
+    return {
+      room_id: targetRoomId,
+      mode,
+      tenant_hmac_key: registration.tenant_hmac_key || bundle?.hmac_secret || '',
+      secret: registration.tenant_hmac_key || bundle?.hmac_secret || '',
+      previous_secret: registration.previous_tenant_hmac_key || bundle?.previous_hmac_secret || '',
+      beacon_code: registration.beacon_code || '',
+      signing_secret: registration.signing_secret || '',
+      epoch_sec: registration.epoch_sec || Math.floor(Date.now() / 1000),
+    };
+  }, [bundle?.firmware?.version, bundle?.hmac_secret, bundle?.previous_hmac_secret, mode, request, roomId, usbInfo?.mac_address]);
 
   const loadUsbInfo = () => runSerial({ cmd: 'GET_INFO' }, 'Beacon information loaded over USB.');
 
-  const applyUsbConfiguration = async () => {
-    if (!bundle?.hmac_secret) {
-      setError('Load the tenant provisioning bundle before configuring a beacon.');
+  const provisionViaUsb = async () => {
+    const targetRoomId = roomId.trim();
+    if (!targetRoomId) {
+      setError('Enter a Room / Wing ID (for example, Room-101) before provisioning.');
       return;
     }
-    const result = await runSerial({
-      cmd: 'SET_CONFIG',
-      room_id: roomId.trim(),
-      secret: bundle.hmac_secret,
-      previous_secret: bundle.previous_hmac_secret || '',
-      mode,
-    }, 'Room, mode, and tenant key were saved to beacon NVS.');
-    if (result) {
-      try {
-        await registerHardware({
-          ...result,
-          mac_address: result.mac_address || usbInfo?.mac_address,
-          room_id: roomId.trim(),
-          mode,
-        }, 'provisioned');
-      } catch (registrationError) {
-        setError(extractErrorMessage(registrationError));
-      }
+    setError('');
+    setMessage('');
+    setTerminal([]);
+    setBusy('serial');
+    try {
+      const result = await provisionEsp32OverUsb({
+        getConfiguration: getCombinedProvisionConfig,
+        onLog: (line) => setTerminal((current) => [...current.slice(-49), line]),
+      });
+      setUsbInfo(result);
+      await refreshBundle();
+      onRegistered?.();
+      setMessage(`${result.room_id || targetRoomId} provisioned over USB · Beacon code ${result.beacon_code || 'ready'}.`);
+    } catch (serialError) {
+      setError(extractErrorMessage(serialError));
+    } finally {
+      setBusy('');
     }
   };
 
@@ -162,18 +205,41 @@ export default function BeaconProvisioningPanel({ apiUrl, onRegistered }) {
     setError('');
     setMessage('');
     setBusy('scan');
+    setScanAttempted(true);
     try {
       const result = await scanAdminBeacons({ durationMs: 5000 });
       const merged = mergeRetainedBeacons(beacons, result.beacons || [], Date.now());
       setBeacons(merged);
       if (merged.length > 0) {
         setMessage((current) => (current === 'No classroom beacons were found. Move closer and scan again.' ? '' : current));
-        setError((current) => (/-127\s*dBm|Beacon signal is too weak|No classroom beacons/i.test(current) ? '' : current));
+        setError((current) => (/Beacon signal is too weak|No classroom beacons/i.test(current) ? '' : current));
       } else {
         setMessage('No classroom beacons were found. Move closer and scan again.');
       }
     } catch (scanError) {
       setError(extractErrorMessage(scanError));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const pairBeacon = async () => {
+    setError('');
+    setMessage('');
+    setBusy('scan');
+    try {
+      const result = await pairClassroomBeacon();
+      const merged = mergeRetainedBeacons(beacons, result.beacons || [], Date.now());
+      setBeacons(merged);
+      if (result.beacons?.[0]?.deviceAddress) {
+        setSelectedBeacon(result.beacons[0].deviceAddress);
+      }
+      if (result.beacons?.[0]?.room_id) {
+        setRoomId((current) => current || result.beacons[0].room_id);
+      }
+      setMessage(`Connected to ${result.beacons?.[0]?.room_id || 'beacon'} via Bluetooth.`);
+    } catch (pairError) {
+      setError(extractErrorMessage(pairError));
     } finally {
       setBusy('');
     }
@@ -232,7 +298,7 @@ export default function BeaconProvisioningPanel({ apiUrl, onRegistered }) {
   };
 
   const flash = async () => {
-    if (!images || !bundle?.hmac_secret || !roomId.trim()) {
+    if (!images || !roomId.trim()) {
       setError('Load firmware images and choose a room before flashing.');
       return;
     }
@@ -244,18 +310,14 @@ export default function BeaconProvisioningPanel({ apiUrl, onRegistered }) {
     try {
       const result = await flashAndConfigureEsp32({
         images,
-        configuration: {
-          room_id: roomId.trim(),
-          secret: bundle.hmac_secret,
-          previous_secret: bundle.previous_hmac_secret || '',
-          mode,
-        },
+        configuration: getCombinedProvisionConfig,
         onProgress: setProgress,
         onLog: (line) => setTerminal((current) => [...current.slice(-49), line]),
       });
       setUsbInfo(result);
-      await registerHardware({ ...result, room_id: roomId.trim(), mode }, 'provisioned');
-      setMessage(`${roomId.trim()} was flashed and provisioned successfully.`);
+      await refreshBundle();
+      onRegistered?.();
+      setMessage(`${result.room_id || roomId.trim()} was flashed and provisioned · Beacon code ${result.beacon_code || 'ready'}.`);
     } catch (flashError) {
       setError(extractErrorMessage(flashError));
       setTerminal((current) => [...current.slice(-49), `ERROR: ${extractErrorMessage(flashError)}`]);
@@ -268,7 +330,7 @@ export default function BeaconProvisioningPanel({ apiUrl, onRegistered }) {
     <section className="av-panel" aria-labelledby="beacon-provisioning-title">
       <h2 id="beacon-provisioning-title">ESP32 Flash &amp; Provisioning</h2>
       <p className="av-subtitle">
-        Assign a room or wing, provision the tenant key, flash firmware, and manage mounted beacons without changing the existing hostel beacon workflow.
+        Single-step USB provisioning assigns the room, generates the beacon code and signing secret, provisions the tenant HMAC key, and syncs the hardware clock.
       </p>
       <p className="av-subtitle">
         USB flashing and live desktop BLE scanning require Chrome or Edge over HTTPS. Safari and Firefox can use Android BLE management; Web Bluetooth may also be unavailable in some browser versions.
@@ -283,7 +345,7 @@ export default function BeaconProvisioningPanel({ apiUrl, onRegistered }) {
             maxLength={12}
             pattern="[A-Za-z0-9._-]{1,12}"
             onChange={(event) => setRoomId(event.target.value)}
-            placeholder="LHC-101"
+            placeholder="Room-101"
           />
         </label>
         <label>
@@ -304,7 +366,7 @@ export default function BeaconProvisioningPanel({ apiUrl, onRegistered }) {
           refreshBundle().then(() => setMessage('Provisioning bundle refreshed.')).catch((loadError) => setError(extractErrorMessage(loadError)));
         }}>Refresh bundle</button>
       </div>
-      <h3>USB flash &amp; quick manage</h3>
+      <h3>Unified USB flash &amp; provision</h3>
       <div className="av-form-grid">
         <label>
           Firmware build images &amp; manifest
@@ -316,8 +378,8 @@ export default function BeaconProvisioningPanel({ apiUrl, onRegistered }) {
         <button type="button" className="av-secondary" disabled={busy !== ''} onClick={loadUsbInfo}>
           {busy === 'serial' ? 'Connecting…' : 'Inspect USB beacon'}
         </button>
-        <button type="button" className="av-secondary" disabled={busy !== '' || !bundle?.hmac_secret} onClick={applyUsbConfiguration}>
-          Apply room &amp; tenant key over USB
+        <button type="button" className="av-primary" disabled={busy !== '' || !roomId.trim()} onClick={provisionViaUsb}>
+          {busy === 'serial' ? 'Provisioning…' : 'Provision ESP32 via USB'}
         </button>
         <button type="button" className="av-secondary" disabled={busy !== ''} onClick={() => runUsbReset(false)}>
           Reset session over USB
@@ -325,7 +387,7 @@ export default function BeaconProvisioningPanel({ apiUrl, onRegistered }) {
         <button type="button" className="av-secondary" disabled={busy !== ''} onClick={() => runUsbReset(true)}>
           Factory reset over USB
         </button>
-        <button type="button" className="av-primary" disabled={busy !== '' || !images || !bundle?.hmac_secret || !roomId.trim()} onClick={flash}>
+        <button type="button" className="av-primary" disabled={busy !== '' || !images || !roomId.trim()} onClick={flash}>
           {busy === 'flash' ? 'Flashing…' : 'Flash firmware & provision'}
         </button>
       </div>
@@ -333,8 +395,13 @@ export default function BeaconProvisioningPanel({ apiUrl, onRegistered }) {
       {usbInfo && (
         <div className="av-list-row" role="status">
           <div>
-            <strong>Connected ESP32</strong>
-            <small>{usbInfo.mac_address || 'MAC unavailable'} · {usbInfo.room_id || 'unassigned'} · {usbInfo.mode || 'unknown mode'} · {usbInfo.state || 'unknown state'}</small>
+            <strong>{usbInfo.room_id || 'Connected ESP32'} · {usbInfo.provisioned ? 'Provisioned' : 'Unprovisioned'}</strong>
+            <small>
+              {usbInfo.mac_address || 'MAC unavailable'}
+              {usbInfo.beacon_code ? ` · Beacon code ${usbInfo.beacon_code}` : ''}
+              {` · ${usbInfo.mode || 'unknown mode'} · ${usbInfo.state || 'unknown state'}`}
+              {usbInfo.time_synced ? ' · Clock synced' : ''}
+            </small>
           </div>
           <span>{usbInfo.checked_in_count ?? 0} check-ins</span>
         </div>
@@ -345,17 +412,24 @@ export default function BeaconProvisioningPanel({ apiUrl, onRegistered }) {
       <div className="av-list-row">
         <div>
           <strong>Nearby classroom beacons</strong>
-          <small>Admin commands are signed by the backend and expire after two minutes. Android enforces -68 dBm; desktop Web Bluetooth hides RSSI, so keep the beacon close.</small>
+          <small>Admin commands are signed by the backend and expire after two minutes. Android enforces -68 dBm when RSSI is available.</small>
         </div>
-        <button type="button" className="av-secondary" disabled={busy !== ''} onClick={scan}>
-          {busy === 'scan' ? 'Scanning…' : 'Scan nearby'}
-        </button>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button type="button" className="av-secondary" disabled={busy !== ''} onClick={scan}>
+            {busy === 'scan' ? 'Scanning…' : 'Scan nearby'}
+          </button>
+          {((scanAttempted && beacons.length === 0) || !hasLiveBleScanSupport()) && hasBluetoothPairSupport() && (
+            <button type="button" className="av-secondary" disabled={busy !== ''} onClick={pairBeacon}>
+              Connect beacon via Bluetooth
+            </button>
+          )}
+        </div>
       </div>
       {beacons.map((beacon) => (
         <label className="av-list-row" key={beacon.deviceAddress}>
           <span>
             <strong>{beacon.room_id}</strong>
-            <small>{beacon.state} · {beacon.rssi} dBm · {beacon.checkedInCount} check-ins · {beacon.deviceAddress}</small>
+            <small>{beacon.state} · {formatBeaconRssi(beacon.rssi)} · {beacon.checkedInCount} check-ins{beacon.beacon_code ? ` · Code ${beacon.beacon_code}` : ''} · {beacon.deviceAddress}</small>
           </span>
           <input
             type="radio"
@@ -384,7 +458,11 @@ export default function BeaconProvisioningPanel({ apiUrl, onRegistered }) {
               <div className="av-list-row" key={`${node.mac_address}-${node.room_id}`}>
                 <div>
                   <strong>{node.room_id} · {node.node_mode}</strong>
-                  <small>{node.mac_address} · firmware {node.firmware_version || 'unknown'} · last reset {node.last_reset_at || 'not recorded'}</small>
+                  <small>
+                    Status: {node.last_provisioned_at || node.beacon_code ? 'Provisioned' : 'Registered'}
+                    {node.beacon_code ? ` · Beacon code ${node.beacon_code}` : ''}
+                    {` · ${node.mac_address} · firmware ${node.firmware_version || 'unknown'} · last reset ${node.last_reset_at || 'not recorded'}`}
+                  </small>
                 </div>
                 {node.last_provisioned_at && <small>Provisioned {node.last_provisioned_at}</small>}
               </div>

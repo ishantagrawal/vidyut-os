@@ -1000,11 +1000,32 @@ def _report_data(conn, backend, session):
     }
 
 
+def _invalidate_v2_read_cache(backend, college_id: str, *groups: str):
+    cache = backend.get("_HOT_READ_CACHE")
+    if not cache:
+        return
+    targets = groups or (
+        "v2_beacons",
+        "v2_courses",
+        "v2_class_groups",
+        "v2_sessions",
+        "v2_student_sessions",
+    )
+    for group in targets:
+        cache.invalidate_prefix((group, college_id))
+
+
+def _v2_cache_conn_tag(backend) -> int:
+    return id(backend.get("get_conn"))
+
+
 def _invalidate_esp32_cache(backend, college_id: str):
     cache = backend.get("_HOT_READ_CACHE")
     if cache:
         cache.invalidate_prefix(("esp32_session", college_id))
         cache.invalidate_prefix(("esp32_beacon", college_id))
+        cache.invalidate_prefix(("v2_sessions", college_id))
+        cache.invalidate_prefix(("v2_student_sessions", college_id))
 
 
 def _sweep_expired_sessions(backend):
@@ -1053,37 +1074,59 @@ async def expire_sessions_worker(backend):
 @router.get("/beacons")
 def list_beacons(request: Request, scope: Optional[str] = None):
     actor = _require_roles(request, "Dean", "Faculty", "Warden", "BeaconManager")
-    db_exec = request.app.state.attendance_v2_backend["db_exec"]
-    conn = request.app.state.attendance_v2_backend["get_conn"]()
+    backend = request.app.state.attendance_v2_backend
+    college_id = backend["ACTIVE_COLLEGE_ID"].get()
+    normalized_scope = _validate_scope(scope) if scope else None
+    if normalized_scope:
+        _require_feature(request, "class_attendance" if normalized_scope == "CLASS" else "hostel_attendance")
+    actor_role = str(actor["role"]).upper()
+    actor_uid = str(actor["user_id"])
+    hostel_key = str(actor.get("hostel_block") or "").lower() if actor_role == "WARDEN" else ""
+    modules = request.state.tenant.get("modules", {})
+    modules_key = (bool(modules.get("class_attendance")), bool(modules.get("hostel_attendance")))
+    cache = backend.get("_HOT_READ_CACHE")
+    cache_key = (
+        "v2_beacons",
+        college_id,
+        _v2_cache_conn_tag(backend),
+        normalized_scope or "ALL",
+        actor_role,
+        "" if actor_role in {"FACULTY", "DEAN", "FOUNDER", "BEACONMANAGER"} else actor_uid,
+        hostel_key,
+        modules_key,
+    )
+    if cache is not None:
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
+    db_exec = backend["db_exec"]
+    conn = backend["get_conn"]()
     try:
-        if scope:
-            _require_feature(request, "class_attendance" if _validate_scope(scope) == "CLASS" else "hostel_attendance")
         query = "SELECT * FROM attendance_v2_beacons WHERE college_id = ?"
-        params = [request.app.state.attendance_v2_backend["ACTIVE_COLLEGE_ID"].get()]
-        if scope:
+        params = [college_id]
+        if normalized_scope:
             query += " AND scope = ?"
-            params.append(_validate_scope(scope))
+            params.append(normalized_scope)
         else:
             enabled_scopes = []
-            if request.state.tenant.get("modules", {}).get("class_attendance"):
+            if modules.get("class_attendance"):
                 enabled_scopes.append("CLASS")
-            if request.state.tenant.get("modules", {}).get("hostel_attendance"):
+            if modules.get("hostel_attendance"):
                 enabled_scopes.append("HOSTEL")
             if not enabled_scopes:
                 return []
             query += " AND scope IN (" + ", ".join("?" for _ in enabled_scopes) + ")"
             params.extend(enabled_scopes)
-        actor_role = str(actor["role"]).upper()
         if actor_role == "FACULTY":
             query += " AND scope = 'CLASS'"
         elif actor_role not in {"DEAN", "FOUNDER", "BEACONMANAGER"}:
             query += " AND (owner_id = ? OR scope = 'HOSTEL')"
-            params.append(actor["user_id"])
-        if str(actor["role"]).upper() == "WARDEN":
+            params.append(actor_uid)
+        if actor_role == "WARDEN":
             query += " AND LOWER(hostel_block) = LOWER(?)"
             params.append(str(actor.get("hostel_block") or ""))
         rows = db_exec(conn, query + " ORDER BY created_at DESC", tuple(params)).fetchall()
-        return [
+        result = [
             {
                 key: value
                 for key, value in dict(row).items()
@@ -1091,6 +1134,9 @@ def list_beacons(request: Request, scope: Optional[str] = None):
             } | {"is_provisioned": bool(row["beacon_code"] and row["signing_secret_enc"])}
             for row in rows
         ]
+        if cache is not None:
+            cache.set(cache_key, result, 20.0)
+        return result
     finally:
         conn.close()
 
@@ -1157,6 +1203,7 @@ def create_beacon(body: BeaconInput, request: Request):
             ),
         )
         conn.commit()
+        _invalidate_v2_read_cache(backend, backend["ACTIVE_COLLEGE_ID"].get(), "v2_beacons")
         row = backend["db_exec"](conn, "SELECT * FROM attendance_v2_beacons WHERE college_id = ? AND id = ?", (backend["ACTIVE_COLLEGE_ID"].get(), beacon_id)).fetchone()
         return _beacon_response(row, provisioning_secret)
     except Exception:
@@ -1196,6 +1243,7 @@ def update_beacon(beacon_id: str, body: BeaconInput, request: Request):
         )
         conn.commit()
         _invalidate_esp32_cache(backend, backend["ACTIVE_COLLEGE_ID"].get())
+        _invalidate_v2_read_cache(backend, backend["ACTIVE_COLLEGE_ID"].get(), "v2_beacons")
         return {"success": True}
     except Exception:
         conn.rollback()
@@ -1221,6 +1269,7 @@ def toggle_beacon(beacon_id: str, request: Request):
         )
         conn.commit()
         _invalidate_esp32_cache(backend, backend["ACTIVE_COLLEGE_ID"].get())
+        _invalidate_v2_read_cache(backend, backend["ACTIVE_COLLEGE_ID"].get(), "v2_beacons")
         return {"success": True, "is_active": bool(active)}
     except Exception:
         conn.rollback()
@@ -1255,6 +1304,7 @@ def provision_beacon(beacon_id: str, request: Request):
         )
         conn.commit()
         _invalidate_esp32_cache(backend, backend["ACTIVE_COLLEGE_ID"].get())
+        _invalidate_v2_read_cache(backend, backend["ACTIVE_COLLEGE_ID"].get(), "v2_beacons")
         return {
             "success": True,
             "beacon_id": beacon_id,
@@ -1294,6 +1344,7 @@ def create_course(body: CourseInput, request: Request):
             ),
         )
         conn.commit()
+        _invalidate_v2_read_cache(backend, backend["ACTIVE_COLLEGE_ID"].get(), "v2_courses")
         return {"id": course_id, "code": body.code.strip().upper(), "title": body.title.strip()}
     except Exception:
         conn.rollback()
@@ -1307,16 +1358,26 @@ def list_courses(request: Request):
     _require_feature(request, "class_attendance")
     actor = _require_roles(request, "Dean", "Faculty")
     backend = request.app.state.attendance_v2_backend
+    college_id = backend["ACTIVE_COLLEGE_ID"].get()
+    cache = backend.get("_HOT_READ_CACHE")
+    cache_key = ("v2_courses", college_id, _v2_cache_conn_tag(backend))
+    if cache is not None:
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
     conn = backend["get_conn"]()
     try:
-        return [
+        result = [
             dict(row)
             for row in backend["db_exec"](
                 conn,
                 "SELECT * FROM attendance_v2_courses WHERE college_id = ? ORDER BY code",
-                (backend["ACTIVE_COLLEGE_ID"].get(),),
+                (college_id,),
             ).fetchall()
         ]
+        if cache is not None:
+            cache.set(cache_key, result, 20.0)
+        return result
     finally:
         conn.close()
 
@@ -1326,6 +1387,13 @@ def attendance_class_groups(request: Request):
     _require_feature(request, "class_attendance")
     _require_roles(request, "Dean", "Faculty")
     backend = request.app.state.attendance_v2_backend
+    college_id = backend["ACTIVE_COLLEGE_ID"].get()
+    cache = backend.get("_HOT_READ_CACHE")
+    cache_key = ("v2_class_groups", college_id, _v2_cache_conn_tag(backend))
+    if cache is not None:
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
     conn = backend["get_conn"]()
     try:
         rows = backend["db_exec"](
@@ -1341,9 +1409,12 @@ def attendance_class_groups(request: Request):
             GROUP BY LOWER(TRIM(department)), LOWER(TRIM(year)), LOWER(TRIM(division))
             ORDER BY LOWER(MIN(TRIM(department))), LOWER(MIN(TRIM(year))), LOWER(MIN(TRIM(division)))
             """,
-            (backend["ACTIVE_COLLEGE_ID"].get(),),
+            (college_id,),
         ).fetchall()
-        return [dict(row) for row in rows]
+        result = [dict(row) for row in rows]
+        if cache is not None:
+            cache.set(cache_key, result, 20.0)
+        return result
     finally:
         conn.close()
 
@@ -1459,6 +1530,7 @@ def add_course_student(course_id: str, body: StudentInput, request: Request):
         _course_for_user(conn, backend, course_id, actor, allow_admin=str(actor["role"]).upper() == "DEAN")
         count = _add_students(conn, backend, course_id, [body.model_dump()], actor)
         conn.commit()
+        _invalidate_v2_read_cache(backend, backend["ACTIVE_COLLEGE_ID"].get(), "v2_student_sessions", "v2_sessions")
         return {"success": True, "added": count}
     except Exception:
         conn.rollback()
@@ -1488,6 +1560,22 @@ def add_course_roll_range(course_id: str, body: RollRangeInput, request: Request
         _course_for_user(conn, backend, course_id, actor, allow_admin=str(actor["role"]).upper() == "DEAN")
         count = _add_students(conn, backend, course_id, students, actor)
         conn.commit()
+        _invalidate_v2_read_cache(backend, backend["ACTIVE_COLLEGE_ID"].get(), "v2_student_sessions", "v2_sessions")
+        return {"success": True, "added": count}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _import_course_roster_sync(backend, course_id: str, students: list, actor: dict, college_id: str) -> dict:
+    conn = backend["get_conn"]()
+    try:
+        _course_for_user(conn, backend, course_id, actor, allow_admin=str(actor["role"]).upper() == "DEAN")
+        count = _add_students(conn, backend, course_id, students, actor)
+        conn.commit()
+        _invalidate_v2_read_cache(backend, college_id, "v2_student_sessions", "v2_sessions")
         return {"success": True, "added": count}
     except Exception:
         conn.rollback()
@@ -1519,17 +1607,8 @@ async def import_course_roster(course_id: str, request: Request, file: UploadFil
         for row in rows
     ]
     backend = request.app.state.attendance_v2_backend
-    conn = backend["get_conn"]()
-    try:
-        _course_for_user(conn, backend, course_id, actor, allow_admin=str(actor["role"]).upper() == "DEAN")
-        count = _add_students(conn, backend, course_id, students, actor)
-        conn.commit()
-        return {"success": True, "added": count}
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    college_id = backend["ACTIVE_COLLEGE_ID"].get()
+    return await asyncio.to_thread(_import_course_roster_sync, backend, course_id, students, actor, college_id)
 
 
 @router.get("/courses/{course_id}/roster")
@@ -1589,6 +1668,7 @@ def add_hostel_member(body: HostelMemberInput, request: Request):
         link_student_records(conn, backend, backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"])
         conn.commit()
         _invalidate_esp32_cache(backend, backend["ACTIVE_COLLEGE_ID"].get())
+        _invalidate_v2_read_cache(backend, backend["ACTIVE_COLLEGE_ID"].get(), "v2_beacons")
         return {"success": True}
     except Exception:
         conn.rollback()
@@ -1704,6 +1784,37 @@ def start_session(body: SessionInput, request: Request):
             ).fetchone():
                 raise HTTPException(status_code=400, detail="No students are assigned to the selected hostel wing.")
         created_at = _now()
+        if scope == "CLASS":
+            ten_minutes_ago = (created_at - timedelta(minutes=10)).isoformat(timespec="seconds")
+            existing_open = backend["db_exec"](
+                conn,
+                """
+                SELECT * FROM attendance_v2_sessions
+                WHERE college_id = ? AND scope = 'CLASS' AND status = 'OPEN'
+                  AND COALESCE(course_id, '') = ?
+                  AND LOWER(TRIM(COALESCE(department, ''))) = LOWER(?)
+                  AND LOWER(TRIM(COALESCE(year, ''))) = LOWER(?)
+                  AND LOWER(TRIM(COALESCE(division, ''))) = LOWER(?)
+                  AND created_at >= ?
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (
+                    backend["ACTIVE_COLLEGE_ID"].get(),
+                    str(body.course_id or ""),
+                    class_group["department"],
+                    class_group["year"],
+                    class_group["division"],
+                    ten_minutes_ago,
+                ),
+            ).fetchone()
+            if existing_open and not _session_expired(dict(existing_open)):
+                return {
+                    "id": existing_open["id"],
+                    "scope": existing_open["scope"],
+                    "status": "OPEN",
+                    "expires_at": existing_open["expires_at"],
+                    "idempotent": True,
+                }
         session_id = _new_id("SES")
         expires_at = (created_at + timedelta(minutes=body.duration_minutes)).isoformat(timespec="seconds") if body.duration_minutes else None
         ble_nonce = secrets.token_hex(4)
@@ -2143,6 +2254,7 @@ def _process_reverse_ble_batch(body, request):
             (college_id, body.batch_id, session["id"], body.beacon_id, now),
         )
         conn.commit()
+        _invalidate_v2_read_cache(backend, college_id, "v2_sessions", "v2_student_sessions")
         return {"success": True, "accepted": len(accepted), "rejected": rejected}
     except Exception:
         conn.rollback()
@@ -2297,16 +2409,34 @@ def list_open_sessions(request: Request, scope: Optional[str] = None):
     actor = _require_roles(request, "Faculty", "Warden", "Dean")
     backend = request.app.state.attendance_v2_backend
     college_id = backend["ACTIVE_COLLEGE_ID"].get()
+    normalized_scope = _validate_scope(scope) if scope else None
+    if normalized_scope:
+        _require_feature(request, "class_attendance" if normalized_scope == "CLASS" else "hostel_attendance")
+    is_dean = str(actor["role"]).upper() == "DEAN"
+    cache = backend.get("_HOT_READ_CACHE")
+    cache_key = (
+        "v2_sessions",
+        college_id,
+        _v2_cache_conn_tag(backend),
+        normalized_scope or "ALL",
+        "DEAN" if is_dean else str(actor["user_id"]).upper(),
+    )
+    if cache is not None:
+        cached = cache.get(cache_key)
+        if cached is not None and all(
+            not _session_expired(item)
+            and (_parse_time(item.get("nonce_expires_at")) or _now()) > _now()
+            for item in cached
+        ):
+            return cached
     conn = backend["get_conn"]()
     try:
         query = "SELECT * FROM attendance_v2_sessions WHERE college_id = ? AND status = 'OPEN'"
         params = [college_id]
-        if scope:
-            scope = _validate_scope(scope)
-            _require_feature(request, "class_attendance" if scope == "CLASS" else "hostel_attendance")
+        if normalized_scope:
             query += " AND scope = ?"
-            params.append(scope)
-        if str(actor["role"]).upper() != "DEAN":
+            params.append(normalized_scope)
+        if not is_dean:
             query += " AND UPPER(created_by) = ?"
             params.append(str(actor["user_id"]).upper())
         rows = backend["db_exec"](conn, query + " ORDER BY created_at DESC", tuple(params)).fetchall()
@@ -2420,6 +2550,8 @@ def list_open_sessions(request: Request, scope: Optional[str] = None):
             result.append(session)
         if nonce_updated:
             conn.commit()
+        if cache is not None:
+            cache.set(cache_key, result, 20.0)
         return result
     except Exception:
         conn.rollback()
@@ -2466,6 +2598,24 @@ def student_open_sessions(request: Request):
     if not enabled_scopes:
         return []
     _, rp_id = backend["expected_webauthn_origin"](request)
+    student_uid_upper = student["user_id"].upper()
+    cache = backend.get("_HOT_READ_CACHE")
+    cache_key = (
+        "v2_student_sessions",
+        college_id,
+        _v2_cache_conn_tag(backend),
+        student_uid_upper,
+        rp_id,
+        tuple(enabled_scopes),
+    )
+    if cache is not None:
+        cached = cache.get(cache_key)
+        if cached is not None and all(
+            not _session_expired(item)
+            and (_parse_time(item.get("nonce_expires_at")) or _now()) > _now()
+            for item in cached
+        ):
+            return cached
     conn = backend["get_conn"]()
     try:
         rows = backend["db_exec"](
@@ -2584,6 +2734,8 @@ def student_open_sessions(request: Request):
             })
         if nonce_updated:
             conn.commit()
+        if cache is not None:
+            cache.set(cache_key, sessions, 20.0)
         return sessions
     except Exception:
         conn.rollback()
@@ -2650,6 +2802,7 @@ def override_attendance(session_id: str, body: OverrideInput, request: Request):
             ),
         )
         conn.commit()
+        _invalidate_v2_read_cache(backend, backend["ACTIVE_COLLEGE_ID"].get(), "v2_sessions", "v2_student_sessions")
         return {"success": True, "status": status, "method": "MANUAL_OVERRIDE", "marked_at": now}
     except Exception:
         conn.rollback()
@@ -4295,6 +4448,7 @@ def check_in(body: CheckInInput, request: Request):
             (new_sign_count, backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"].upper()),
         )
         conn.commit()
+        _invalidate_v2_read_cache(backend, backend["ACTIVE_COLLEGE_ID"].get(), "v2_sessions", "v2_student_sessions")
         return {"success": True, "status": "PRESENT", "marked_at": now}
     except Exception:
         conn.rollback()
@@ -4499,22 +4653,7 @@ def add_approved_staff(body: StaffInput, request: Request):
         conn.close()
 
 
-@router.post("/admin/staff/csv")
-async def import_approved_staff(request: Request, file: UploadFile = File(...)):
-    actor = _require_roles(request, "Dean")
-    raw = await file.read(2_000_001)
-    if len(raw) > 2_000_000:
-        raise HTTPException(status_code=413, detail="Staff CSV must be no larger than 2 MB.")
-    try:
-        rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
-    except (UnicodeDecodeError, csv.Error) as error:
-        raise HTTPException(status_code=400, detail="Upload a valid UTF-8 CSV.") from error
-    expected = {"user_id", "name", "email", "role", "department_or_block"}
-    if not rows or not expected.issubset({str(key).strip().lower() for key in rows[0]}):
-        raise HTTPException(status_code=400, detail="CSV header must be user_id,name,email,role,department_or_block.")
-    if len(rows) > 500:
-        raise HTTPException(status_code=400, detail="Staff CSV must contain no more than 500 rows.")
-    backend = request.app.state.attendance_v2_backend
+def _import_approved_staff_sync(backend, rows: list, actor: dict, college_id: str, tenant_id: str) -> dict:
     conn = backend["get_conn"]()
     accounts = []
     try:
@@ -4551,7 +4690,7 @@ async def import_approved_staff(request: Request, file: UploadFile = File(...)):
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    backend["ACTIVE_COLLEGE_ID"].get(), _tenant_id(request), _new_id("STAFF"),
+                    college_id, tenant_id, _new_id("STAFF"),
                     staff.name, staff.email.lower(), role, staff.department_or_block,
                     actor["user_id"], account["user_id"], _now_text(),
                 ),
@@ -4566,6 +4705,27 @@ async def import_approved_staff(request: Request, file: UploadFile = File(...)):
         raise
     finally:
         conn.close()
+
+
+@router.post("/admin/staff/csv")
+async def import_approved_staff(request: Request, file: UploadFile = File(...)):
+    actor = _require_roles(request, "Dean")
+    raw = await file.read(2_000_001)
+    if len(raw) > 2_000_000:
+        raise HTTPException(status_code=413, detail="Staff CSV must be no larger than 2 MB.")
+    try:
+        rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
+    except (UnicodeDecodeError, csv.Error) as error:
+        raise HTTPException(status_code=400, detail="Upload a valid UTF-8 CSV.") from error
+    expected = {"user_id", "name", "email", "role", "department_or_block"}
+    if not rows or not expected.issubset({str(key).strip().lower() for key in rows[0]}):
+        raise HTTPException(status_code=400, detail="CSV header must be user_id,name,email,role,department_or_block.")
+    if len(rows) > 500:
+        raise HTTPException(status_code=400, detail="Staff CSV must contain no more than 500 rows.")
+    backend = request.app.state.attendance_v2_backend
+    college_id = backend["ACTIVE_COLLEGE_ID"].get()
+    tenant_id = _tenant_id(request)
+    return await asyncio.to_thread(_import_approved_staff_sync, backend, rows, actor, college_id, tenant_id)
 
 
 def install(app, backend):

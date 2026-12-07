@@ -302,3 +302,11 @@ def test_unset_firebase_and_r2_fallbacks_are_safe_noops(monkeypatch):
     )
     assert presign_resp["configured"] is False
     assert presign_resp["upload_url"] is None
+
+
+def test_health_endpoint_returns_ok_and_timestamp():
+    health = main.health_check()
+    assert health["ok"] is True
+    assert isinstance(health["ts"], int)
+    assert health["ts"] > 1_700_000_000
+
