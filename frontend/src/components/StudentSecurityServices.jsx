@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { QrCode, Send, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, ArrowRight, BluetoothConnected, Check, Send } from 'lucide-react';
 import { BleClient, ScanMode } from '@capacitor-community/bluetooth-le';
 import { apiFetch } from '../api';
 import { getCached, setCached } from '../cache';
@@ -7,15 +7,7 @@ import { getDeviceBindingToken, getOrCreateDeviceBindingToken } from '../utils/d
 import { getHardwarePublicKey, signAttendancePayload } from '../utils/hardwareAuth';
 import LocalFaceCheckModal from './LocalFaceCheckModal';
 import { ListRowSkeleton } from './SkeletonLoader';
-import { Button, Icon } from './ui/DesignSystem';
-import {
-  Drawer,
-  DrawerClose,
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerTitle,
-} from './ui/primitives';
+import { Button } from './ui/DesignSystem';
 
 async function responseData(response, fallback) {
   const data = await response.json().catch(() => ({}));
@@ -36,6 +28,11 @@ async function responseData(response, fallback) {
 
 function errorText(error, fallback) {
   return error?.message || fallback;
+}
+
+function getLocalDateInputValue(date = new Date()) {
+  const localDate = new Date(date.getTime() - date.getTimezoneOffset() * 60000);
+  return localDate.toISOString().slice(0, 10);
 }
 
 function formatTicketDate(dateValue) {
@@ -128,7 +125,7 @@ function OutPassDetailView({
     <div className="v-outpass-detail">
       <header className="v-outpass-detail-head">
         <button type="button" className="v-outpass-back" onClick={onBack} aria-label="Back to passes">
-          <Icon name="arrow" size={18} />
+          <ArrowLeft size={18} strokeWidth={1.75} />
         </button>
         <span className="v-outpass-kicker">Out pass</span>
         <h1>{pass.destination || pass.leave_type || 'Out pass'}</h1>
@@ -151,7 +148,7 @@ function OutPassDetailView({
               <small>{roomLabel}</small>
             </div>
             <span className="v-ticket-arrow" aria-hidden="true">
-              <Icon name="arrow" size={20} />
+              <ArrowRight size={20} strokeWidth={1.75} />
             </span>
             <div className="v-ticket-place v-ticket-place--right">
               <span>To</span>
@@ -183,7 +180,7 @@ function OutPassDetailView({
             <div key={step.title} className={`v-timeline-step is-${step.state}`}>
               <div className="v-timeline-rail">
                 <span className="v-timeline-dot" aria-hidden="true">
-                  {step.state === 'done' ? <Icon name="check" size={13} /> : null}
+                  {step.state === 'done' ? <Check size={13} strokeWidth={1.75} /> : null}
                 </span>
               </div>
               <div className="v-timeline-copy">
@@ -203,7 +200,8 @@ function OutPassDetailView({
             disabled={Boolean(returningPassId) || !expectedBeacon || user?.biometric_status !== 'Locked'}
             onClick={() => onConfirmReturn(pass)}
           >
-            {returningPassId === pass.pass_id ? 'Scanning beacon and verifying…' : '📡 Confirm Return at Hostel Wing Beacon'}
+            <BluetoothConnected size={15} strokeWidth={1.75} />
+            {returningPassId === pass.pass_id ? 'Scanning beacon and verifying…' : 'Confirm Return at Hostel Wing Beacon'}
           </button>
           {!expectedBeacon && <span className="ptm-list-sub">Your Warden must configure the {user?.wing || 'assigned wing'} beacon.</span>}
           {user?.biometric_status !== 'Locked' && <span className="ptm-list-sub">Ask Student Onboarding Staff to unlock device enrollment before return verification.</span>}
@@ -228,27 +226,41 @@ function OutPassDetailView({
   );
 }
 
-export function StudentLeavePassPanel({ apiUrl, user, hostels = [], initialPasses = [], onPassesChange, onMessageWarden }) {
+export function StudentLeavePassPanel({
+  apiUrl,
+  user,
+  hostels = [],
+  initialMode = 'Day Outpass',
+  hideHeader = false,
+  initialPasses = [],
+  onPassesChange,
+  onMessageWarden,
+  onOpenProfile
+}) {
   const cacheKey = `digital_leave_passes_${user?.college_id || 'college'}_${user?.user_id || 'student'}`;
   const [passes, setPasses] = useState(() => getCached(cacheKey) || initialPasses);
   const [selectedPassId, setSelectedPassId] = useState('');
-  const [form, setForm] = useState({
-    leave_type: 'Day Outpass',
-    from_date: '',
-    to_date: '',
-    expected_return_time: '22:00',
-    destination: '',
-    reason: '',
-    parent_phone: user?.guardian_phone || ''
+  const [form, setForm] = useState(() => {
+    const leaveType = initialMode === 'Home Leave' ? 'Home Leave' : 'Day Outpass';
+    const today = getLocalDateInputValue();
+    return {
+      leave_type: leaveType,
+      from_date: today,
+      to_date: today,
+      expected_return_time: leaveType === 'Day Outpass' ? '22:00' : '21:00',
+      destination: '',
+      reason: '',
+      parent_phone: user?.guardian_phone || ''
+    };
   });
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
+  const [deviceStatusDismissed, setDeviceStatusDismissed] = useState(false);
   const [returningPassId, setReturningPassId] = useState('');
   const [pendingReturn, setPendingReturn] = useState(null);
-  const [clock, setClock] = useState(() => new Date());
-  const [qrDrawerPass, setQrDrawerPass] = useState(null);
   const expectedBeacon = hostels.find((hostel) => hostel.name === user?.hostel_block)?.wing_beacons?.[user?.wing] || '';
+  const todayDate = getLocalDateInputValue();
   const digitalPasses = passes.filter((pass) => Boolean(pass.leave_type));
   const selectedPass = digitalPasses.find((pass) => pass.pass_id === selectedPassId) || null;
 
@@ -258,11 +270,6 @@ export function StudentLeavePassPanel({ apiUrl, user, hostels = [], initialPasse
     setPasses(initialPasses);
     setCached(cacheKey, initialPasses);
   }, [cacheKey, initialPasses]);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setClock(new Date()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
 
   const savePasses = useCallback((next) => {
     setPasses(next);
@@ -323,8 +330,8 @@ export function StudentLeavePassPanel({ apiUrl, user, hostels = [], initialPasse
       savePasses([data.leave_pass, ...previous]);
       setForm({
         leave_type: 'Day Outpass',
-        from_date: '',
-        to_date: '',
+        from_date: todayDate,
+        to_date: todayDate,
         expected_return_time: '22:00',
         destination: '',
         reason: '',
@@ -383,7 +390,7 @@ export function StudentLeavePassPanel({ apiUrl, user, hostels = [], initialPasse
         live_image_base64: result.imageBase64 || '',
         ...beacon
       };
-      const nowText = clock.toLocaleString();
+      const nowText = new Date().toLocaleString();
       const optimisticPasses = previousPasses.map((item) => item.pass_id === pass.pass_id
         ? { ...item, actual_return_at: nowText, return_status: 'Return confirmed', return_beacon_id: beacon.wing_beacon_id, optimistic: true }
         : item);
@@ -406,7 +413,7 @@ export function StudentLeavePassPanel({ apiUrl, user, hostels = [], initialPasse
     } finally {
       setReturningPassId('');
     }
-  }, [apiUrl, clock, pendingReturn, savePasses, user]);
+  }, [apiUrl, pendingReturn, savePasses, user]);
 
   const handleCancelRequest = (pass) => {
     if (pass.optimistic) {
@@ -447,38 +454,54 @@ export function StudentLeavePassPanel({ apiUrl, user, hostels = [], initialPasse
   }
 
   const isDayOut = (form.leave_type || '').toLowerCase() === 'day outpass';
-  const passFallbackPin = (passId = '') => {
-    const digits = Array.from(String(passId || '000000')).reduce((acc, ch) => acc + String(ch.charCodeAt(0) % 10), '');
-    const padded = (`${digits}482910`).slice(0, 6);
-    return `${padded.slice(0, 3)} · ${padded.slice(3, 6)}`;
-  };
-
+  const hostelDetails = [
+    user?.hostel_block || 'Hostel',
+    user?.wing ? `Wing ${user.wing}` : null,
+    user?.room ? `Room ${user.room}` : null
+  ].filter(Boolean).join(' · ');
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex items-center justify-between pt-1">
-        <div>
-          <h1 className="text-[16px] font-semibold tracking-tight text-[var(--text-primary)]">
-            Digital Gate Leave Pass
-          </h1>
-          <div className="mt-1 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-emerald-700 dark:text-emerald-400 text-[10px] font-medium tabular-nums">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-            <span>
-              {user?.hostel_block || 'Hostel'} · {user?.wing ? `Wing ${user.wing}` : 'Gate Active'}
-              {user?.room ? ` · Rm ${user.room}` : ''}
-            </span>
-          </div>
-        </div>
+      {!hideHeader && (
+        <h1 className="text-base font-semibold text-[var(--text-primary)]">Digital Gate Pass</h1>
+      )}
+      <div className="w-fit max-w-full rounded-full border border-[#E2E8F0] bg-[#F1F5F9] px-3 py-1 text-[11px] font-medium text-[#0F172A] tabular-nums dark:border-[#1E293B] dark:bg-[#1E293B] dark:text-[#F8FAFC]">
+        <span className="block truncate">{hostelDetails}</span>
       </div>
-
+      {user?.biometric_status !== 'Locked' && !deviceStatusDismissed && (
+        <div
+          className="flex items-center gap-2 rounded-xl border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300"
+          role="status"
+        >
+          <span className="min-w-0 flex-1">Device not bound yet · Manage in Profile &amp; Security</span>
+          <button type="button" className="shrink-0 font-semibold underline underline-offset-2" onClick={onOpenProfile}>
+            Details
+          </button>
+          <button
+            type="button"
+            className="shrink-0 px-1 font-semibold"
+            aria-label="Dismiss device status"
+            onClick={() => setDeviceStatusDismissed(true)}
+          >
+            ×
+          </button>
+        </div>
+      )}
       {error && <div className="ptm-alert-error mb-0" role="alert">{error}</div>}
       {message && <div className="ptm-sync-note mb-0" role="status">{message}</div>}
 
       {/* Segmented Toggle: Day Out Pass vs Hostel Leave */}
-      <div className="p-1 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] grid grid-cols-2 gap-1">
+      <div className="w-full grid grid-cols-2 gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1">
         <button
           type="button"
-          onClick={() => setForm((current) => ({ ...current, leave_type: 'Day Outpass', expected_return_time: '22:00' }))}
-          className={`py-2 rounded-lg text-xs transition-all ${
+          aria-pressed={isDayOut}
+          onClick={() => setForm((current) => ({
+            ...current,
+            leave_type: 'Day Outpass',
+            from_date: todayDate,
+            to_date: todayDate,
+            expected_return_time: '22:00'
+          }))}
+          className={`min-h-[44px] rounded-lg text-xs transition-all ${
             isDayOut
               ? 'font-semibold bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
               : 'font-medium text-[var(--text-secondary)]'
@@ -488,8 +511,15 @@ export function StudentLeavePassPanel({ apiUrl, user, hostels = [], initialPasse
         </button>
         <button
           type="button"
-          onClick={() => setForm((current) => ({ ...current, leave_type: 'Home Leave', expected_return_time: '21:00' }))}
-          className={`py-2 rounded-lg text-xs transition-all ${
+          aria-pressed={!isDayOut}
+          onClick={() => setForm((current) => ({
+            ...current,
+            leave_type: 'Home Leave',
+            from_date: current.from_date || todayDate,
+            to_date: current.to_date || todayDate,
+            expected_return_time: '21:00'
+          }))}
+          className={`min-h-[44px] rounded-lg text-xs transition-all ${
             !isDayOut
               ? 'font-semibold bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
               : 'font-medium text-[var(--text-secondary)]'
@@ -500,55 +530,70 @@ export function StudentLeavePassPanel({ apiUrl, user, hostels = [], initialPasse
       </div>
 
       {/* Apply Form Card */}
-      <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 flex flex-col gap-3">
+      <div className="w-full rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex flex-col gap-3">
         <div className="flex items-center justify-between gap-2">
           <div className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
             {isDayOut ? 'Apply · Same-Day Campus Exit' : 'Apply · Multi-Day Hostel Leave'}
           </div>
-          <span className="text-[10px] font-mono text-[var(--text-secondary)]">
-            {user?.wing ? `Wing ${user.wing}` : 'Resident'}{user?.room ? ` · Rm ${user.room}` : ''}
-          </span>
         </div>
         <p className="text-[11px] text-[var(--text-secondary)]">
           Your Warden approves the pass. Parent approval is not required.
         </p>
 
         <form className="ptm-form-stack" onSubmit={submitLeave}>
-          <label className="ptm-label">Leave type
-            <select
-              className="ptm-input"
-              value={form.leave_type}
-              onChange={(event) => setForm((current) => ({
-                ...current,
-                leave_type: event.target.value,
-                expected_return_time: event.target.value === 'Day Outpass' ? '22:00' : '21:00'
-              }))}
-            >
-              <option>Day Outpass</option>
-              <option>Home Leave</option>
-            </select>
-          </label>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <label className="ptm-label">From date
-              <input className="ptm-input tabular-nums" type="date" required value={form.from_date} onChange={(event) => setForm((current) => ({ ...current, from_date: event.target.value }))} />
-            </label>
-            <label className="ptm-label">To date
-              <input className="ptm-input tabular-nums" type="date" required min={form.from_date || undefined} value={form.to_date} onChange={(event) => setForm((current) => ({ ...current, to_date: event.target.value }))} />
-            </label>
-          </div>
-
-          <label className="ptm-label">Expected return time
-            <input className="ptm-input tabular-nums" type="time" required value={form.expected_return_time} onChange={(event) => setForm((current) => ({ ...current, expected_return_time: event.target.value }))} />
-          </label>
+          {isDayOut ? (
+            <>
+              <label className="ptm-label">Date
+                <input
+                  className="ptm-input ptm-leave-input tabular-nums"
+                  type="date"
+                  required
+                  min={todayDate}
+                  value={form.from_date}
+                  onChange={(event) => setForm((current) => ({
+                    ...current,
+                    from_date: event.target.value,
+                    to_date: event.target.value
+                  }))}
+                />
+              </label>
+              <label className="ptm-label">Expected return time
+                <input className="ptm-input ptm-leave-input tabular-nums" type="time" required value={form.expected_return_time} onChange={(event) => setForm((current) => ({ ...current, expected_return_time: event.target.value }))} />
+              </label>
+            </>
+          ) : (
+            <div className="grid grid-cols-2 gap-3">
+              <label className="ptm-label min-w-0">From date
+                <input
+                  className="ptm-input ptm-leave-input tabular-nums"
+                  type="date"
+                  required
+                  min={todayDate}
+                  value={form.from_date}
+                  onChange={(event) => setForm((current) => ({
+                    ...current,
+                    from_date: event.target.value,
+                    to_date: current.to_date < event.target.value ? event.target.value : current.to_date
+                  }))}
+                />
+              </label>
+              <label className="ptm-label min-w-0">To date
+                <input
+                  className="ptm-input ptm-leave-input tabular-nums"
+                  type="date"
+                  required
+                  min={form.from_date || todayDate}
+                  value={form.to_date}
+                  onChange={(event) => setForm((current) => ({ ...current, to_date: event.target.value }))}
+                />
+              </label>
+            </div>
+          )}
           <label className="ptm-label">Destination
-            <input className="ptm-input" required maxLength={160} placeholder="e.g., Athwa Gate & VR Surat" value={form.destination} onChange={(event) => setForm((current) => ({ ...current, destination: event.target.value }))} />
+            <input className="ptm-input ptm-leave-input" required maxLength={160} placeholder="e.g., Athwa Gate & VR Surat" value={form.destination} onChange={(event) => setForm((current) => ({ ...current, destination: event.target.value }))} />
           </label>
           <label className="ptm-label">Reason
-            <textarea className="ptm-input" required maxLength={500} rows={2} placeholder="Brief note for warden approval..." value={form.reason} onChange={(event) => setForm((current) => ({ ...current, reason: event.target.value }))} />
-          </label>
-          <label className="ptm-label">Parent / guardian phone
-            <input className="ptm-input tabular-nums" type="tel" autoComplete="tel" maxLength={24} value={form.parent_phone} onChange={(event) => setForm((current) => ({ ...current, parent_phone: event.target.value }))} />
+            <textarea className="ptm-input ptm-leave-input" required maxLength={500} rows={2} placeholder="Brief note for warden approval..." value={form.reason} onChange={(event) => setForm((current) => ({ ...current, reason: event.target.value }))} />
           </label>
           <button
             className="w-full min-h-[44px] rounded-xl bg-[#0F172A] dark:bg-emerald-500 text-white dark:text-slate-950 font-semibold text-xs flex items-center justify-center gap-2 shadow-xs hover:opacity-95 active:scale-[0.98] disabled:opacity-55 transition-all"
@@ -576,114 +621,58 @@ export function StudentLeavePassPanel({ apiUrl, user, hostels = [], initialPasse
           </div>
         ) : (
           <div className="flex flex-col gap-3">
-            {digitalPasses.map((pass) => {
+            {digitalPasses.map((pass, index) => {
               const isApproved = pass.status === 'Approved';
               const isRejected = /reject/i.test(pass.status || '');
+              const statusLabel = isApproved ? 'Approved' : isRejected ? 'Rejected' : 'Pending';
+              const passType = (pass.leave_type || '').toLowerCase() === 'day outpass' || pass.pass_type === 'day'
+                ? 'Day Out Pass'
+                : 'Hostel Leave';
+              const fromDate = formatTicketDate(pass.from_date || pass.departure_at);
+              const toDate = formatTicketDate(pass.to_date || pass.return_at);
+              const dateRange = fromDate === toDate ? fromDate : `${fromDate} – ${toDate}`;
+              const wing = pass.wing || user?.wing;
+              const room = pass.room || user?.room;
+              const passCode = pass.pass_code
+                ? `#${pass.pass_code}`
+                : pass.pin || pass.fallback_pin
+                  ? `PIN ${pass.pin || pass.fallback_pin}`
+                  : `#${pass.pass_id}`;
               return (
-                <article
+                <button
+                  type="button"
                   key={pass.pass_id}
-                  className={`rounded-2xl bg-[var(--bg-surface)] border p-4 flex flex-col gap-3 ${
-                    isApproved ? 'border-emerald-500/35' : 'border-[var(--border-subtle)]'
+                  aria-label={`Open ${passType} to ${pass.destination || pass.leave_type}, ${statusLabel}`}
+                  onClick={() => setSelectedPassId(pass.pass_id)}
+                  className={`w-full rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-[#1E293B] text-left flex flex-col gap-2 hover:border-emerald-500/40 transition-colors ${
+                    index === 0 ? 'p-3.5' : 'px-3.5 py-2.5'
                   }`}
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="text-xs font-bold text-[var(--text-primary)]">
-                          {(pass.leave_type || '').toLowerCase() === 'day outpass' || pass.pass_type === 'day'
-                            ? 'Day Out Pass'
-                            : 'Hostel Leave'}
-                        </span>
-                        <span className="text-xs font-mono text-[var(--text-secondary)] tabular-nums">· #{pass.pass_id}</span>
-                      </div>
-                      <p className="text-xs font-medium text-[var(--text-primary)] mt-1 truncate">
-                        {pass.destination || pass.leave_type}
-                      </p>
-                      <p className="text-[11px] text-[var(--text-secondary)] mt-0.5 tabular-nums">
-                        {formatTicketDate(pass.from_date || pass.departure_at)} → {formatTicketDate(pass.to_date || pass.return_at)} · Back {pass.expected_return_time || '22:00'}
-                      </p>
-                    </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="min-w-0 truncate text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                      {passType} · {pass.destination || pass.leave_type}
+                    </p>
                     <span
-                      className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                      className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
                         isApproved
                           ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
                           : isRejected
-                          ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
-                          : 'bg-amber-500/10 text-amber-700 dark:text-amber-400'
+                            ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                            : 'bg-amber-500/10 text-amber-700 dark:text-amber-400'
                       }`}
                     >
-                      {isApproved ? 'Active Gate Pass' : isRejected ? 'Rejected' : 'In Review'}
+                      {statusLabel}
                     </span>
                   </div>
-
-                  {/* 3-Step Visual Progress Stepper */}
-                  <div className="pt-2 border-t border-[var(--border-subtle)] grid grid-cols-3 gap-1.5 text-[10px]">
-                    <div className="flex flex-col gap-1">
-                      <div className="h-1 rounded-full bg-emerald-500" />
-                      <span className="font-semibold text-emerald-700 dark:text-emerald-400">1. Submitted ✓</span>
-                    </div>
-                    <div className="flex flex-col gap-1">
-                      <div className={`h-1 rounded-full ${isApproved ? 'bg-emerald-500' : isRejected ? 'bg-rose-500' : 'bg-amber-500'}`} />
-                      <span className={`font-semibold ${isApproved ? 'text-emerald-700 dark:text-emerald-400' : isRejected ? 'text-rose-600 dark:text-rose-400' : 'text-amber-700 dark:text-amber-400'}`}>
-                        {isApproved ? '2. Approved ✓' : isRejected ? '2. Rejected' : '2. In Review'}
-                      </span>
-                    </div>
-                    <div className="flex flex-col gap-1">
-                      <div className={`h-1 rounded-full ${isApproved ? 'bg-emerald-500' : 'bg-[var(--border-subtle)]'}`} />
-                      <span className={isApproved ? 'font-semibold text-emerald-700 dark:text-emerald-400' : 'text-[var(--text-secondary)]'}>
-                        {isApproved ? '3. Live QR' : '3. Gate Pass'}
-                      </span>
-                    </div>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[#64748B] dark:text-[#94A3B8] tabular-nums">
+                    <span>{dateRange} · Back {formatTicketTime(pass.expected_return_time, '10:00 PM')}</span>
+                    {(wing || room) && (
+                      <span>{wing ? `Wing ${wing}` : null}{wing && room ? ' · ' : ''}{room || ''}</span>
+                    )}
+                    {passCode && <span>{passCode}</span>}
+                    <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
                   </div>
-
-                  {isApproved ? (
-                    <div className="flex flex-col gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setQrDrawerPass(pass)}
-                        className="w-full min-h-[40px] rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs flex items-center justify-center gap-2 active:scale-[0.98] transition-all"
-                      >
-                        <QrCode className="w-4 h-4" />
-                        <span>Open Digital Gate Pass QR</span>
-                      </button>
-
-                      {pass.actual_return_at ? (
-                        <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/10 p-3 flex flex-col gap-1 text-xs" role="status">
-                          <strong className="text-[var(--text-primary)]">Returned to Hostel at {pass.actual_return_at}</strong>
-                          <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
-                            {pass.return_status || 'Returned On Time'} · Beacon {pass.return_beacon_id}
-                          </span>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          className="w-full min-h-[40px] rounded-xl bg-[#0F172A] dark:bg-slate-800 text-white font-semibold text-xs flex items-center justify-center gap-2 disabled:opacity-55 transition-all"
-                          disabled={Boolean(returningPassId) || !expectedBeacon || user?.biometric_status !== 'Locked'}
-                          onClick={() => confirmReturn(pass)}
-                        >
-                          <ShieldCheck className="w-4 h-4" />
-                          <span>{returningPassId === pass.pass_id ? 'Scanning beacon and verifying…' : 'Confirm Return at Hostel Wing Beacon'}</span>
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        className="w-full min-h-[38px] rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)]"
-                        onClick={() => setSelectedPassId(pass.pass_id)}
-                      >
-                        View boarding pass &amp; timeline
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      className="w-full min-h-[38px] rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)]"
-                      onClick={() => setSelectedPassId(pass.pass_id)}
-                    >
-                      Open boarding pass &amp; timeline →
-                    </button>
-                  )}
-                </article>
+                </button>
               );
             })}
           </div>
@@ -691,60 +680,6 @@ export function StudentLeavePassPanel({ apiUrl, user, hostels = [], initialPasse
       </div>
 
       {pendingReturn && <LocalFaceCheckModal purpose="return" onResult={completeReturnFaceCheck} />}
-
-      {/* Digital Gate Pass QR Drawer */}
-      <Drawer open={Boolean(qrDrawerPass)} onOpenChange={(open) => { if (!open) setQrDrawerPass(null); }}>
-        <DrawerContent>
-          <DrawerHeader className="text-center">
-            <DrawerTitle>Verified Security Gate Pass · #{qrDrawerPass?.pass_id}</DrawerTitle>
-            <DrawerDescription>
-              {user?.user_id} · {user?.hostel_block || 'Hostel'}{user?.wing ? ` · Wing ${user.wing}` : ''}{user?.room ? ` · Room ${user.room}` : ''}
-            </DrawerDescription>
-          </DrawerHeader>
-          {qrDrawerPass && (
-            <div className="flex flex-col items-center text-center gap-3">
-              <div className="p-4 rounded-2xl bg-white border border-[#E2E8F0] shadow-xs flex flex-col items-center">
-                <svg className="w-40 h-40 text-slate-950" viewBox="0 0 100 100" fill="currentColor" aria-label="Digital Gate Pass QR">
-                  <rect x="8" y="8" width="26" height="26" rx="3" fill="none" stroke="currentColor" strokeWidth="5" />
-                  <rect x="15" y="15" width="12" height="12" rx="1" />
-                  <rect x="66" y="8" width="26" height="26" rx="3" fill="none" stroke="currentColor" strokeWidth="5" />
-                  <rect x="73" y="15" width="12" height="12" rx="1" />
-                  <rect x="8" y="66" width="26" height="26" rx="3" fill="none" stroke="currentColor" strokeWidth="5" />
-                  <rect x="15" y="73" width="12" height="12" rx="1" />
-                  <rect x="42" y="10" width="6" height="6" /><rect x="52" y="10" width="6" height="12" /><rect x="42" y="24" width="12" height="6" />
-                  <rect x="10" y="42" width="12" height="6" /><rect x="28" y="42" width="6" height="14" /><rect x="42" y="42" width="16" height="16" rx="2" />
-                  <rect x="64" y="42" width="10" height="6" /><rect x="82" y="42" width="10" height="12" /><rect x="64" y="54" width="14" height="6" />
-                  <rect x="42" y="66" width="6" height="12" /><rect x="54" y="66" width="12" height="6" /><rect x="72" y="66" width="8" height="16" />
-                  <rect x="84" y="72" width="8" height="20" /><rect x="42" y="84" width="22" height="8" />
-                </svg>
-
-                <div className="relative w-full h-1.5 rounded-full bg-emerald-500/20 overflow-hidden mt-3">
-                  <div className="qr-holo-bar w-1/2 h-full bg-gradient-to-r from-emerald-400 via-teal-500 to-indigo-500 rounded-full" />
-                </div>
-                <p className="mt-2 text-[10px] font-mono font-semibold text-slate-600 tabular-nums">
-                  LIVE TOKEN · {clock.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}
-                </p>
-              </div>
-
-              <div className="w-full px-4 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] flex items-center justify-between">
-                <span className="text-[11px] font-medium text-[var(--text-secondary)]">6-Digit Gate Fallback PIN</span>
-                <span className="text-sm font-mono font-bold tracking-wider text-[var(--text-primary)] tabular-nums">
-                  {passFallbackPin(qrDrawerPass.pass_id)}
-                </span>
-              </div>
-
-              <DrawerClose asChild>
-                <button
-                  type="button"
-                  className="w-full min-h-[44px] rounded-xl bg-[#0F172A] dark:bg-emerald-500 text-white dark:text-slate-950 font-semibold text-xs"
-                >
-                  Close Gate Pass
-                </button>
-              </DrawerClose>
-            </div>
-          )}
-        </DrawerContent>
-      </Drawer>
     </div>
   );
 }

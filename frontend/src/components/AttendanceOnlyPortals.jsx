@@ -22,6 +22,7 @@ import { computeBleRollId } from '../utils/bleRollId.js';
 import DeanStaffManager from './DeanStaffManager';
 import StaffAccountAccess from './StaffAccountAccess';
 import BeaconProvisioningPanel from './BeaconProvisioningPanel';
+import { AlertTriangle, ArrowLeft } from 'lucide-react';
 import { impactSuccess } from '../utils/nativeFeedback';
 import { Button, Icon, ProgressBar, StatusPill } from './ui/DesignSystem';
 import {
@@ -625,7 +626,7 @@ export function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
           {busy
             ? (phase === 'signing' ? 'Signing with device key…' : 'Scanning…')
             : phase === 'signing'
-              ? 'Face verified ✓'
+              ? 'Face verified'
               : cameraReady
                 ? 'Blink once to verify'
                 : 'Starting camera…'}
@@ -886,7 +887,7 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
       const { keyId, publicKeySpkiB64 } = await enrollDeviceKey(alias);
       challengeRef.current = { alias, keyId, publicKeySpkiB64 };
       setPhase('confirm');
-      setFaceStatus('Device key ready. Tap Bind this device to complete enrollment.');
+      setFaceStatus('Device key ready. Tap Bind This Phone to complete enrollment.');
     } catch (prepareError) {
       if (!controller.signal.aborted) {
         setError(extractErrorMessage(prepareError, 'Could not prepare device enrollment.'));
@@ -963,7 +964,7 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
       <section className="av-sheet" role="dialog" aria-modal="true" aria-labelledby="av-enroll-title" {...dismissProps}>
         <button className="av-close" onClick={onClose} aria-label="Close enrollment">×</button>
         <p className="av-kicker">STUDENT ONBOARDING-APPROVED ENROLLMENT</p>
-        <h2 id="av-enroll-title">Bind this device</h2>
+        <h2 id="av-enroll-title">Bind This Phone</h2>
         <p>Use your own phone. This device will be bound using a hardware-backed cryptographic key stored securely on this phone. Your face reference is encrypted before it is stored for attendance checks.</p>
         <label className="av-enrollment-consent">
           <input type="checkbox" checked={faceConsent} onChange={(event) => setFaceConsent(event.target.checked)} />
@@ -990,7 +991,7 @@ function DeviceEnrollment({ apiUrl, onComplete, onClose }) {
         {busy && <p className="av-footnote" role="status">{faceStatus}</p>}
         {!ready && <button className="av-primary" disabled={!faceConsent || cameraStarting} onClick={startCamera}>{cameraStarting ? 'Opening camera…' : 'Allow camera and continue'}</button>}
         {ready && phase === 'camera' && <button className="av-primary" disabled={busy || !faceConsent} onClick={prepareDeviceKey}>{busy ? 'Checking face…' : 'Check face and blink'}</button>}
-        {phase === 'confirm' && <button className="av-primary" disabled={busy} onClick={completeEnrollment}>{busy ? 'Binding device…' : 'Bind this device'}</button>}
+        {phase === 'confirm' && <button className="av-primary" disabled={busy} onClick={completeEnrollment}>{busy ? 'Binding device…' : 'Bind This Phone'}</button>}
         <p className="av-footnote">Your device is bound using a secure cryptographic key generated on this phone. No passwords or external accounts are involved. The camera check is separate; this attendance flow sends an enrollment image over HTTPS and stores an encrypted face template on the campus server, not the photo.</p>
         <p className="av-footnote">Only one approved device is active. Ask Student Onboarding Staff to reset the lock when changing phones.</p>
       </section>
@@ -1130,7 +1131,7 @@ export function StudentEnrollmentWindowPrompt({ apiUrl, modules }) {
                 className="av-primary"
                 onClick={() => openEnrollment({ campaignId: unboundInfo.campaignId || 'manual', expiresAt: unboundInfo.expiresAt })}
               >
-                Bind this device
+                Bind This Phone
               </button>
             )}
             <button
@@ -1184,7 +1185,15 @@ function subjectAllowance(present, total) {
   return { safe: false, pct, label: `Attend next ${attendNext}` };
 }
 
-export function StudentAttendance({ apiUrl, modules, user, onHome }) {
+export function StudentAttendance({
+  apiUrl,
+  modules,
+  user,
+  onHome,
+  showHeader = true,
+  enrollmentRequested = false,
+  onEnrollmentRequestHandled
+}) {
   const uid = user?.user_id || 'me';
   const summaryKey = `att_v2_summary_${uid}`;
   const hostelKey = `att_v2_hostel_${uid}`;
@@ -1199,7 +1208,7 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
   const [now, setNow] = useState(() => Date.now());
   const [selected, setSelected] = useState(null);
   const [checkIn, setCheckIn] = useState(null);
-  const [enrolling, setEnrolling] = useState(false);
+  const [enrolling, setEnrolling] = useState(enrollmentRequested);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [offlineCached, setOfflineCached] = useState(false);
@@ -1290,6 +1299,9 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
+  useEffect(() => {
+    if (enrollmentRequested) onEnrollmentRequestHandled?.();
+  }, [enrollmentRequested, onEnrollmentRequestHandled]);
 
   const availableTabs = [
     ...(modules?.class_attendance ? [{ id: 'class', label: 'Class Attendance' }] : []),
@@ -1298,7 +1310,6 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
   const enrollmentSeconds = deviceStatus?.enrollment_window_expires_at
     ? Math.max(0, Math.ceil((new Date(deviceStatus.enrollment_window_expires_at).getTime() - now) / 1000))
     : 0;
-  const enrollmentCountdown = `${Math.floor(enrollmentSeconds / 60)}:${String(enrollmentSeconds % 60).padStart(2, '0')}`;
   const activeSessions = openSessions.filter((session) => session.scope === (tab === 'class' ? 'CLASS' : 'HOSTEL'));
   const downloadPersonalReport = async (event) => {
     event.preventDefault();
@@ -1327,26 +1338,28 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
 
   return (
     <div className="av-root av-student-overview">
-      <header className="av-st-header">
-        <div className="av-st-header-left">
-          {onHome && (
-            <button type="button" className="av-st-back-btn" onClick={onHome} aria-label="← Home">
-              ← Home
-            </button>
-          )}
-          <div>
-            <p className="av-st-kicker">
-              {user?.year ? `Year ${user.year}` : 'Semester'}
-              {user?.department ? ` · ${user.department}` : ''}
-            </p>
-            <h1 aria-label="Your attendance">Attendance</h1>
+      {showHeader && (
+        <header className="av-st-header">
+          <div className="av-st-header-left">
+            {onHome && (
+              <button type="button" className="av-st-back-btn" onClick={onHome} aria-label="Go back">
+                <ArrowLeft size={20} strokeWidth={1.75} />
+              </button>
+            )}
+            <div>
+              <p className="av-st-kicker">
+                {user?.year ? `Year ${user.year}` : 'Semester'}
+                {user?.department ? ` · ${user.department}` : ''}
+              </p>
+              <h1 aria-label="Your attendance">Attendance</h1>
+            </div>
           </div>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-          {offlineCached && <span className="ptm-cache-badge">Offline / cached</span>}
-          <span className="av-min-pill">College minimum 75%</span>
-        </div>
-      </header>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+            {offlineCached && <span className="ptm-cache-badge">Offline / cached</span>}
+            <span className="av-min-pill">College minimum 75%</span>
+          </div>
+        </header>
+      )}
 
       {availableTabs.length > 1 && (
         <nav className="av-tabs av-st-tabs" aria-label="Attendance sections">
@@ -1367,16 +1380,6 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
 
       {tab === 'class' ? (
         <>
-          {deviceStatus && !deviceStatus.device_locked && (
-            <div className="av-panel av-device-enrollment">
-              <strong>Secure your attendance device</strong>
-              <p>{enrollmentSeconds > 0
-                ? `Your Student Onboarding-approved enrollment window is open for ${enrollmentCountdown}.`
-                : 'Ask Student Onboarding Staff to open a timed device enrollment window.'}</p>
-              {enrollmentSeconds > 0 && <button className="av-primary" onClick={() => setEnrolling(true)}>Enroll this device</button>}
-            </div>
-          )}
-
           {activeSessions.map((session) => (
             <div className="av-live-banner" key={session.id}>
               <span><i /> Live class · {session.course_code}{session.class_group ? ` · ${session.class_group}` : ''}{session.faculty_name ? ` · ${session.faculty_name}` : ''}</span>
@@ -1427,7 +1430,7 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
               </h2>
               {attentionCount > 0 && (
                 <span className="av-st-warn-pill">
-                  ⚠ {attentionCount} needs attention
+                  <><AlertTriangle size={13} strokeWidth={1.75} /> {attentionCount} needs attention</>
                 </span>
               )}
               <p>{formatUpdatedAgo(lastUpdatedAt, now)}</p>

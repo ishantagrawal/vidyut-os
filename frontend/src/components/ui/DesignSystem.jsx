@@ -120,17 +120,21 @@ export function Skeleton({ className = '', style = {} }) {
   return <span className={`v-skeleton ${className}`.trim()} aria-hidden="true" style={style} />;
 }
 
-export function TabBar({ items, active, onChange, className = '' }) {
+export function TabBar({ items, active, onChange, className = '', ariaLabel = 'Primary navigation' }) {
   return (
-    <nav className={`v-tab-bar ${className}`.trim()} aria-label="Primary navigation">
+    <nav className={`v-tab-bar ${className}`.trim()} aria-label={ariaLabel}>
       {items.map((item) => (
         <button
           key={item.id}
           type="button"
+          disabled={item.disabled}
+          aria-disabled={item.disabled || undefined}
           className={`v-tab relative${active === item.id ? ' is-active' : ''}`}
           aria-label={item.label}
           aria-current={active === item.id ? 'page' : undefined}
-          onClick={() => onChange(item.id)}
+          onClick={() => {
+            if (!item.disabled) onChange(item.id);
+          }}
         >
           {item.dot && (
             <span

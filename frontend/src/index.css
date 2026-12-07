@@ -2,12 +2,12 @@
 @custom-variant dark (&:where([data-theme="dark"], .dark, [data-theme="dark"] *, .dark *));
 
 @theme inline {
-  --font-sans: 'Inter', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Roboto', sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 :root {
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Roboto', sans-serif;
   color: var(--text-primary, #0F172A);
   background: var(--bg-canvas, #F8FAFC);
   font-synthesis: none;
@@ -28,7 +28,7 @@ h4,
 .ptm-section-title,
 .av-heading h1,
 .av-panel h2 {
-  font-family: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Roboto', sans-serif;
 }
 
 .tabular-nums,
@@ -62,6 +62,16 @@ body {
   --vidyut-primary: var(--accent-primary);
   background: var(--bg-canvas) !important;
   color: var(--text-primary) !important;
+}
+
+.ptm-root .ptm-student-home-container {
+  max-width: 430px;
+  min-height: 100dvh;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  padding-bottom: 7rem;
 }
 
 [data-theme="dark"] .ptm-card,
@@ -165,6 +175,166 @@ body {
 .dark .v-tab-bar {
   background: var(--bg-surface) !important;
   border-color: var(--border-subtle) !important;
+}
+
+.ptm-root,
+.av-root {
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Roboto', sans-serif !important;
+  letter-spacing: normal;
+}
+
+.ptm-root h1,
+.ptm-root h2,
+.ptm-root h3,
+.ptm-root h4,
+.ptm-root .ptm-page-title,
+.ptm-root .ptm-section-title,
+.av-root h1,
+.av-root h2,
+.av-root h3 {
+  font-family: inherit !important;
+  letter-spacing: normal !important;
+  font-weight: 600;
+}
+
+.ptm-root .tracking-tight,
+.ptm-root .tracking-wide,
+.ptm-root .tracking-wider,
+.av-root .tracking-tight,
+.av-root .tracking-wide,
+.av-root .tracking-wider {
+  letter-spacing: normal !important;
+}
+
+.ptm-root .font-bold,
+.ptm-root .font-extrabold,
+.ptm-root .font-black,
+.av-root .font-bold,
+.av-root .font-extrabold,
+.av-root .font-black {
+  font-weight: 600 !important;
+}
+
+.ptm-root .font-mono,
+.av-root .font-mono {
+  font-family: inherit !important;
+}
+
+.ptm-root svg.lucide,
+.av-root svg.lucide,
+.ptm-root svg.v-icon,
+.av-root svg.v-icon {
+  stroke-width: 1.75 !important;
+}
+
+.ptm-root .ptm-input,
+.ptm-root .ptm-form-stack input:not([type="checkbox"]),
+.ptm-root .ptm-form-stack select,
+.ptm-root .ptm-form-stack textarea {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ptm-root .ptm-form-stack .ptm-leave-input {
+  min-height: 44px;
+  border: 1px solid #E2E8F0;
+  border-radius: 12px;
+  background: #F1F5F9;
+  color: #0F172A;
+}
+
+[data-theme="dark"] .ptm-root .ptm-form-stack .ptm-leave-input,
+.dark .ptm-root .ptm-form-stack .ptm-leave-input {
+  border-color: #1E293B !important;
+  background: #1E293B !important;
+  color: #F8FAFC !important;
+}
+
+.ptm-root .ptm-grid-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.ptm-student-appbar {
+  position: sticky;
+  top: env(safe-area-inset-top);
+  z-index: 210;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 56px;
+  width: 100%;
+  padding: 0 4px;
+  background: var(--bg-canvas);
+}
+
+.ptm-student-appbar__back {
+  display: grid;
+  flex: 0 0 40px;
+  width: 40px;
+  height: 40px;
+  place-items: center;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--text-primary);
+}
+
+.ptm-student-appbar__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 18px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ptm-root .v-tab-bar.ptm-student-tabbar {
+  min-height: calc(68px + env(safe-area-inset-bottom)) !important;
+  padding: 7px 8px calc(7px + env(safe-area-inset-bottom)) !important;
+}
+
+.ptm-root .v-tab-bar.ptm-student-tabbar .v-tab {
+  gap: 2px !important;
+  min-height: 52px !important;
+  padding: 0 2px !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  color: #64748B !important;
+  font-size: 11px !important;
+  font-weight: 500 !important;
+}
+
+.ptm-root .v-tab-bar.ptm-student-tabbar .v-tab.is-active {
+  background: transparent !important;
+  color: #047857 !important;
+}
+
+.ptm-root .v-tab-bar.ptm-student-tabbar .v-tab.is-active svg {
+  box-sizing: content-box;
+  width: 22px;
+  height: 22px;
+  padding: 3px 16px;
+  border-radius: 9999px;
+  background: rgba(16, 185, 129, 0.15);
+}
+
+[data-theme="dark"] .ptm-root .v-tab-bar.ptm-student-tabbar .v-tab,
+.dark .ptm-root .v-tab-bar.ptm-student-tabbar .v-tab {
+  color: #94A3B8 !important;
+}
+
+[data-theme="dark"] .ptm-root .v-tab-bar.ptm-student-tabbar .v-tab.is-active,
+.dark .ptm-root .v-tab-bar.ptm-student-tabbar .v-tab.is-active {
+  color: #34D399 !important;
+}
+
+[data-theme="dark"] .ptm-root .v-tab-bar.ptm-student-tabbar .v-tab.is-active svg,
+.dark .ptm-root .v-tab-bar.ptm-student-tabbar .v-tab.is-active svg {
+  background: rgba(16, 185, 129, 0.2);
 }
 
 button,
@@ -402,12 +572,6 @@ button {
 
 .ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-kicker {
   color: var(--accent-primary, #0F172A);
-}
-
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-install-chip {
-  border-color: var(--border-subtle, #E2E8F0);
-  background: var(--bg-surface, #FFFFFF);
-  color: var(--text-primary, #0F172A);
 }
 
 .ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-box,

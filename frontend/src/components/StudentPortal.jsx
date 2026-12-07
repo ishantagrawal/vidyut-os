@@ -1,5 +1,6 @@
 import React, { lazy, Suspense, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
+  ArrowLeft,
   Bell,
   BluetoothConnected,
   Calendar,
@@ -9,24 +10,21 @@ import {
   ChevronRight,
   Compass,
   ExternalLink,
-  FileBadge2,
   Image,
   Info,
   MapPin,
   Megaphone,
-  PhoneCall,
-  QrCode,
+  MoreVertical,
+  Plus,
   RefreshCw,
-  Send,
+  Settings,
   ShieldCheck,
   Target,
   Ticket,
   Trash2,
   Users,
-  Wifi,
-  Wrench,
+  UserRound,
   XCircle,
-  Zap,
 } from 'lucide-react';
 import { apiFetch, switchToNextApiRoute } from '../api';
 import { getCached, setCached } from '../cache';
@@ -38,7 +36,7 @@ import { StudentAttendance as StudentAttendanceV2 } from './AttendanceOnlyPortal
 import StudentClassroomAttendance from './StudentClassroomAttendance';
 import usePortalBackNavigation from '../hooks/usePortalBackNavigation';
 import { safeExternalUrl } from '../utils/html';
-import { Button, Icon, ProgressBar, Sidebar, StatTile, TabBar } from './ui/DesignSystem';
+import { Button, ProgressBar, Sidebar, TabBar } from './ui/DesignSystem';
 import {
   Drawer,
   DrawerClose,
@@ -56,16 +54,79 @@ const StudentLeavePassPanel = lazy(() =>
   import('./StudentSecurityServices').then((module) => ({ default: module.StudentLeavePassPanel }))
 );
 
+function getPassNavigationIntent() {
+  const params = new URLSearchParams(typeof window === 'undefined' ? '' : window.location.search);
+  const values = ['mode', 'type', 'pass', 'tab', 'screen']
+    .map((key) => params.get(key)?.toLowerCase().replace(/[_-]+/g, ' '))
+    .filter(Boolean);
+  const leaveIntent = params.has('leave')
+    || values.some((value) => ['leave', 'leave pass', 'home leave', 'hostel leave'].includes(value));
+  const outpassIntent = params.has('outpass')
+    || values.some((value) => ['outpass', 'day out', 'day outpass', 'day out pass'].includes(value));
+  return {
+    opensPasses: leaveIntent || outpassIntent,
+    mode: leaveIntent ? 'Home Leave' : 'Day Outpass'
+  };
+}
+
+function StudentOverflowMenu({ open, onToggle, onNavigate }) {
+  const items = [
+    { id: 'clubs', label: 'Campus & Clubs', Icon: Compass },
+    { id: 'notices', label: 'Notice Board', Icon: Megaphone },
+    { id: 'profile', label: 'My Profile', Icon: UserRound },
+    { id: 'settings', label: 'Settings', Icon: Settings },
+  ];
+
+  return (
+    <div className="relative">
+      <button
+        type="button"
+        aria-label="More options"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={onToggle}
+        className="inline-flex h-10 w-10 items-center justify-center rounded-full text-[var(--text-secondary)] transition hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+      >
+        <MoreVertical size={21} strokeWidth={1.75} />
+      </button>
+      {open && (
+        <div
+          role="menu"
+          className="absolute right-0 top-[calc(100%+8px)] z-[230] min-w-[190px] rounded-2xl border border-[#E2E8F0] bg-white py-1.5 shadow-lg dark:border-[#1E293B] dark:bg-[#111827]"
+        >
+          {items.map(({ id, label, Icon: ItemIcon }) => (
+            <button
+              key={id}
+              type="button"
+              role="menuitem"
+              onClick={() => onNavigate(id)}
+              className="flex w-full items-center gap-3 px-3.5 py-2.5 text-left text-[13px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-elevated)]"
+            >
+              <ItemIcon size={17} strokeWidth={1.75} className="text-[var(--text-secondary)]" />
+              <span>{label}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, modules, collegeName, collegeLogo }) {
   const safeUser = user || {};
   const cKey = `complaints_${safeUser.user_id}`;
   const dKey = `departments_${safeUser.hostel_block}`;
   const leavePassKey = `digital_leave_passes_${safeUser.college_id || 'college'}_${safeUser.user_id || 'student'}`;
 
+  const [initialPassMode] = useState(() => getPassNavigationIntent().mode);
   const [page, setPage] = useState(() => (
-    modules?.attendance === true && new URLSearchParams(window.location.search).has('attendance')
-      ? 'attendance'
-      : 'home'
+    (() => {
+      const intent = getPassNavigationIntent();
+      if (intent.opensPasses && modules?.gate_outpass === true) return 'leave_pass';
+      return modules?.attendance === true && new URLSearchParams(window.location.search).has('attendance')
+        ? 'attendance'
+        : 'home';
+    })()
   ));
   const [dataLoading, setDataLoading] = useState(false);
   const [syncProgress, setSyncProgress] = useState(0);
@@ -101,13 +162,29 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const [notificationsDrawerOpen, setNotificationsDrawerOpen] = useState(false);
   const [deviceCertOpen, setDeviceCertOpen] = useState(false);
   const [ticketDrawerItem, setTicketDrawerItem] = useState(null);
-  const [complaintFilter, setComplaintFilter] = useState('All');
+  const [complaintFilter, setComplaintFilter] = useState('Open');
   const [campusTab, setCampusTab] = useState('clubs');
   const [heroModePref, setHeroModePref] = useState(() => (typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'online'));
   const [attachedPhotoName, setAttachedPhotoName] = useState('');
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [settingsReturnPage, setSettingsReturnPage] = useState('home');
+  const [deviceEnrollmentRequested, setDeviceEnrollmentRequested] = useState(false);
 
   const handleStudentBack = useCallback(() => {
+    if (page === 'settings') {
+      setPage(settingsReturnPage);
+      return true;
+    }
+    if (page === 'new_complaint') {
+      setPage('my_complaints');
+      return true;
+    }
     if (page === 'classroom_ble') {
+      setPage('home');
+      return true;
+    }
+    if (['attendance', 'attendance_v2', 'leave_pass', 'my_complaints', 'campus', 'profile'].includes(page)) {
+      if (page === 'campus' || page === 'profile') setCampusTab('clubs');
       setPage('home');
       return true;
     }
@@ -123,6 +200,11 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
       setPage('notices');
       return true;
     }
+    if (page === 'notices') {
+      setCampusTab('notices');
+      setPage('campus');
+      return true;
+    }
     if (page === 'club_detail') {
       if (clubSubView !== 'hub') {
         setClubSubView('hub');
@@ -131,8 +213,13 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
       setPage('clubs_list');
       return true;
     }
+    if (page === 'clubs_list' || page === 'events_list' || page === 'calendar') {
+      setPage('campus');
+      setCampusTab('clubs');
+      return true;
+    }
     return false;
-  }, [page, clubSubView]);
+  }, [page, clubSubView, settingsReturnPage]);
   usePortalBackNavigation(page, setPage, handleStudentBack);
 
   const [category, setCategory] = useState('ELECTRICITY');
@@ -225,10 +312,6 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
     profileDraft.hostel_block,
     safeUser.college_id || safeUser.institute_id
   );
-  const unavailableHostelServices = [
-    !showAttendance && 'Night attendance',
-    !isDayScholar && !showOutpass && 'Gate outpass'
-  ].filter(Boolean);
   useEffect(() => {
     const enabled = modules?.class_attendance || modules?.hostel_attendance;
     if (!enabled) return undefined;
@@ -803,10 +886,6 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const upcomingEvents = visibleEvents
     .filter((event) => event.date >= todayKey && !isEventCompleted(event))
     .slice(0, 3);
-  const actionNeeded = useMemo(
-    () => complaints.filter((complaint) => complaint.status === 'Awaiting Confirmation').length,
-    [complaints]
-  );
   const classSessionsTotal = homeClassSummary.reduce((total, course) => total + Number(course.total_sessions || 0), 0);
   const classPresentTotal = homeClassSummary.reduce((total, course) => total + Number(course.present_count || 0), 0);
   const classAttendancePercent = classSessionsTotal
@@ -834,6 +913,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
     () => (complaints || []).filter((c) => c.status !== 'Completed').length,
     [complaints]
   );
+  const hasUnreadNotifications = notices.length > 0 || openClassSessions.length > 0 || approvedPassesCount > 0;
   const studentNavItems = [
     { id: 'home', label: 'Home', icon: 'home' },
     { id: 'classroom_ble', label: 'Attendance', icon: 'attendance' },
@@ -852,30 +932,34 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const mobileNavItems = [
     { id: 'home', label: 'Home', icon: 'home' },
     { id: 'attendance-shortcut', label: 'Attendance', icon: 'attendance' },
-    ...(showOutpass && !isDayScholar ? [{ id: 'leave_pass', label: 'Passes', icon: 'shield', dot: approvedPassesCount > 0 }] : []),
-    ...(showGrievances && !isDayScholar ? [{ id: 'requests-shortcut', label: 'Complaints', icon: 'file' }] : []),
-    { id: 'campus-shortcut', label: 'Campus', icon: 'calendar' }
+    {
+      id: 'leave_pass',
+      label: 'Passes',
+      icon: 'shield',
+      dot: approvedPassesCount > 0,
+      disabled: !showOutpass || isDayScholar,
+    },
+    {
+      id: 'requests-shortcut',
+      label: 'Complaints',
+      icon: 'file',
+      disabled: !showGrievances || isDayScholar,
+    },
   ];
   const mobileActive = (
     page === 'home' ? 'home'
       : page === 'leave_pass' ? 'leave_pass'
         : ['classroom_ble', 'attendance', 'attendance_v2'].includes(page) ? 'attendance-shortcut'
           : ['new_complaint', 'my_complaints', 'ticket_detail'].includes(page) ? 'requests-shortcut'
-            : ['campus', 'profile', 'events_list', 'event_detail', 'clubs_list', 'club_detail', 'calendar', 'notices', 'notice_detail'].includes(page) ? 'campus-shortcut'
-              : 'home'
+            : null
   );
   const handleMobileNav = (tab) => {
     if (tab === 'attendance-shortcut') {
       setPage(showAttendanceV2 ? 'attendance_v2' : showAttendance ? 'attendance' : 'classroom_ble');
-    } else if (tab === 'campus-shortcut') {
-      setCampusTab('clubs');
-      setPage('campus');
     } else if (tab === 'requests-shortcut') {
       setPage('my_complaints');
     } else if (tab === 'leave_pass') {
       setPage('leave_pass');
-    } else if (tab === 'profile') {
-      openProfile();
     } else {
       setPage(tab);
     }
@@ -887,6 +971,62 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
       setProfileRetry((count) => count + 1);
     }
   };
+  const openDeviceSetup = () => {
+    if (safeUser.biometric_status === 'Locked' || !showAttendanceV2) {
+      setDeviceCertOpen(true);
+      return;
+    }
+    setDeviceEnrollmentRequested(true);
+    setPage('attendance_v2');
+  };
+  const handleOverflowNavigation = (destination) => {
+    setMoreMenuOpen(false);
+    if (destination === 'clubs') {
+      setCampusTab('clubs');
+      setPage('campus');
+    } else if (destination === 'notices') {
+      setCampusTab('notices');
+      setPage('campus');
+    } else if (destination === 'profile') {
+      openProfileInCampus();
+    } else if (destination === 'settings') {
+      setSettingsReturnPage(page);
+      setPage('settings');
+    }
+  };
+  const handleNativeBack = () => {
+    if (!handleStudentBack()) setPage('home');
+    setMoreMenuOpen(false);
+  };
+  const appBarTitle = page === 'settings'
+    ? 'Settings'
+    : page === 'leave_pass'
+      ? 'Passes'
+      : page === 'my_complaints'
+        ? 'Complaints'
+        : page === 'new_complaint'
+          ? 'New Complaint'
+          : page === 'profile' || (page === 'campus' && campusTab === 'profile')
+            ? 'My Profile'
+            : page === 'campus' || page === 'profile'
+              ? 'Campus'
+              : page === 'ticket_detail'
+                ? selectedTicket?.summary || 'Complaint details'
+                : page === 'clubs_list'
+                  ? 'Clubs & Chapters'
+                  : page === 'club_detail'
+                    ? selectedClub?.name || 'Club'
+                    : page === 'events_list'
+                      ? 'Campus Events'
+                      : page === 'event_detail'
+                        ? selectedEvent?.title || 'Event'
+                        : page === 'notices'
+                          ? 'Notice Board'
+                          : page === 'notice_detail'
+                            ? selectedNotice?.title || 'Notice'
+                            : page === 'calendar'
+                              ? 'Event Calendar'
+                              : 'Attendance';
   const greeting = todayDate.getHours() < 12 ? 'Good morning' : todayDate.getHours() < 17 ? 'Good afternoon' : 'Good evening';
   const studentName = safeUser.full_name?.split(' ')[0] || 'there';
   const collegeInitials = (collegeName || 'Vidyut OS')
@@ -922,7 +1062,9 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
         className="ptm-student-sidebar"
       />
 
-      <div className="ptm-page-wrap pb-28 mx-auto w-full max-w-[540px] lg:max-w-[760px]">
+      <div className={page === 'home'
+        ? 'ptm-page-wrap ptm-student-home-container mx-auto w-full max-w-[430px] min-h-dvh relative flex flex-col gap-4 pb-28'
+        : 'ptm-page-wrap pb-28 mx-auto w-full max-w-[540px] lg:max-w-[760px]'}>
         {msg && <div className="ptm-toast" onClick={() => setMsg(null)}>{msg}</div>}
         {dataLoading && (
           <div className="ptm-sync-progress" role="status" aria-label="Syncing campus updates">
@@ -955,6 +1097,32 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
             </div>
           </div>
         )}
+        {page !== 'home' && (
+          <header className="ptm-student-appbar">
+            <button type="button" className="ptm-student-appbar__back" onClick={handleNativeBack} aria-label="Go back">
+              <ArrowLeft size={22} strokeWidth={1.75} />
+            </button>
+            <h1 className="ptm-student-appbar__title">{appBarTitle}</h1>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                aria-label="Open notices"
+                onClick={() => setNotificationsDrawerOpen(true)}
+                className="relative inline-flex h-10 w-10 items-center justify-center rounded-full text-[var(--text-secondary)] transition hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+              >
+                <Bell size={21} strokeWidth={1.75} />
+                {hasUnreadNotifications && (
+                  <span className="absolute right-2 top-2 h-2 w-2 rounded-full bg-emerald-500 ring-2 ring-[var(--bg-canvas)]" />
+                )}
+              </button>
+              <StudentOverflowMenu
+                open={moreMenuOpen}
+                onToggle={() => setMoreMenuOpen((open) => !open)}
+                onNavigate={handleOverflowNavigation}
+              />
+            </div>
+          </header>
+        )}
         <>
             {page === 'home' && (
               <div className="flex flex-col gap-4 pt-1">
@@ -967,7 +1135,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                       aria-label="Open profile"
                       className="w-10 h-10 rounded-full bg-gradient-to-br from-emerald-500 via-teal-600 to-slate-900 p-[1.5px] shadow-xs shrink-0 active:scale-95 transition-transform"
                     >
-                      <div className="w-full h-full rounded-full bg-[var(--bg-surface)] flex items-center justify-center">
+                      <div className="w-full h-full rounded-full bg-white dark:bg-[#111827] flex items-center justify-center">
                         <span className="text-xs font-bold tracking-tight text-[var(--text-primary)]">
                           {(safeUser.full_name || 'ST').split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase()}
                         </span>
@@ -978,7 +1146,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                       <h1 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)] leading-tight mt-0.5 truncate">
                         {safeUser.full_name || studentName}
                       </h1>
-                      <div className="mt-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+                      <div className="mt-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#F1F5F9] dark:bg-[#1E293B] border border-[#E2E8F0] dark:border-[#1E293B]">
                         <span className="text-[10px] font-mono font-medium text-[var(--text-secondary)] tabular-nums">
                           {safeUser.user_id || 'STUDENT'}
                         </span>
@@ -990,24 +1158,28 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
-                    <ThemeSwitcher compact />
+                  <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
                       aria-label="Open notices"
                       onClick={() => setNotificationsDrawerOpen(true)}
-                      className="relative w-9 h-9 rounded-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] active:scale-95 transition-all"
+                      className="relative w-10 h-10 rounded-full flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] active:scale-95 transition-all"
                     >
-                      <Bell className="w-4 h-4" />
-                      {(notices.length > 0 || openClassSessions.length > 0 || approvedPassesCount > 0) && (
-                        <span className="absolute top-2 right-2.5 w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-[var(--bg-surface)]" />
+                      <Bell className="w-[21px] h-[21px]" strokeWidth={1.75} />
+                      {hasUnreadNotifications && (
+                        <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-[var(--bg-surface)]" />
                       )}
                     </button>
+                    <StudentOverflowMenu
+                      open={moreMenuOpen}
+                      onToggle={() => setMoreMenuOpen((open) => !open)}
+                      onNavigate={handleOverflowNavigation}
+                    />
                   </div>
                 </div>
 
                 {/* Hero Attendance Action Card */}
-                <section className="ptm-attendance-hero relative overflow-hidden rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4">
+                <section className="ptm-attendance-hero relative overflow-hidden rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-[#1E293B] p-4">
                   <div
                     className={`pointer-events-none absolute -top-12 -right-12 w-40 h-40 rounded-full blur-2xl transition-colors duration-300 ${
                       heroModePref === 'offline' ? 'bg-amber-500/10 dark:bg-amber-500/15' : 'bg-emerald-500/10 dark:bg-emerald-500/15'
@@ -1020,7 +1192,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                       title="Toggle Online vs Offline BLE Mode"
                       className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-full border text-[11px] font-medium active:scale-95 transition-all ${
                         heroModePref === 'offline'
-                          ? 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-400'
+                          ? 'bg-amber-500/10 border-amber-500/25 text-amber-700 dark:text-amber-400'
                           : 'bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-400'
                       }`}
                     >
@@ -1030,14 +1202,10 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                         )}
                         <span className={`relative inline-flex rounded-full h-2 w-2 ${heroModePref === 'offline' ? 'bg-amber-500' : 'bg-emerald-500'}`} />
                       </span>
-                      <span>{heroModePref === 'offline' ? 'Offline BLE Mode' : (latestHomeSession ? 'Online · Attendance Open' : 'Online · BLE Ready')}</span>
+                      <span>{heroModePref === 'offline' ? 'Offline BLE Mode' : (latestHomeSession ? 'Live Class Now' : 'Online · BLE Ready')}</span>
                       <RefreshCw className="w-3 h-3 opacity-70" />
                     </button>
 
-                    <div className="flex items-center gap-1.5">
-                      {offlineCached && !syncError && <span className="ptm-cache-badge">Offline / cached</span>}
-                      <span className="text-[11px] font-mono text-[var(--text-secondary)] tabular-nums">ESP32-S3</span>
-                    </div>
                   </div>
 
                   <div className="mt-1 relative z-10">
@@ -1049,10 +1217,10 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                     </h2>
                     <p className="mt-0.5 text-xs text-[var(--text-secondary)] tabular-nums">
                       {heroModePref === 'offline'
-                        ? 'Zero-internet mode · Local cryptographic BLE receipt ready'
+                        ? 'Offline check-in is ready'
                         : latestHomeSession
                         ? `${latestHomeSession.beacon?.name || latestHomeSession.wing_name || 'Classroom'}${homeSessionTime ? ` · ${homeSessionTime}` : ''}`
-                        : 'Check in near an active classroom BLE beacon or review your class and hostel attendance history.'}
+                        : 'Tap to verify your classroom BLE beacon'}
                     </p>
                   </div>
 
@@ -1060,7 +1228,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                     <button
                       type="button"
                       onClick={() => setPage('classroom_ble')}
-                      className="col-span-8 min-h-[44px] rounded-xl bg-[#0F172A] dark:bg-emerald-500 text-white dark:text-slate-950 font-semibold text-xs flex items-center justify-center gap-2 shadow-xs hover:opacity-95 active:scale-[0.98] transition-all px-2"
+                      className="col-span-8 h-11 rounded-xl bg-[#0F172A] dark:bg-emerald-500 text-white dark:text-slate-950 font-semibold text-xs flex items-center justify-center gap-2 shadow-xs hover:opacity-95 active:scale-[0.98] transition-all px-2"
                     >
                       <BluetoothConnected className="w-4 h-4 shrink-0" />
                       <span>Classroom Check-In (BLE)</span>
@@ -1068,7 +1236,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                     <button
                       type="button"
                       onClick={() => setPage(showAttendanceV2 ? 'attendance_v2' : showAttendance ? 'attendance' : 'classroom_ble')}
-                      className="col-span-4 min-h-[44px] rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-primary)] font-medium text-xs flex items-center justify-center hover:opacity-90 active:scale-[0.98] transition-all px-2"
+                      className="col-span-4 h-11 rounded-xl bg-[#F1F5F9] dark:bg-[#1E293B] border border-[#E2E8F0] dark:border-[#1E293B] text-[#0F172A] dark:text-[#F8FAFC] font-medium text-xs flex items-center justify-center hover:opacity-90 active:scale-[0.98] transition-all px-2"
                     >
                       View History
                     </button>
@@ -1080,13 +1248,13 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                   <button
                     type="button"
                     onClick={() => setPage('classroom_ble')}
-                    className="text-left rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3 flex flex-col justify-between h-[104px] hover:border-slate-300 dark:hover:border-slate-700 active:scale-[0.98] transition-all"
+                    className="text-left rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-[#1E293B] p-3 flex flex-col justify-between h-[104px] hover:border-slate-300 dark:hover:border-slate-700 active:scale-[0.98] transition-all"
                   >
-                    <span className="text-[11px] font-medium text-[var(--text-secondary)] leading-tight">Class Att.</span>
+                    <span className="text-[11px] font-medium text-[var(--text-secondary)] leading-tight">Class</span>
                     <span className="text-lg font-bold tracking-tight text-[var(--text-primary)] tabular-nums">
                       {classAttendancePercent === null ? '—' : `${classAttendancePercent}%`}
                     </span>
-                    <span className={`inline-flex items-center self-start px-1.5 py-0.5 rounded-md text-[10px] font-semibold tabular-nums truncate max-w-full ${
+                    <span className={`inline-flex items-center self-start max-w-full px-1.5 py-0.5 rounded-md text-[10px] font-semibold tabular-nums whitespace-normal break-words leading-tight ${
                       openClassSessions.length > 0 || (classAttendancePercent !== null && classAttendancePercent >= 75)
                         ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
                         : classAttendancePercent !== null
@@ -1097,12 +1265,12 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                         ? `${openClassSessions[0].course_code || openClassSessions[0].course_title || 'Class'} live now`
                         : classAttendancePercent !== null
                         ? (classAttendancePercent >= 75 ? 'Safe · ≥75%' : 'Below 75%')
-                        : 'No sessions yet'}
+                        : 'No sessions'}
                     </span>
                   </button>
 
-                  <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3 flex flex-col justify-between h-[104px]">
-                    <span className="text-[11px] font-medium text-[var(--text-secondary)] leading-tight">Hostel Att.</span>
+                  <div className="rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-[#1E293B] p-3 flex flex-col justify-between h-[104px]">
+                    <span className="text-[11px] font-medium text-[var(--text-secondary)] leading-tight">Hostel</span>
                     <span className="text-lg font-bold tracking-tight text-[var(--text-primary)] tabular-nums">
                       {latestHostelStatus === 'PRESENT' ? 'In' : '—'}
                     </span>
@@ -1114,7 +1282,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                   <button
                     type="button"
                     onClick={() => setPage(showOutpass && !isDayScholar ? 'leave_pass' : 'my_complaints')}
-                    className="text-left rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3 flex flex-col justify-between h-[104px] hover:border-slate-300 dark:hover:border-slate-700 active:scale-[0.98] transition-all"
+                    className="text-left rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-[#1E293B] p-3 flex flex-col justify-between h-[104px] hover:border-slate-300 dark:hover:border-slate-700 active:scale-[0.98] transition-all"
                   >
                     <span className="text-[11px] font-medium text-[var(--text-secondary)] leading-tight">Requests</span>
                     <span className="text-lg font-bold tracking-tight text-[var(--text-primary)] tabular-nums">
@@ -1146,7 +1314,9 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                         {ad.badge_text && <div className="ptm-sponsored-badge">{ad.badge_text}</div>}
                         <div className="ptm-sponsored-title">{ad.title}</div>
                         <div className="ptm-sponsored-subtitle">{ad.subtitle}</div>
-                        <div className="ptm-sponsored-action">{ad.cta_text || 'Learn more'} <Icon name="arrow" size={16} /></div>
+                        <div className="ptm-sponsored-action">
+                          {ad.cta_text || 'Learn more'} <ChevronRight size={16} strokeWidth={1.75} />
+                        </div>
                       </div>
                       {safeImageUrl && (
                         <img
@@ -1160,122 +1330,66 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                     </a>
                   );
                 })}
-                {/* Quick Actions Grid */}
-                <div>
-                  <div className="mb-2.5 flex items-center justify-between">
-                    <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Quick actions</h2>
-                  </div>
-                  <div className="grid grid-cols-4 gap-3">
-                    {showOutpass && !isDayScholar && (
-                      <button
-                        type="button"
-                        onClick={() => setPage('leave_pass')}
-                        className="flex flex-col items-center gap-1.5 p-2.5 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-slate-300 dark:hover:border-slate-700 active:scale-95 transition-all"
-                      >
-                        <div className="w-9 h-9 rounded-xl bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
-                          <Calendar className="w-4 h-4" />
-                        </div>
-                        <span className="text-[11px] font-medium text-[var(--text-primary)]">Leave</span>
-                      </button>
-                    )}
-                    {showOutpass && !isDayScholar && (
-                      <button
-                        type="button"
-                        onClick={() => setPage('leave_pass')}
-                        className="flex flex-col items-center gap-1.5 p-2.5 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-slate-300 dark:hover:border-slate-700 active:scale-95 transition-all"
-                      >
-                        <div className="w-9 h-9 rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
-                          <QrCode className="w-4 h-4" />
-                        </div>
-                        <span className="text-[11px] font-medium text-[var(--text-primary)]">Out pass</span>
-                      </button>
-                    )}
-                    {showGrievances && !isDayScholar && (
-                      <button
-                        type="button"
-                        onClick={() => setPage('my_complaints')}
-                        className="flex flex-col items-center gap-1.5 p-2.5 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-slate-300 dark:hover:border-slate-700 active:scale-95 transition-all"
-                      >
-                        <div className="w-9 h-9 rounded-xl bg-amber-500/10 text-amber-600 dark:text-amber-400 flex items-center justify-center">
-                          <Wrench className="w-4 h-4" />
-                        </div>
-                        <span className="text-[11px] font-medium text-[var(--text-primary)]">Complaint</span>
-                      </button>
-                    )}
-                    {showEvents && (
-                      <button
-                        type="button"
-                        onClick={() => { setCampusTab('clubs'); setPage('campus'); }}
-                        className="flex flex-col items-center gap-1.5 p-2.5 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-slate-300 dark:hover:border-slate-700 active:scale-95 transition-all"
-                      >
-                        <div className="w-9 h-9 rounded-xl bg-sky-500/10 text-sky-600 dark:text-sky-400 flex items-center justify-center">
-                          <Compass className="w-4 h-4" />
-                        </div>
-                        <span className="text-[11px] font-medium text-[var(--text-primary)]">Clubs</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {modules && unavailableHostelServices.length > 0 && (
-                  <div className="ptm-sync-note" role="status">
-                    {unavailableHostelServices.join(' and ')} {unavailableHostelServices.length === 1 ? 'is' : 'are'} not enabled for this college yet. The Founder can enable these services in college module settings.
-                  </div>
-                )}
-
                 {showEvents && (
                   <div className="flex flex-col gap-2.5">
                     <div className="flex items-center justify-between">
                       <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
                         Campus Feed &amp; Notices
                       </h2>
-                      <button
-                        type="button"
-                        onClick={() => setPage('calendar')}
-                        className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400"
-                      >
-                        Calendar →
-                      </button>
                     </div>
 
-                    {upcomingEvents.length ? upcomingEvents.map((event) => (
-                      <button
-                        key={event.event_id}
-                        type="button"
-                        onClick={() => { setSelectedEvent(event); setPage('event_detail'); }}
-                        className="text-left rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3.5 flex flex-col gap-2 hover:border-slate-300 dark:hover:border-slate-700 active:scale-[0.99] transition-all"
-                      >
-                        <div className="w-full flex items-center justify-between gap-2">
-                          <span className="px-2 py-0.5 rounded-full bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 text-[10px] font-semibold">
-                            {event.club_id || 'Event'}
-                          </span>
-                          <span className="text-[11px] text-[var(--text-secondary)] tabular-nums truncate">
-                            {event.date} · {event.venue}
-                          </span>
-                        </div>
-                        <h3 className="text-sm font-semibold text-[var(--text-primary)] leading-snug">{event.title}</h3>
-                        <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
-                          <span className="flex items-center gap-1.5 tabular-nums">
-                            <Users className="w-3.5 h-3.5" /> {event.rsvps?.length || 0} students RSVP&apos;d
-                          </span>
-                          <span className="font-medium text-emerald-600 dark:text-emerald-400">Details →</span>
-                        </div>
-                      </button>
-                    )) : (
-                      <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 text-xs text-[var(--text-secondary)]">
+                    {upcomingEvents.length || notices.length ? (
+                      <>
+                        {upcomingEvents.map((event) => (
+                          <button
+                            key={event.event_id}
+                            type="button"
+                            onClick={() => { setSelectedEvent(event); setPage('event_detail'); }}
+                            className="text-left rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-[#1E293B] p-3.5 flex flex-col gap-2 hover:border-slate-300 dark:hover:border-slate-700 active:scale-[0.99] transition-all"
+                          >
+                            <div className="w-full flex items-center justify-between gap-2">
+                              <span className="px-2 py-0.5 rounded-full bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 text-[10px] font-semibold">
+                                {event.club_id || 'Event'}
+                              </span>
+                              <span className="text-[11px] text-[var(--text-secondary)] tabular-nums truncate">
+                                {event.date} · {event.venue}
+                              </span>
+                            </div>
+                            <h3 className="text-sm font-semibold text-[var(--text-primary)] leading-snug">{event.title}</h3>
+                            <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
+                              <span className="flex items-center gap-1.5 tabular-nums">
+                                <Users className="w-3.5 h-3.5" /> {event.rsvps?.length || 0} students RSVP&apos;d
+                              </span>
+                              <span className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400">
+                                Details <ChevronRight size={14} strokeWidth={1.75} />
+                              </span>
+                            </div>
+                          </button>
+                        ))}
+                        {notices.slice(0, 2).map((notice) => (
+                          <button
+                            key={notice.notice_id}
+                            type="button"
+                            onClick={() => { setSelectedNotice(notice); setPage('notice_detail'); }}
+                            className="text-left rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-[#1E293B] p-3.5 flex flex-col gap-2 hover:border-slate-300 dark:hover:border-slate-700 active:scale-[0.99] transition-all"
+                          >
+                            <span className="self-start px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-700 dark:text-amber-400 text-[10px] font-semibold">
+                              {notice.club_id || 'Notice'}
+                            </span>
+                            <h3 className="text-sm font-semibold text-[var(--text-primary)] leading-snug">{notice.title}</h3>
+                            <span className="text-[11px] text-[var(--text-secondary)]">
+                              For {notice.target_year} · {notice.target_branch}
+                            </span>
+                          </button>
+                        ))}
+                      </>
+                    ) : (
+                      <div className="rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-[#1E293B] p-3.5 text-xs text-[var(--text-secondary)]">
                         No upcoming events are published yet.
                       </div>
                     )}
 
                     <div className="flex flex-wrap gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => { setCampusTab('clubs'); setPage('campus'); }}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-medium text-[var(--text-primary)]"
-                      >
-                        <Users className="w-3.5 h-3.5 text-emerald-500" />
-                        <span>Clubs &amp; chapters ({clubs.length})</span>
-                      </button>
                       <button
                         type="button"
                         onClick={() => setPage('notices')}
@@ -1299,274 +1413,202 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
             )}
 
             {showGrievances && !isDayScholar && (page === 'new_complaint' || page === 'my_complaints') && (() => {
-              const filteredTickets = complaints.filter((t) => {
-                if (complaintFilter === 'Active') return t.status !== 'Completed';
-                if (complaintFilter === 'Resolved') return t.status === 'Completed';
-                return true;
+              const isResolved = (ticket) => /completed|resolved|closed/i.test(ticket.status || '');
+              const isInProgress = (ticket) => /progress|assigned|awaiting/i.test(ticket.status || '');
+              const filteredTickets = complaints.filter((ticket) => {
+                if (complaintFilter === 'Resolved') return isResolved(ticket);
+                if (complaintFilter === 'In Progress') return isInProgress(ticket);
+                return !isResolved(ticket) && !isInProgress(ticket);
               });
-              const quickPresets = [
-                { label: 'Fan regulator stuck', title: 'Ceiling fan regulator stuck', desc: 'Ceiling fan regulator speed stuck on level 1' },
-                { label: 'Wi-Fi / LAN packet loss', title: 'Corridor Wi-Fi / LAN packet loss', desc: 'LAN port & Wing AP dropping packets every 5 mins' },
-                { label: 'Leaking tap', title: 'Washbasin tap leaking', desc: 'Washbasin tap leaking continuously' },
-              ];
+
               return (
                 <div className="flex flex-col gap-4 pt-1">
-                  {/* Header */}
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <h1 className="text-[16px] font-semibold tracking-tight text-[var(--text-primary)]">
-                        {page === 'new_complaint' ? 'Lodge Hostel Grievance' : 'Hostel Complaints'}
-                      </h1>
-                      <div className="mt-1 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-indigo-500/10 border border-indigo-500/25 text-indigo-700 dark:text-indigo-400 text-[10px] font-semibold tabular-nums">
-                        <Zap className="w-3 h-3" />
-                        <span>Avg. resolution 4h</span>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="px-3 py-1.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)]"
-                      onClick={() => setPage('home')}
+                  {page === 'new_complaint' ? (
+                    <form
+                      onSubmit={handleCreateComplaint}
+                      className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 flex flex-col gap-3"
                     >
-                      ← Home
-                    </button>
-                  </div>
-
-                  {/* Raise New Complaint Form Card */}
-                  <form
-                    onSubmit={handleCreateComplaint}
-                    className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 flex flex-col gap-3"
-                  >
-                    <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)]">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <MapPin className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-                        <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                          {safeUser.hostel_block || 'Hostel'} · {safeUser.wing ? `Wing ${safeUser.wing}` : 'Campus'} · Room {safeUser.room || '-'}
-                        </span>
+                      <div>
+                        <label className="block text-[13px] font-medium text-[var(--text-secondary)] mb-1.5" htmlFor="student-complaint-category">
+                          Department
+                        </label>
+                        <select
+                          id="student-complaint-category"
+                          className="ptm-input w-full"
+                          value={category}
+                          onChange={(event) => setCategory(event.target.value)}
+                        >
+                          {departments.map((department) => (
+                            <option key={department.id} value={department.id}>{department.title}</option>
+                          ))}
+                        </select>
                       </div>
-                      <span className="text-[10px] font-mono font-medium text-emerald-600 dark:text-emerald-400 shrink-0">Verified</span>
-                    </div>
 
-                    {/* Department Category Chips + Native Select */}
-                    <div>
-                      <label className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1.5" htmlFor="student-complaint-category">
-                        Select Maintenance Department
-                      </label>
-                      {departments.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5 mb-2">
-                          {departments.map((d) => {
-                            const active = category === d.id;
+                      <div>
+                        <label className="block text-[13px] font-medium text-[var(--text-secondary)] mb-1.5" htmlFor="student-complaint-summary">
+                          Issue title
+                        </label>
+                        <input
+                          id="student-complaint-summary"
+                          type="text"
+                          className="ptm-input w-full"
+                          placeholder="What needs attention?"
+                          value={summary}
+                          onChange={(event) => setSummary(event.target.value)}
+                          required
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[13px] font-medium text-[var(--text-secondary)] mb-1.5" htmlFor="student-complaint-description">
+                          Description
+                        </label>
+                        <textarea
+                          id="student-complaint-description"
+                          rows="3"
+                          className="ptm-input w-full resize-y"
+                          placeholder="Describe the issue"
+                          value={description}
+                          onChange={(event) => setDescription(event.target.value)}
+                          required
+                        />
+                      </div>
+
+                      {!attachedPhotoName ? (
+                        <button
+                          type="button"
+                          onClick={() => setAttachedPhotoName(`IMG_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}_HOSTEL.jpg`)}
+                          className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-[var(--border-subtle)] px-3 text-[13px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-elevated)]"
+                        >
+                          <Camera className="h-4 w-4" strokeWidth={1.75} />
+                          <span>Add photo (optional)</span>
+                        </button>
+                      ) : (
+                        <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] px-3 py-2">
+                          <span className="min-w-0 truncate text-[13px] text-[var(--text-primary)]">{attachedPhotoName}</span>
+                          <button
+                            type="button"
+                            onClick={() => setAttachedPhotoName('')}
+                            aria-label="Remove attached photo"
+                            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+                          >
+                            <Trash2 className="h-4 w-4" strokeWidth={1.75} />
+                          </button>
+                        </div>
+                      )}
+
+                      <button
+                        type="submit"
+                        className="w-full min-h-[44px] rounded-xl bg-[#0F172A] dark:bg-emerald-500 text-white dark:text-slate-950 font-semibold text-sm disabled:opacity-55"
+                        disabled={submitting}
+                      >
+                        {submitting ? 'Submitting…' : 'Submit'}
+                      </button>
+                    </form>
+                  ) : (
+                    <div className="flex flex-col gap-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <h2 className="text-base font-semibold text-[var(--text-primary)]">Your complaints</h2>
+                          <p className="mt-0.5 text-xs text-[var(--text-secondary)]">Track open and resolved requests</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setPage('new_complaint')}
+                          className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-full bg-emerald-600 px-3.5 text-[13px] font-semibold text-white transition hover:bg-emerald-700"
+                        >
+                          <Plus size={17} strokeWidth={1.75} />
+                          <span>New</span>
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-1 rounded-xl bg-[var(--bg-elevated)] p-1" role="tablist" aria-label="Complaint status">
+                        {['Open', 'In Progress', 'Resolved'].map((filter) => (
+                          <button
+                            key={filter}
+                            type="button"
+                            role="tab"
+                            aria-selected={complaintFilter === filter}
+                            onClick={() => setComplaintFilter(filter)}
+                            className={`min-w-0 rounded-lg px-1.5 py-2 text-[11px] transition ${
+                              complaintFilter === filter
+                                ? 'bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] shadow-sm'
+                                : 'font-medium text-[var(--text-secondary)]'
+                            }`}
+                          >
+                            {filter}
+                          </button>
+                        ))}
+                      </div>
+
+                      {dataLoading && complaints.length === 0 ? (
+                        <ListRowSkeleton count={3} />
+                      ) : filteredTickets.length === 0 ? (
+                        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 text-center text-sm text-[var(--text-secondary)]">
+                          No {complaintFilter.toLowerCase()} complaints.
+                        </div>
+                      ) : (
+                        <div className="flex flex-col gap-2.5">
+                          {filteredTickets.map((ticket) => {
+                            const resolved = isResolved(ticket);
+                            const inProgress = isInProgress(ticket);
+                            const pillClass = resolved
+                              ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                              : inProgress
+                                ? 'bg-indigo-500/10 text-indigo-700 dark:text-indigo-400'
+                                : 'bg-amber-500/10 text-amber-700 dark:text-amber-400';
+
                             return (
-                              <button
-                                key={d.id}
-                                type="button"
-                                onClick={() => setCategory(d.id)}
-                                className={`px-2.5 py-1.5 rounded-xl text-[11px] border transition-all ${
-                                  active
-                                    ? 'bg-[#0F172A] dark:bg-emerald-500 text-white dark:text-slate-950 border-transparent font-semibold'
-                                    : 'bg-[var(--bg-canvas)] text-[var(--text-secondary)] border-[var(--border-subtle)] font-medium'
-                                }`}
+                              <div
+                                key={ticket.ticket_id}
+                                role="button"
+                                tabIndex={0}
+                                onClick={() => setTicketDrawerItem(ticket)}
+                                onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') setTicketDrawerItem(ticket); }}
+                                className="flex cursor-pointer flex-col gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 text-left transition hover:border-slate-300 dark:hover:border-slate-700"
                               >
-                                {d.icon} {d.title}
-                              </button>
+                                <div className="flex w-full items-center justify-between gap-2">
+                                  <div className="flex min-w-0 items-center gap-1.5 truncate">
+                                    <span className="text-xs font-medium text-[var(--text-primary)]">#{ticket.ticket_id}</span>
+                                    <span className="truncate text-xs text-[var(--text-secondary)]">· {ticket.routed_to || ticket.category}</span>
+                                  </div>
+                                  <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${pillClass}`}>
+                                    {ticket.syncing ? 'Sending…' : ticket.status}
+                                  </span>
+                                </div>
+                                <p className="text-sm font-medium leading-snug text-[var(--text-primary)]">{ticket.summary}</p>
+                                <div className="flex w-full items-center justify-between text-[11px] text-[var(--text-secondary)]">
+                                  <span>Logged {ticket.created_at}</span>
+                                  <div className="flex items-center gap-2">
+                                    {ticket.status === 'Pending' && !ticket.syncing && (
+                                      <button
+                                        type="button"
+                                        onClick={(event) => handleDeleteComplaint(ticket.ticket_id, event)}
+                                        disabled={deletingTicketId === ticket.ticket_id || submitting}
+                                        className="inline-flex items-center gap-1 font-medium text-rose-600 dark:text-rose-400"
+                                      >
+                                        <Trash2 size={14} strokeWidth={1.75} />
+                                        <span>{deletingTicketId === ticket.ticket_id ? 'Deleting…' : 'Delete'}</span>
+                                      </button>
+                                    )}
+                                    <span className="font-medium text-emerald-700 dark:text-emerald-400">Details</span>
+                                  </div>
+                                </div>
+                              </div>
                             );
                           })}
                         </div>
                       )}
-                      <select
-                        id="student-complaint-category"
-                        className="ptm-input"
-                        value={category}
-                        onChange={(e) => setCategory(e.target.value)}
-                      >
-                        {departments.map((d) => <option key={d.id} value={d.id}>{d.icon} {d.title}</option>)}
-                      </select>
                     </div>
-
-                    {/* Quick Issue Presets */}
-                    <div>
-                      <span className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1.5">Quick Issue Presets</span>
-                      <div className="flex flex-wrap gap-1.5">
-                        {quickPresets.map((preset) => (
-                          <button
-                            key={preset.label}
-                            type="button"
-                            onClick={() => {
-                              setSummary(preset.title);
-                              setDescription(preset.desc);
-                            }}
-                            className="px-2.5 py-1 rounded-lg bg-[var(--bg-elevated)] text-[10px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
-                          >
-                            {preset.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1" htmlFor="student-complaint-summary">
-                        Short Issue Title
-                      </label>
-                      <input
-                        id="student-complaint-summary"
-                        type="text"
-                        className="ptm-input"
-                        placeholder="e.g. Ceiling fan regulator not working"
-                        value={summary}
-                        onChange={(e) => setSummary(e.target.value)}
-                        required
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1" htmlFor="student-complaint-description">
-                        Detailed Description
-                      </label>
-                      <textarea
-                        id="student-complaint-description"
-                        rows="2"
-                        className="ptm-input resize-none"
-                        placeholder="Describe the issue and preferred time..."
-                        value={description}
-                        onChange={(e) => setDescription(e.target.value)}
-                        required
-                      />
-                    </div>
-
-                    {/* Optional Photo Attachment Slot */}
-                    {!attachedPhotoName ? (
-                      <button
-                        type="button"
-                        onClick={() => setAttachedPhotoName(`IMG_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}_HOSTEL.jpg`)}
-                        className="w-full py-2.5 px-3 rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-xs font-medium text-[var(--text-secondary)] flex items-center justify-center gap-2 hover:border-emerald-500 transition-colors"
-                      >
-                        <Camera className="w-3.5 h-3.5" />
-                        <span>Attach photo · Optional</span>
-                      </button>
-                    ) : (
-                      <div className="p-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <div className="w-8 h-8 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
-                            <Image className="w-4 h-4" />
-                          </div>
-                          <div className="min-w-0">
-                            <p className="text-xs font-mono font-medium text-[var(--text-primary)] truncate">{attachedPhotoName}</p>
-                            <p className="text-[10px] text-[var(--text-secondary)] tabular-nums">Attached · Room {safeUser.room || '-'}</p>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setAttachedPhotoName('')}
-                          aria-label="Remove attached photo"
-                          className="w-7 h-7 rounded-lg bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    )}
-
-                    <button
-                      type="submit"
-                      className="w-full min-h-[44px] rounded-xl bg-[#0F172A] dark:bg-emerald-500 text-white dark:text-slate-950 font-semibold text-xs flex items-center justify-center gap-2 shadow-xs hover:opacity-95 active:scale-[0.98] disabled:opacity-55 transition-all"
-                      disabled={submitting}
-                    >
-                      <Send className="w-3.5 h-3.5" />
-                      <span>{submitting ? 'Submitting Grievance...' : 'Submit Grievance'}</span>
-                    </button>
-                  </form>
-
-                  {/* My Tickets List with Status Filter Pills */}
-                  <div className="flex flex-col gap-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">My Tickets List</h2>
-                      <div className="inline-flex items-center p-0.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
-                        {['All', 'Active', 'Resolved'].map((f) => (
-                          <button
-                            key={f}
-                            type="button"
-                            onClick={() => setComplaintFilter(f)}
-                            className={`px-2 py-1 rounded-md text-[10px] transition-all ${
-                              complaintFilter === f
-                                ? 'font-semibold bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
-                                : 'font-medium text-[var(--text-secondary)]'
-                            }`}
-                          >
-                            {f}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    {dataLoading && complaints.length === 0 ? (
-                      <ListRowSkeleton count={3} />
-                    ) : filteredTickets.length === 0 ? (
-                      <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-6 text-center text-xs text-[var(--text-secondary)]">
-                        No complaints logged yet.
-                      </div>
-                    ) : (
-                      <div className="flex flex-col gap-2.5">
-                        {filteredTickets.map((c) => {
-                          const isCompleted = c.status === 'Completed';
-                          const isInProgress = /progress|assigned|awaiting/i.test(c.status || '');
-                          const pillClass = isCompleted
-                            ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-                            : isInProgress
-                            ? 'bg-indigo-500/10 text-indigo-700 dark:text-indigo-400'
-                            : 'bg-amber-500/10 text-amber-700 dark:text-amber-400';
-
-                          return (
-                            <div
-                              key={c.ticket_id}
-                              role="button"
-                              tabIndex={0}
-                              onClick={() => setTicketDrawerItem(c)}
-                              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setTicketDrawerItem(c); }}
-                              className="text-left rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3.5 flex flex-col gap-2 hover:border-slate-300 dark:hover:border-slate-700 cursor-pointer transition-all"
-                            >
-                              <div className="w-full flex items-center justify-between gap-2">
-                                <div className="flex items-center gap-1.5 min-w-0 truncate">
-                                  <span className="text-[11px] font-mono font-semibold text-[var(--text-primary)] tabular-nums">
-                                    #{c.ticket_id}
-                                  </span>
-                                  <span className="text-[11px] text-[var(--text-secondary)] truncate">· {c.routed_to || c.category}</span>
-                                </div>
-                                <span className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-semibold ${pillClass}`}>
-                                  {c.syncing ? 'Sending…' : c.status}
-                                </span>
-                              </div>
-                              <p className="text-xs font-medium text-[var(--text-primary)] leading-snug">{c.summary}</p>
-                              <div className="w-full flex items-center justify-between text-[10px] text-[var(--text-secondary)] tabular-nums">
-                                <span>Logged {c.created_at}</span>
-                                <div className="flex items-center gap-2">
-                                  {c.status === 'Pending' && !c.syncing && (
-                                    <button
-                                      type="button"
-                                      onClick={(e) => handleDeleteComplaint(c.ticket_id, e)}
-                                      disabled={deletingTicketId === c.ticket_id || submitting}
-                                      className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400 font-semibold"
-                                    >
-                                      <Trash2 size={12} />
-                                      <span>{deletingTicketId === c.ticket_id ? 'Deleting…' : 'Delete'}</span>
-                                    </button>
-                                  )}
-                                  <span className="font-medium text-emerald-600 dark:text-emerald-400">View Timeline →</span>
-                                </div>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
+                  )}
                 </div>
               );
             })()}
 
             {showGrievances && page === 'ticket_detail' && selectedTicket && (
               <div>
-                <div className="ptm-drill-header">
-                  <button className="ptm-back-btn" onClick={() => setPage('my_complaints')}>←</button>
-                  <span className="ptm-tag-pill">{selectedTicket.ticket_id}</span>
-                  <h1 className="ptm-page-title">{selectedTicket.summary}</h1>
+                <div className="mb-3">
+                  <span className="ptm-tag-pill">#{selectedTicket.ticket_id}</span>
                 </div>
                 <div className="ptm-card">
                   <p>{selectedTicket.description}</p>
@@ -1593,10 +1635,6 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
 
             {showEvents && page === 'clubs_list' && (
               <div>
-                <div className="ptm-drill-header">
-                  <button className="ptm-back-btn" onClick={() => setPage('home')}>←</button>
-                  <h1 className="ptm-page-title">Official College Clubs &amp; Chapters</h1>
-                </div>
                 <div className="ptm-card">
                   {dataLoading && clubs.length === 0 ? (
                     <ListRowSkeleton count={4} />
@@ -1612,7 +1650,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                             <div className="ptm-list-sub">{c.mission}</div>
                             <span className="ptm-tag-pill">Faculty Advisor: {c.faculty_advisor}</span>
                           </div>
-                          <span>›</span>
+                          <ChevronRight size={18} strokeWidth={1.75} aria-hidden="true" />
                         </div>
                       ))}
                     </div>
@@ -1623,11 +1661,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
 
             {showEvents && page === 'club_detail' && selectedClub && (
               <div>
-                <div className="ptm-drill-header">
-                  <button className="ptm-back-btn" onClick={() => clubSubView !== 'hub' ? setClubSubView('hub') : setPage('clubs_list')}>←</button>
-                  <h1 className="ptm-page-title">{selectedClub.name}</h1>
-                  <p className="ptm-page-sub">{selectedClub.mission}</p>
-                </div>
+                <p className="ptm-page-sub mb-3">{selectedClub.mission}</p>
                 <div className="ptm-card">
                   <div className="ptm-icon-grid">
                     <button className="ptm-icon-tile" onClick={() => setClubSubView('hub')}><div className="ptm-icon-circle"><Ticket size={20} /></div><span className="ptm-icon-label">Club Events</span></button>
@@ -1654,7 +1688,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Calendar size={13} /> {ev.date}</span>
                               </div>
                             </div>
-                            <span>›</span>
+                            <ChevronRight size={18} strokeWidth={1.75} aria-hidden="true" />
                           </div>
                         ))
                       )}
@@ -1716,10 +1750,6 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
 
             {showEvents && page === 'events_list' && (
               <div>
-                <div className="ptm-drill-header">
-                  <button className="ptm-back-btn" onClick={() => setPage('home')}>←</button>
-                  <h1 className="ptm-page-title">EventRadar — Campus Events</h1>
-                </div>
                 <div className="ptm-card">
                   {dataLoading && visibleEvents.length === 0 ? (
                     <ListRowSkeleton count={4} />
@@ -1741,7 +1771,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                               <Users size={12} /> {ev.rsvps?.length || 0} Attending
                             </span>
                           </div>
-                          <span>›</span>
+                          <ChevronRight size={18} strokeWidth={1.75} aria-hidden="true" />
                         </div>
                       ))}
                     </div>
@@ -1752,10 +1782,8 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
 
             {showEvents && page === 'event_detail' && selectedEvent && (
               <div>
-                <div className="ptm-drill-header">
-                  <button className="ptm-back-btn" onClick={() => setPage('events_list')}>←</button>
+                <div className="mb-3">
                   <span className="ptm-tag-pill">{selectedEvent.club_id}</span>
-                  <h1 className="ptm-page-title">{selectedEvent.title}</h1>
                 </div>
                 <div className="ptm-card">
                   <div className="ptm-section-title">Important Event Information</div>
@@ -1842,10 +1870,6 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
 
             {showEvents && page === 'notices' && (
               <div>
-                <div className="ptm-drill-header">
-                  <button className="ptm-back-btn" onClick={() => setPage('home')}>←</button>
-                  <h1 className="ptm-page-title">Campus Notice Board</h1>
-                </div>
                 <div className="ptm-card">
                   {dataLoading && notices.length === 0 ? (
                     <ListRowSkeleton count={4} />
@@ -1860,7 +1884,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                             <div className="ptm-list-title">{n.title}</div>
                             <div className="ptm-list-sub">{n.club_id} • For: {n.target_year} ({n.target_branch})</div>
                           </div>
-                          <span>›</span>
+                          <ChevronRight size={18} strokeWidth={1.75} aria-hidden="true" />
                         </div>
                       ))}
                     </div>
@@ -1871,10 +1895,8 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
 
             {showEvents && page === 'notice_detail' && selectedNotice && (
               <div>
-                <div className="ptm-drill-header">
-                  <button className="ptm-back-btn" onClick={() => setPage('notices')}>←</button>
-                  <span className="ptm-tag-pill">{selectedNotice.club_id} • {selectedNotice.created_at}</span>
-                  <h1 className="ptm-page-title">{selectedNotice.title}</h1>
+                <div className="mb-3">
+                  <span className="ptm-tag-pill">{selectedNotice.club_id} · {selectedNotice.created_at}</span>
                 </div>
                 <div className="ptm-card">
                   <div className="ptm-section-title">Important Notice Details</div>
@@ -1902,10 +1924,6 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
 
             {showEvents && page === 'calendar' && (
               <div>
-                <div className="ptm-drill-header">
-                  <button className="ptm-back-btn" onClick={() => setPage('home')}>←</button>
-                  <h1 className="ptm-page-title">Event Calendar</h1>
-                </div>
                 <div className="ptm-card">
                   <div className="ptm-row-between" style={{ marginBottom: '14px' }}>
                     <button className="ptm-btn-secondary" aria-label="Previous month" onClick={() => changeMonth(-1)}><ChevronLeft size={16} /></button>
@@ -1949,7 +1967,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                             <MapPin size={13} /> {ev.venue}
                           </div>
                         </div>
-                        <span>›</span>
+                        <ChevronRight size={18} strokeWidth={1.75} aria-hidden="true" />
                       </div>
                     ))
                   )}
@@ -1978,7 +1996,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                         <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
                         <span>Live Class In Progress</span>
                       </span>
-                      <span className="text-[11px] font-mono text-[var(--text-secondary)]">ESP32-S3</span>
+                      <span className="text-[11px] text-[var(--text-secondary)]">Classroom</span>
                     </div>
                     <div>
                       <h2 className="text-base font-semibold text-[var(--text-primary)]">
@@ -2009,7 +2027,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                     <div className="min-w-0">
                       <div className="text-sm font-semibold text-[var(--text-primary)]">Classroom Check-In (BLE)</div>
                       <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                        Verify your nearby classroom ESP32 beacon or save an offline attendance receipt.
+                        Verify the nearby classroom beacon to check in.
                       </p>
                     </div>
                     <button
@@ -2024,7 +2042,15 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                     </button>
                   </section>
                 )}
-                <StudentAttendanceV2 apiUrl={apiUrl} modules={modules} user={user} onHome={() => setPage('home')} />
+                <StudentAttendanceV2
+                  apiUrl={apiUrl}
+                  modules={modules}
+                  user={user}
+                  onHome={() => setPage('home')}
+                  showHeader={false}
+                  enrollmentRequested={deviceEnrollmentRequested}
+                  onEnrollmentRequestHandled={() => setDeviceEnrollmentRequested(false)}
+                />
               </>
             )}
             {page === 'classroom_ble' && (
@@ -2043,119 +2069,124 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                   apiUrl={apiUrl}
                   user={safeUser}
                   hostels={hostelConfig}
+                  initialMode={initialPassMode}
+                  hideHeader
                   initialPasses={leavePasses}
                   onPassesChange={(next) => updateLeavePasses(next, true)}
                   onMessageWarden={() => setPage(showGrievances ? 'my_complaints' : 'campus')}
+                  onOpenProfile={openProfileInCampus}
                 />
               </Suspense>
             )}
 
+            {page === 'settings' && (
+              <div className="flex flex-col gap-3 pt-1">
+                <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                  <h2 className="text-sm font-semibold text-[var(--text-primary)]">Appearance</h2>
+                  <p className="mt-1 mb-3 text-xs text-[var(--text-secondary)]">Choose your preferred theme.</p>
+                  <ThemeSwitcher className="w-full grid-cols-3" />
+                </section>
+
+                <section className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <ShieldCheck className="h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" strokeWidth={1.75} />
+                    <div className="min-w-0">
+                      <h2 className="text-sm font-semibold text-[var(--text-primary)]">Device Status</h2>
+                      <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                        {safeUser.biometric_status === 'Locked' ? 'Verified and bound to this phone' : 'This phone is not bound yet'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="min-h-9 shrink-0 rounded-full bg-[var(--bg-elevated)] px-3 text-xs font-semibold text-[var(--text-primary)]"
+                    onClick={openDeviceSetup}
+                  >
+                    {safeUser.biometric_status === 'Locked' ? 'Details' : 'Set up'}
+                  </button>
+                </section>
+
+                <button
+                  type="button"
+                  className="w-full min-h-11 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 text-left text-sm font-medium text-[var(--text-primary)]"
+                  onClick={onLogout}
+                >
+                  Sign out
+                </button>
+              </div>
+            )}
+
             {(page === 'campus' || page === 'profile') && (
               <div className="flex flex-col gap-4 pt-1">
-                {/* Screen 5 Top Sub-Navigation Segmented Toggle */}
-                <div className="flex items-center gap-2">
-                  <div className="flex-1 p-1 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] grid grid-cols-2 gap-1">
+                {page === 'campus' && campusTab !== 'profile' && (
+                  <div
+                    className="grid grid-cols-2 gap-1 rounded-2xl border border-[#E2E8F0] bg-[#F1F5F9] p-1 dark:border-[#1E293B] dark:bg-[#1E293B]"
+                    role="tablist"
+                    aria-label="Campus sections"
+                  >
                     <button
                       type="button"
+                      role="tab"
+                      aria-selected={campusTab === 'notices'}
+                      onClick={() => { setCampusTab('notices'); setPage('campus'); }}
+                      className={`min-h-10 rounded-xl text-xs transition-all ${
+                        campusTab === 'notices'
+                          ? 'border border-[#E2E8F0] bg-white font-semibold text-[#0F172A] dark:border-[#1E293B] dark:bg-[#111827] dark:text-[#F8FAFC]'
+                          : 'font-medium text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      Notices
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={campusTab === 'clubs'}
                       onClick={() => { setCampusTab('clubs'); setPage('campus'); }}
-                      className={`py-1.5 rounded-lg text-xs transition-all ${
-                        page === 'campus' && campusTab === 'clubs'
-                          ? 'font-semibold bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
+                      className={`min-h-10 rounded-xl text-xs transition-all ${
+                        campusTab === 'clubs'
+                          ? 'border border-[#E2E8F0] bg-white font-semibold text-[#0F172A] dark:border-[#1E293B] dark:bg-[#111827] dark:text-[#F8FAFC]'
                           : 'font-medium text-[var(--text-secondary)]'
                       }`}
                     >
                       Clubs &amp; Events
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => openProfileInCampus()}
-                      className={`py-1.5 rounded-lg text-xs transition-all ${
-                        page === 'profile' || campusTab === 'profile'
-                          ? 'font-semibold bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
-                          : 'font-medium text-[var(--text-secondary)]'
-                      }`}
-                    >
-                      Profile &amp; Security
-                    </button>
                   </div>
-                </div>
+                )}
+
+                {page === 'campus' && campusTab === 'notices' && (
+                  <div className="flex flex-col gap-3" role="tabpanel" aria-label="Notices">
+                    {notices.length > 0 ? notices.map((notice) => (
+                      <button
+                        key={notice.notice_id}
+                        type="button"
+                        onClick={() => { setSelectedNotice(notice); setPage('notice_detail'); }}
+                        className="flex flex-col gap-2 rounded-2xl border border-[#E2E8F0] bg-white p-3.5 text-left transition hover:border-emerald-500/40 dark:border-[#1E293B] dark:bg-[#111827]"
+                      >
+                        <span className="self-start rounded-full bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-400">
+                          {notice.club_id || 'Notice'}
+                        </span>
+                        <span className="text-sm font-semibold leading-snug text-[var(--text-primary)]">{notice.title}</span>
+                        <span className="text-[11px] text-[var(--text-secondary)]">
+                          For {notice.target_year} · {notice.target_branch}
+                        </span>
+                      </button>
+                    )) : (
+                      <div className="rounded-2xl border border-[#E2E8F0] bg-white p-3.5 text-sm text-[var(--text-secondary)] dark:border-[#1E293B] dark:bg-[#111827]">
+                        No notices posted yet
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* TAB A: CLUBS & EVENTS */}
                 {page === 'campus' && campusTab === 'clubs' && (
                   <div className="flex flex-col gap-4">
-                    {/* Featured Spotlight Event Card */}
-                    {upcomingEvents.length > 0 ? (() => {
-                      const spotlight = upcomingEvents[0];
-                      const isGoing = (spotlight.rsvps || []).includes(safeUser.user_id);
-                      return (
-                        <div className="relative overflow-hidden rounded-2xl bg-gradient-to-br from-slate-900 via-slate-900 to-indigo-950 border border-slate-800 p-4 text-white">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/30 text-emerald-300 text-[10px] font-semibold">
-                              Featured Spotlight
-                            </span>
-                            <span className="text-[11px] font-mono text-slate-300 tabular-nums truncate">
-                              {spotlight.date} · {spotlight.venue}
-                            </span>
-                          </div>
-                          <h2 className="mt-2.5 text-base font-bold tracking-tight text-white">
-                            {spotlight.title}
-                          </h2>
-                          <p className="mt-1 text-xs text-slate-300 leading-relaxed line-clamp-2">
-                            {spotlight.description || `${spotlight.club_id} campus event · Tap for full details or RSVP`}
-                          </p>
-                          <div className="mt-3.5 flex items-center justify-between gap-2">
-                            <span className="text-[11px] text-slate-300 tabular-nums">
-                              {spotlight.rsvps?.length || 0} Students Going
-                            </span>
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() => setPage('calendar')}
-                                className="px-2.5 py-2 rounded-xl bg-white/10 text-slate-200 text-xs font-medium"
-                              >
-                                Calendar
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleRsvp(spotlight.event_id)}
-                                disabled={rsvpPending}
-                                className={`px-3.5 py-2 rounded-xl font-semibold text-xs flex items-center gap-1.5 active:scale-95 transition-all ${
-                                  isGoing
-                                    ? 'bg-white/15 border border-emerald-400/40 text-emerald-300'
-                                    : 'bg-emerald-500 text-slate-950'
-                                }`}
-                              >
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                                <span>{isGoing ? 'Going ✓' : 'RSVP / Going'}</span>
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })() : (
-                      <div className="relative overflow-hidden rounded-2xl bg-gradient-to-br from-slate-900 via-slate-900 to-indigo-950 border border-slate-800 p-4 text-white">
-                        <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/30 text-emerald-300 text-[10px] font-semibold">
-                          Campus Hub
-                        </span>
-                        <h2 className="mt-2 text-base font-bold text-white">Student Clubs, Events &amp; Notices</h2>
-                        <p className="mt-1 text-xs text-slate-300">Check published campus events, student chapters, and official circulars.</p>
-                        <div className="mt-3 flex gap-2">
-                          <button type="button" onClick={() => setPage('calendar')} className="px-3 py-1.5 rounded-xl bg-emerald-500 text-slate-950 text-xs font-semibold">
-                            Event Calendar
-                          </button>
-                          <button type="button" onClick={() => setPage('notices')} className="px-3 py-1.5 rounded-xl bg-white/10 text-white text-xs font-semibold">
-                            Notice board ({notices.length})
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
                     {/* Student Clubs Horizontal Scroll Cards */}
                     <div>
                       <div className="flex items-center justify-between mb-2">
                         <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Student Clubs</h3>
-                        <button type="button" onClick={() => setPage('clubs_list')} className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                          All Clubs ({clubs.length}) →
+                        <button type="button" onClick={() => setPage('clubs_list')} className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                          All Clubs ({clubs.length}) <ChevronRight size={14} strokeWidth={1.75} />
                         </button>
                       </div>
                       {clubs.length > 0 ? (
@@ -2163,10 +2194,10 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                           {clubs.map((c) => (
                             <div
                               key={c.club_id}
-                              className="w-[175px] shrink-0 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3.5 flex flex-col justify-between gap-3"
+                              className="w-[175px] shrink-0 rounded-2xl border border-[#E2E8F0] bg-white p-3.5 flex flex-col justify-between gap-3 dark:border-[#1E293B] dark:bg-[#111827]"
                             >
                               <div>
-                                <span className="px-2 py-0.5 rounded-md bg-[var(--bg-elevated)] text-[10px] font-medium text-[var(--text-secondary)]">
+                                <span className="px-2 py-0.5 rounded-md bg-[#F1F5F9] dark:bg-[#1E293B] text-[10px] font-medium text-[var(--text-secondary)]">
                                   {c.club_id}
                                 </span>
                                 <h4 className="mt-2 text-xs font-bold text-[var(--text-primary)] leading-snug">{c.name}</h4>
@@ -2185,26 +2216,23 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                           ))}
                         </div>
                       ) : (
-                        <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 text-xs text-[var(--text-secondary)]">
-                          No clubs published yet.
+                        <div className="rounded-2xl border border-[#E2E8F0] bg-white p-3.5 text-sm text-[var(--text-secondary)] dark:border-[#1E293B] dark:bg-[#111827]">
+                          No clubs published yet
                         </div>
                       )}
                     </div>
 
                     {/* Upcoming Campus Events List */}
                     <div className="flex flex-col gap-2.5">
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center">
                         <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Upcoming Campus Events</h3>
-                        <button type="button" onClick={() => setPage('notices')} className="text-[11px] font-medium text-[var(--text-secondary)]">
-                          Notice board ({notices.length})
-                        </button>
                       </div>
                       {upcomingEvents.length > 0 ? upcomingEvents.map((ev) => {
                         const isGoing = (ev.rsvps || []).includes(safeUser.user_id);
                         return (
                           <div
                             key={ev.event_id}
-                            className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3.5 flex items-center justify-between gap-3"
+                            className="rounded-2xl border border-[#E2E8F0] bg-white p-3.5 flex items-center justify-between gap-3 dark:border-[#1E293B] dark:bg-[#111827]"
                           >
                             <button
                               type="button"
@@ -2226,12 +2254,12 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                                   : 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
                               }`}
                             >
-                              {isGoing ? 'Going ✓' : 'RSVP'}
+                              {isGoing ? 'Going' : 'RSVP'}
                             </button>
                           </div>
                         );
                       }) : (
-                        <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 text-xs text-[var(--text-secondary)]">
+                        <div className="rounded-2xl border border-[#E2E8F0] bg-white p-3.5 text-sm text-[var(--text-secondary)] dark:border-[#1E293B] dark:bg-[#111827]">
                           No upcoming events right now.
                         </div>
                       )}
@@ -2272,75 +2300,27 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                     </div>
 
                     {/* Device Lock Security Card */}
-                    <div className="rounded-2xl bg-[var(--bg-surface)] border border-emerald-500/35 p-4 flex flex-col gap-3">
+                    <div className="rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-[#1E293B] p-3 flex items-center justify-between gap-3">
                       <div className="flex items-center gap-2.5">
-                        <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
-                          <ShieldCheck className="w-5 h-5" />
+                        <div className="w-8 h-8 rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                          <ShieldCheck className="w-4 h-4" />
                         </div>
                         <div className="min-w-0">
-                          <h2 className="text-xs font-bold text-[var(--text-primary)]">
-                            {safeUser.biometric_status === 'Locked'
-                              ? 'Device Lock Active · Hardware Bound'
-                              : `Device Enrollment · ${safeUser.biometric_status || 'Standard'}`}
+                          <h2 className="text-xs font-semibold text-[var(--text-primary)]">
+                            {safeUser.biometric_status === 'Locked' ? 'Device Verified' : 'Device setup needed'}
                           </h2>
-                          <p className="text-[11px] font-mono text-[var(--text-secondary)] mt-0.5 truncate tabular-nums">
-                            {safeUser.user_id} · ECDSA-P256 / WebAuthn
+                          <p className="text-[10px] text-[var(--text-secondary)]">
+                            {safeUser.biometric_status === 'Locked' ? 'Bound to this phone' : 'Not bound to this phone'}
                           </p>
                         </div>
                       </div>
-                      <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
-                        Your Vidyut OS identity is cryptographically bound to this device to prevent proxy classroom check-ins or credential sharing.
-                      </p>
                       <button
                         type="button"
-                        onClick={() => setDeviceCertOpen(true)}
-                        className="w-full h-10 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/15 border border-emerald-500/25 text-emerald-700 dark:text-emerald-400 font-semibold text-xs flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all"
+                        onClick={openDeviceSetup}
+                        className="h-9 shrink-0 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-3 text-xs font-semibold text-[var(--text-primary)] transition active:scale-[0.98] dark:border-[#1E293B] dark:bg-[#1E293B]"
                       >
-                        <FileBadge2 className="w-3.5 h-3.5" />
-                        <span>View Device Attestation Certificate</span>
+                        Details
                       </button>
-                    </div>
-
-                    {/* App Preferences Card */}
-                    <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 flex flex-col gap-3.5">
-                      <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">App Preferences</h3>
-                      <div className="flex flex-col gap-1.5">
-                        <span className="text-xs font-medium text-[var(--text-primary)]">Appearance Theme</span>
-                        <ThemeSwitcher />
-                      </div>
-                      <div className="pt-2 border-t border-[var(--border-subtle)] flex flex-col gap-2.5">
-                        <button
-                          type="button"
-                          onClick={() => setPage('classroom_ble')}
-                          className="flex items-center justify-between py-1 text-left"
-                        >
-                          <div className="flex items-center gap-2.5">
-                            <RefreshCw className="w-4 h-4 text-[var(--text-secondary)]" />
-                            <span className="text-xs font-medium text-[var(--text-primary)]">Offline BLE Receipt Sync</span>
-                          </div>
-                          <span className="text-[11px] font-mono text-emerald-600 dark:text-emerald-400">Auto · On</span>
-                        </button>
-                        <div className="flex items-center justify-between py-1">
-                          <div className="flex items-center gap-2.5">
-                            <Wifi className="w-4 h-4 text-[var(--text-secondary)]" />
-                            <span className="text-xs font-medium text-[var(--text-primary)]">Registered Mobile</span>
-                          </div>
-                          <span className="text-[11px] font-mono text-[var(--text-secondary)] tabular-nums">
-                            {safeUser.phone || 'Not provided'}
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setMsg(`Contact your ${safeUser.hostel_block || 'hostel'} Warden desk via Hostel Complaints for urgent help.`)}
-                          className="flex items-center justify-between py-1 text-left"
-                        >
-                          <div className="flex items-center gap-2.5">
-                            <PhoneCall className="w-4 h-4 text-rose-500" />
-                            <span className="text-xs font-medium text-[var(--text-primary)]">Hostel Emergency Desk</span>
-                          </div>
-                          <span className="text-[11px] font-mono font-semibold text-rose-600 dark:text-rose-400 tabular-nums">24×7 SOS</span>
-                        </button>
-                      </div>
                     </div>
 
                     {/* Profile Correction Request (Warden Approved) */}
@@ -2419,9 +2399,6 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                       )}
                     </div>
 
-                    <Button variant="outline" type="button" className="w-full" onClick={onLogout}>
-                      Sign out
-                    </Button>
                   </div>
                 )}
               </div>
@@ -2517,7 +2494,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                     onClick={() => { void handleVerify(ticketDrawerItem.ticket_id, true); setTicketDrawerItem(null); }}
                     className="min-h-[40px] rounded-xl bg-emerald-500 text-slate-950 font-semibold text-xs"
                   >
-                    Verified Fixed ✓
+                    Verified Fixed
                   </button>
                   <button
                     type="button"
@@ -2533,9 +2510,9 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
               <button
                 type="button"
                 onClick={() => { setSelectedTicket(ticketDrawerItem); setTicketDrawerItem(null); setPage('ticket_detail'); }}
-                className="w-full min-h-[40px] rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)]"
+                className="inline-flex w-full min-h-[40px] items-center justify-center gap-1 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)]"
               >
-                Open Full Ticket View →
+                Open Full Ticket View <ChevronRight size={14} strokeWidth={1.75} />
               </button>
             </div>
           )}
@@ -2589,6 +2566,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
         active={mobileActive}
         onChange={handleMobileNav}
         className="ptm-student-tabbar"
+        ariaLabel="Student navigation"
       />
     </div>
   );

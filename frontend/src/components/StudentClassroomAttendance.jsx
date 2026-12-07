@@ -5,6 +5,7 @@ import { motion } from 'framer-motion';
 import {
   Bluetooth,
   BluetoothConnected,
+  Check,
   CloudUpload,
   DoorOpen,
   FileDown,
@@ -397,11 +398,9 @@ export default function StudentClassroomAttendance({
       {/* Header Row */}
       <div className="flex items-center justify-between gap-3 pt-1">
         <div>
-          <h2 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
-            Classroom Attendance (BLE Beacon)
-          </h2>
+          <h2 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">Classroom Check-In</h2>
           <p className="text-[11px] text-[var(--text-secondary)]">
-            Hardware-verified ESP32-S3 proximity · Online &amp; Offline mode
+            Verify a nearby classroom beacon to record attendance.
           </p>
         </div>
         {historyCachedOffline && (
@@ -420,14 +419,12 @@ export default function StudentClassroomAttendance({
           {error && <div className="ptm-alert-error mb-0" role="alert">{error}</div>}
           {notice && <div className="ptm-alert-success my-0" role="status">{notice}</div>}
 
-          {/* Celebratory Animated Checkmark Card after successful check-in */}
+          {/* Check-in confirmation */}
           {lastConfirmed && (
             <div className="rounded-2xl border border-emerald-500/35 bg-[var(--bg-surface)] p-4 relative overflow-hidden">
               <div className="flex items-start gap-3">
                 <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center shrink-0">
-                  <svg className="w-5 h-5 text-emerald-600 dark:text-emerald-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round">
-                    <path className="check-path" d="M20 6L9 17l-5-5" />
-                  </svg>
+                  <Check className="w-5 h-5 text-emerald-600 dark:text-emerald-400" strokeWidth={1.75} />
                 </div>
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between gap-2">
@@ -452,7 +449,7 @@ export default function StudentClassroomAttendance({
             </div>
           )}
 
-          {/* Hero BLE Radar Proximity & Live Check-In Card */}
+          {/* Nearby beacon and check-in controls */}
           <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex flex-col items-center text-center relative overflow-hidden">
             <div className="w-full flex items-center justify-between gap-2 z-10">
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)]">
@@ -485,32 +482,22 @@ export default function StudentClassroomAttendance({
               )}
             </div>
 
-            {/* Concentric Radar Pulse Animation */}
-            <div className="relative w-32 h-32 my-3.5 flex items-center justify-center">
-              {activeSignalWeak ? (
-                <>
-                  <div className="absolute w-24 h-24 rounded-full border border-dashed border-rose-400/50 animate-spin" style={{ animationDuration: '9s' }} />
-                  <div className="relative z-10 w-14 h-14 rounded-2xl bg-rose-500/10 border border-rose-500/25 text-rose-600 dark:text-rose-400 flex items-center justify-center">
-                    <Radio className="w-6 h-6" />
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div className={`absolute w-20 h-20 rounded-full border ${beacons.length > 0 && onlineLiveSessions.length === 0 ? 'border-amber-500/40' : 'border-emerald-500/40'} radar-ring-1`} />
-                  <div className={`absolute w-20 h-20 rounded-full border ${beacons.length > 0 && onlineLiveSessions.length === 0 ? 'border-amber-500/30' : 'border-emerald-500/30'} radar-ring-2`} />
-                  <div className={`absolute w-20 h-20 rounded-full border ${beacons.length > 0 && onlineLiveSessions.length === 0 ? 'border-amber-500/20' : 'border-emerald-500/20'} radar-ring-3`} />
-                  <div className={`relative z-10 w-16 h-16 rounded-2xl ${beacons.length > 0 && onlineLiveSessions.length === 0 ? 'bg-amber-500/15 border-amber-500/30 text-amber-600 dark:text-amber-400' : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-600 dark:text-emerald-400'} border flex flex-col items-center justify-center shadow-xs`}>
-                    <Bluetooth className="w-6 h-6" />
-                    <span className="text-[9px] font-mono font-semibold mt-0.5">ESP32</span>
-                  </div>
-                </>
-              )}
+            <div className={`my-4 flex h-14 w-14 items-center justify-center rounded-full border ${
+              activeSignalWeak
+                ? 'border-rose-500/25 bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                : beacons.length > 0 && onlineLiveSessions.length === 0
+                  ? 'border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                  : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+            }`}>
+              {activeSignalWeak ? <Radio className="h-6 w-6" strokeWidth={1.75} /> : <Bluetooth className="h-6 w-6" strokeWidth={1.75} />}
             </div>
 
-            <p className="text-[11px] font-mono text-[var(--text-secondary)] tabular-nums">
+            <p className="text-[11px] text-[var(--text-secondary)]">
               {activeSignalWeak
-                ? 'Move inside the classroom — min -80 dBm required'
-                : 'Min required: -80 dBm · Proximity Verified via BLE'}
+                ? 'Move closer to the classroom beacon.'
+                : activeSignalGood
+                  ? 'Beacon is ready for check-in.'
+                  : 'Use Verify Beacon via Bluetooth to find your classroom.'}
             </p>
 
             {/* Live Online Class Sessions */}
@@ -539,7 +526,7 @@ export default function StudentClassroomAttendance({
                         {session.beacon?.name ? `Room ${session.beacon.name}` : 'Classroom'}
                         {session.faculty_name ? ` · ${session.faculty_name}` : ''}
                         {matchedBeacon
-                          ? ` · ${matchedBeacon.connectedVerified ? 'Bluetooth connected' : formatBeaconRssi(matchedBeacon.rssi)}`
+                          ? ` · ${matchedBeacon.connectedVerified ? 'Beacon connected' : 'Beacon detected'}`
                           : " · Tap 'Verify Beacon via Bluetooth' below"}
                       </p>
                     </div>
@@ -561,7 +548,7 @@ export default function StudentClassroomAttendance({
                 <p className="mt-0.5 text-[11px] text-[var(--text-secondary)] leading-relaxed">
                   {!liveScanSupported && hasBluetoothPairSupport()
                     ? "Tap 'Verify Beacon via Bluetooth' below to select your classroom beacon for online or offline BLE check-in."
-                    : 'Pair with your room ESP32-S3 beacon or refresh nearby beacons when faculty starts class.'}
+                    : 'Refresh nearby beacons when your class begins.'}
                 </p>
               </div>
             ) : null}
@@ -605,7 +592,7 @@ export default function StudentClassroomAttendance({
                 <div>
                   <h3 className="text-xs font-semibold text-amber-800 dark:text-amber-300">Offline Classroom Session</h3>
                   <p className="text-[11px] text-amber-700/90 dark:text-amber-400/90 mt-0.5 leading-relaxed">
-                    Zero mobile data or Wi-Fi required. Saves a signed cryptographic receipt locally on your device.
+                    Check in without mobile data or Wi-Fi. Attendance will sync when you are online.
                   </p>
                 </div>
               </div>
@@ -692,7 +679,7 @@ export default function StudentClassroomAttendance({
         <div className="flex items-center justify-between gap-2">
           <div>
             <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">On-device receipts</h3>
-            <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">Signed local BLE attendance proofs</p>
+            <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">Attendance records saved on this device</p>
           </div>
           <button
             type="button"
@@ -844,8 +831,8 @@ export default function StudentClassroomAttendance({
       <Drawer open={Boolean(drawerReceipt)} onOpenChange={(open) => { if (!open) setDrawerReceipt(null); }}>
         <DrawerContent>
           <DrawerHeader>
-            <DrawerTitle>BLE Receipt Details</DrawerTitle>
-            <DrawerDescription>Cryptographic attendance proof saved on this device.</DrawerDescription>
+            <DrawerTitle>Attendance record</DrawerTitle>
+            <DrawerDescription>Saved on this device and synced when you are online.</DrawerDescription>
           </DrawerHeader>
           {drawerReceipt && (
             <div className="grid gap-3 text-sm tabular-nums">
@@ -854,7 +841,7 @@ export default function StudentClassroomAttendance({
                 <div className="font-semibold text-[var(--text-primary)]">{drawerReceipt.room_id} · {drawerReceipt.session_id}</div>
               </div>
               <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
-                <div className="text-xs text-[var(--text-secondary)]">HMAC Receipt</div>
+                <div className="text-xs text-[var(--text-secondary)]">Receipt ID</div>
                 <div className="break-all font-mono text-xs text-[var(--text-primary)]">{drawerReceipt.receipt}</div>
               </div>
               <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">

@@ -152,11 +152,6 @@ export default function App() {
 
 function AuthenticatedApp() {
   const isNativeApp = Capacitor.isNativePlatform();
-  const isStandalonePwa = typeof window !== 'undefined' && (
-    window.matchMedia?.('(display-mode: standalone)')?.matches
-    || window.navigator?.standalone === true
-  );
-  const hideInstallButton = isNativeApp || isStandalonePwa;
   const [user, setUser] = useState(null);
   const [authReady, setAuthReady] = useState(false);
   const [loginError, setLoginError] = useState(null);
@@ -209,8 +204,6 @@ function AuthenticatedApp() {
   const [deleteError, setDeleteError] = useState('');
   const [deleteNotice, setDeleteNotice] = useState('');
 
-  const [deferredPrompt, setDeferredPrompt] = useState(null);
-  const [showInstallHelp, setShowInstallHelp] = useState(false);
   const [networkFailure, setNetworkFailure] = useState(() => {
     const failure = getRouteDiagnostics().lastFailure;
     return failure && !failure.suppressed ? failure : null;
@@ -226,10 +219,6 @@ function AuthenticatedApp() {
   const [routeRetrying, setRouteRetrying] = useState(false);
   const overlayBackHandlerRef = React.useRef(() => false);
   overlayBackHandlerRef.current = () => {
-    if (showInstallHelp) {
-      setShowInstallHelp(false);
-      return true;
-    }
     if (showDeleteAccount) {
       setShowDeleteAccount(false);
       return true;
@@ -664,10 +653,6 @@ function AuthenticatedApp() {
     };
     restoreSession();
 
-    const handleBeforeInstallPrompt = (e) => {
-      e.preventDefault();
-      setDeferredPrompt(e);
-    };
     const handleAuthExpired = () => {
       queryClient.clear();
       localStorage.removeItem('vidyut_session_token');
@@ -679,10 +664,8 @@ function AuthenticatedApp() {
       setShowProfile(false);
       setLoginError('Your session expired. Please sign in again.');
     };
-    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
     window.addEventListener('vidyut-auth-expired', handleAuthExpired);
     return () => {
-      window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
       window.removeEventListener('vidyut-auth-expired', handleAuthExpired);
     };
   }, []);
@@ -718,16 +701,6 @@ function AuthenticatedApp() {
       listenerHandle?.remove();
     };
   }, []);
-
-  const handleInstallClick = async () => {
-    if (deferredPrompt) {
-      deferredPrompt.prompt();
-      const { outcome } = await deferredPrompt.userChoice;
-      if (outcome === 'accepted') setDeferredPrompt(null);
-    } else {
-      setShowInstallHelp(true);
-    }
-  };
 
   const handleProfileSave = async (e) => {
     e.preventDefault();
@@ -876,38 +849,7 @@ function AuthenticatedApp() {
     <div className="ptm-root">
       <style>{PAYTM_APPLE_CSS}{uiSpecCss}</style>
 
-      {showInstallHelp ? (
-        <div className="ptm-main-container">
-          <div className="ptm-page-wrap">
-            <div className="ptm-drill-header">
-              <button className="ptm-back-btn" onClick={() => setShowInstallHelp(false)}>←</button>
-              <h1 className="ptm-page-title">Install Vidyut OS</h1>
-            </div>
-            <div className="ptm-card">
-              <div className="ptm-section-title">Download on Your Phone</div>
-              <div className="ptm-list">
-                <div className="ptm-list-row">
-                  <div className="ptm-avatar-pastel" style={{ background: '#E0F2FE', color: '#0369A1' }}>🤖</div>
-                  <div className="ptm-list-main">
-                    <div className="ptm-list-title">Android (Chrome / Brave)</div>
-                    <div className="ptm-list-sub">Tap the 3-dots menu (⋮) at the top-right and select "Install App" or "Add to Home Screen".</div>
-                  </div>
-                </div>
-                <div className="ptm-list-row">
-                  <div className="ptm-avatar-pastel" style={{ background: '#F3E8FF', color: '#6D28D9' }}>🍎</div>
-                  <div className="ptm-list-main">
-                    <div className="ptm-list-title">iPhone (Safari)</div>
-                    <div className="ptm-list-sub">Tap the Share button at the bottom of Safari and tap "Add to Home Screen".</div>
-                  </div>
-                </div>
-              </div>
-              <button className="ptm-btn-primary" style={{ marginTop: '16px' }} onClick={() => setShowInstallHelp(false)}>
-                Got It, Return to Portal
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : !user ? (staffLoginLoading ? (
+      {!user ? (staffLoginLoading ? (
         <div className="ptm-login-screen ptm-login-screen--progress">
           <section className="ptm-login-progress-hero">
             <div className="ptm-login-brand">
@@ -987,9 +929,6 @@ function AuthenticatedApp() {
                 ? 'Your onboarding desk will review your request and issue a one-time password.'
                 : 'Sign in with your roll number to mark attendance, apply for leave and more.'}</p>
             </div>
-            {!forgotPassword && !hideInstallButton && <button type="button" className="ptm-install-chip" onClick={handleInstallClick}>
-              <Icon name="arrow" size={17} /> Install Vidyut OS
-            </button>}
           </section>
 
           <main className={`ptm-login-box${forgotPassword ? ' ptm-login-box--forgot' : ''}`} aria-labelledby="ptm-login-title">
@@ -1199,11 +1138,6 @@ function AuthenticatedApp() {
               </button>
               <div className="ptm-header-actions">
                 <ThemeSwitcher compact />
-                {!hideInstallButton && (
-                  <button className="ptm-install-chip" onClick={handleInstallClick}>
-                    <Icon name="arrow" size={16} /><span className="ptm-hide-xs">Install Vidyut OS</span>
-                  </button>
-                )}
                 {!isFounder && (
                   <button className="ptm-logout-btn" onClick={handleLogout}>
                     Sign Out
@@ -1571,7 +1505,6 @@ const PAYTM_APPLE_CSS = `
   .ptm-header-title { display: -webkit-box; min-width: 0; overflow: hidden; color: var(--text-primary, #0F172A); font-size: 16px; font-weight: 800; line-height: 1.2; white-space: normal; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
   .ptm-header-sub { min-width: 0; overflow: hidden; color: var(--text-secondary, #475569); font-size: 12px; font-weight: 500; white-space: nowrap; text-overflow: ellipsis; }
   .ptm-header-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-  .ptm-install-chip { background: var(--bg-elevated, #F1F5F9); color: var(--text-primary, #0F172A); border: 1px solid var(--border-subtle, #E2E8F0); padding: 6px 11px; border-radius: 999px; font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap; }
   .ptm-logout-btn { background: rgba(225, 29, 72, 0.12); color: var(--status-danger, #E11D48); border: none; padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap; }
   .ptm-login-screen { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; background: var(--bg-canvas, #F8FAFC); }
   .ptm-login-box { width: 100%; max-width: 430px; background: var(--bg-surface, #FFFFFF); border: 1px solid var(--border-subtle, #E2E8F0); border-radius: 22px; padding: 26px 22px; box-shadow: 0 12px 32px rgba(15, 23, 42, 0.08); }
