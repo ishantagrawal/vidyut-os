@@ -1233,8 +1233,15 @@ test('Beacon Manager uses a single unified USB provisioning workflow and display
 
   await page.evaluate(() => {
     window.__serialCommands = [];
+    window.__serialWriteChunkSizes = [];
     const encoder = new TextEncoder();
-    let pendingResponses = [];
+    const decoder = new TextDecoder();
+    let writeBuffer = '';
+    const pendingResponses = [
+      'ESP-ROM:esp32s3-20210327',
+      'I (312) cpu_start: Pro cpu up.',
+      '[BOOT] 4-ready'
+    ];
     const port = {
       open: async () => {},
       close: async () => {},
@@ -1253,12 +1260,16 @@ test('Beacon Manager uses a single unified USB provisioning workflow and display
       writable: {
         getWriter: () => ({
           write: async (bytes) => {
-            const text = new TextDecoder().decode(bytes).trim();
-            for (const line of text.split('\n')) {
+            window.__serialWriteChunkSizes.push(bytes.length);
+            writeBuffer += decoder.decode(bytes, { stream: true });
+            const lines = writeBuffer.split(/\r?\n/);
+            writeBuffer = lines.pop() || '';
+            for (const line of lines) {
               const trimmed = line.trim();
               if (!trimmed) continue;
               const parsed = JSON.parse(trimmed);
               if (parsed.cmd === 'GET_INFO') {
+                pendingResponses.push('[BOOT] diagnostic line before info');
                 pendingResponses.push(JSON.stringify({
                   status: 'OK',
                   ok: true,
@@ -1269,6 +1280,7 @@ test('Beacon Manager uses a single unified USB provisioning workflow and display
                 }));
               } else {
                 window.__serialCommands.push(parsed);
+                pendingResponses.push('I (902) nvs: saved configure');
                 pendingResponses.push(JSON.stringify({
                   ok: true,
                   status: 'OK',
@@ -1294,8 +1306,13 @@ test('Beacon Manager uses a single unified USB provisioning workflow and display
   await expect(page.getByText(/Room-101 provisioned over USB/i)).toBeVisible();
   await expect(page.locator('small', { hasText: 'VDY4K9' })).toBeVisible();
 
-  const commands = await page.evaluate(() => window.__serialCommands);
+  const { commands, chunkSizes } = await page.evaluate(() => ({
+    commands: window.__serialCommands,
+    chunkSizes: window.__serialWriteChunkSizes
+  }));
   expect(commands).toHaveLength(1);
+  expect(chunkSizes.length).toBeGreaterThan(2);
+  expect(Math.max(...chunkSizes)).toBeLessThanOrEqual(64);
   expect(commands[0]).toMatchObject({
     cmd: 'configure',
     room_id: 'Room-101',

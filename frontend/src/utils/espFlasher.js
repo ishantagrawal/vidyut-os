@@ -6,6 +6,10 @@ const FLASH_LAYOUT = [
 ];
 
 const SERIAL_BAUD_RATE = 115200;
+const SERIAL_WRITE_CHUNK_BYTES = 64;
+const SERIAL_CHUNK_PAUSE_MS = 10;
+const SERIAL_BOOT_QUIET_MS = 100;
+const SERIAL_BOOT_MAX_DRAIN_MS = 350;
 const imageAddresses = new WeakMap();
 
 function parseManifestAddresses(manifest) {
@@ -59,10 +63,21 @@ async function openSerialPort(port) {
   }
 }
 
+async function writeChunkedSerialBytes(writer, bytes) {
+  for (let offset = 0; offset < bytes.length; offset += SERIAL_WRITE_CHUNK_BYTES) {
+    const chunk = bytes.subarray(offset, Math.min(bytes.length, offset + SERIAL_WRITE_CHUNK_BYTES));
+    await writer.write(chunk);
+    if (offset + SERIAL_WRITE_CHUNK_BYTES < bytes.length) {
+      await delay(SERIAL_CHUNK_PAUSE_MS);
+    }
+  }
+}
+
 async function sendSerialJson(port, command, {
   retryIntervalMs = 0,
-  timeoutMs = 10000,
+  timeoutMs = 8000,
   downloadTimeoutMs = 12000,
+  drainBootNoise = true,
   onLog = () => {},
 } = {}) {
   if (!port.readable || !port.writable) throw new Error('The USB serial port is not open.');
@@ -77,9 +92,18 @@ async function sendSerialJson(port, command, {
   let retryTimer;
   let settled = false;
   let writing = false;
+  let acceptingResponses = false;
+  let lastRxAt = 0;
   let downloadModeDetected = false;
   let response;
   let requestError;
+  let resolveResponse;
+  let rejectResponse;
+
+  const responsePromise = new Promise((resolve, reject) => {
+    resolveResponse = resolve;
+    rejectResponse = reject;
+  });
 
   const recordRawLine = (line) => {
     const trimmed = line.trim();
@@ -92,78 +116,124 @@ async function sendSerialJson(port, command, {
     if (settled || writing) return;
     writing = true;
     try {
-      await writer.write(encoder.encode(`${prefix}${payload}`));
+      const encoded = encoder.encode(`${prefix}${payload}`);
+      await writeChunkedSerialBytes(writer, encoded);
     } finally {
       writing = false;
     }
   };
 
+  const readerLoop = (async () => {
+    try {
+      while (!settled) {
+        const { value, done } = await reader.read();
+        if (done) {
+          if (!settled && acceptingResponses) {
+            rejectResponse(new Error('The ESP32 disconnected before responding.'));
+          }
+          break;
+        }
+        lastRxAt = Date.now();
+        pending += decoder.decode(value, { stream: true });
+        const lines = pending.split(/\r?\n/);
+        pending = lines.pop() || '';
+        if (pending.length > 4096) {
+          if (!acceptingResponses) {
+            pending = '';
+            continue;
+          }
+          rejectResponse(new Error('The ESP32 returned an oversized serial response.'));
+          break;
+        }
+        for (const line of lines) {
+          recordRawLine(line);
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          if (!downloadModeDetected && trimmed.toLowerCase().includes('waiting for download')) {
+            downloadModeDetected = true;
+            onLog('ESP32-S3 is still in bootloader mode — press the RST button once on the board...');
+          }
+          if (!acceptingResponses) continue;
+          if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) {
+            // Ignore non-JSON ESP-IDF boot or diagnostic log lines while waiting for JSON.
+            continue;
+          }
+          let parsed;
+          try {
+            parsed = JSON.parse(trimmed);
+          } catch {
+            continue;
+          }
+          if (parsed.status === 'ERROR') {
+            if (retryIntervalMs > 0 && parsed.error === 'Invalid JSON command.') {
+              continue;
+            }
+            rejectResponse(new Error(parsed.error || 'The ESP32 rejected the serial command.'));
+            return;
+          }
+          if (parsed.status === 'OK') {
+            resolveResponse(parsed);
+            return;
+          }
+        }
+      }
+    } catch (readError) {
+      if (!settled && acceptingResponses) {
+        rejectResponse(readError);
+      }
+    }
+  })();
+
   try {
+    if (drainBootNoise) {
+      const drainStartedAt = Date.now();
+      while (Date.now() - drainStartedAt < SERIAL_BOOT_MAX_DRAIN_MS) {
+        await delay(SERIAL_BOOT_QUIET_MS);
+        if (!lastRxAt || Date.now() - lastRxAt >= SERIAL_BOOT_QUIET_MS) {
+          break;
+        }
+      }
+      if (pending && !pending.trimStart().startsWith('{')) {
+        recordRawLine(pending);
+        pending = '';
+      }
+    }
+
+    acceptingResponses = true;
     await writeCommand(retryIntervalMs > 0 ? '\n' : '');
     if (retryIntervalMs > 0) {
       retryTimer = window.setInterval(() => {
         writeCommand().catch(() => {});
       }, retryIntervalMs);
     }
-    response = await Promise.race([
-      (async () => {
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) throw new Error('The ESP32 disconnected before responding.');
-          pending += decoder.decode(value, { stream: true });
-          const lines = pending.split(/\r?\n/);
-          pending = lines.pop() || '';
-          if (pending.length > 4096) throw new Error('The ESP32 returned an oversized serial response.');
-          for (const line of lines) {
-            recordRawLine(line);
-            const trimmed = line.trim();
-            if (!trimmed) continue;
-            if (!downloadModeDetected && trimmed.toLowerCase().includes('waiting for download')) {
-              downloadModeDetected = true;
-              onLog('ESP32-S3 is still in bootloader mode — press the RST button once on the board...');
+
+    const timeoutPromise = new Promise((_, reject) => {
+      const startedAt = Date.now();
+      const scheduleTimeout = (waitMs) => {
+        timer = window.setTimeout(() => {
+          if (downloadModeDetected) {
+            const elapsed = Date.now() - startedAt;
+            if (elapsed < downloadTimeoutMs) {
+              scheduleTimeout(downloadTimeoutMs - elapsed);
+              return;
             }
-            let parsed;
-            try {
-              parsed = JSON.parse(trimmed);
-            } catch {
-              continue;
-            }
-            if (parsed.status === 'ERROR') {
-              if (retryIntervalMs > 0 && parsed.error === 'Invalid JSON command.') {
-                continue;
-              }
-              throw new Error(parsed.error || 'The ESP32 rejected the serial command.');
-            }
-            if (parsed.status === 'OK') return parsed;
           }
-        }
-      })(),
-      new Promise((_, reject) => {
-        const startedAt = Date.now();
-        const scheduleTimeout = (waitMs) => {
-          timer = window.setTimeout(() => {
-            if (downloadModeDetected) {
-              const elapsed = Date.now() - startedAt;
-              if (elapsed < downloadTimeoutMs) {
-                scheduleTimeout(downloadTimeoutMs - elapsed);
-                return;
-              }
+          if (pending.trim()) recordRawLine(pending);
+          if (rawLines.length) {
+            onLog('ESP32 serial output before timeout:');
+            for (const rawLine of rawLines) {
+              onLog(rawLine);
             }
-            if (pending.trim()) recordRawLine(pending);
-            if (rawLines.length) {
-              onLog('ESP32 serial output before timeout:');
-              for (const rawLine of rawLines) {
-                onLog(rawLine);
-              }
-            } else {
-              onLog('No serial output was received from the ESP32 before timeout.');
-            }
-            reject(new Error('Timed out waiting for an ESP32 serial response.'));
-          }, waitMs);
-        };
-        scheduleTimeout(timeoutMs);
-      }),
-    ]);
+          } else {
+            onLog('No serial output was received from the ESP32 before timeout.');
+          }
+          reject(new Error('Timed out waiting for an ESP32 serial response.'));
+        }, waitMs);
+      };
+      scheduleTimeout(timeoutMs);
+    });
+
+    response = await Promise.race([responsePromise, timeoutPromise]);
   } catch (error) {
     requestError = error;
   }
@@ -176,6 +246,7 @@ async function sendSerialJson(port, command, {
   } catch (error) {
     if (error?.name !== 'InvalidStateError') cleanupError = error;
   }
+  await Promise.race([readerLoop.catch(() => {}), delay(50)]);
   reader.releaseLock();
   writer.releaseLock();
   if (requestError) throw requestError;
@@ -214,8 +285,8 @@ export async function quickManageEsp32(command) {
     await openSerialPort(port);
     await delay(1500);
     return await sendSerialJson(port, command, {
-      retryIntervalMs: 600,
-      timeoutMs: 6000,
+      retryIntervalMs: 800,
+      timeoutMs: 8000,
     });
   } finally {
     if (port.readable || port.writable) await port.close();
@@ -230,14 +301,14 @@ export async function provisionEsp32OverUsb({ getConfiguration, onLog = () => {}
     await delay(1500);
     onLog('Reading hardware MAC address from connected ESP32…');
     const info = await sendSerialJson(port, { cmd: 'GET_INFO' }, {
-      retryIntervalMs: 600,
-      timeoutMs: 6000,
+      retryIntervalMs: 800,
+      timeoutMs: 8000,
       onLog,
     });
     const configuration = await getConfiguration(info);
     onLog('Writing combined room, beacon code, signing key, tenant HMAC key, and epoch_sec…');
     const result = await sendSerialJson(port, buildCombinedConfigureCommand(configuration), {
-      retryIntervalMs: 600,
+      retryIntervalMs: 1500,
       timeoutMs: 8000,
       onLog,
     });
@@ -317,15 +388,15 @@ export async function flashAndConfigureEsp32({
     if (typeof configuration === 'function') {
       onLog('Reading hardware MAC address from flashed ESP32…');
       const info = await sendSerialJson(port, { cmd: 'GET_INFO' }, {
-        retryIntervalMs: 600,
-        timeoutMs: 6000,
+        retryIntervalMs: 800,
+        timeoutMs: 8000,
         onLog,
       });
       resolvedConfiguration = await configuration(info);
     }
     onLog('Firmware flashed. Applying combined room, beacon credentials, tenant HMAC key, and clock sync…');
     const result = await sendSerialJson(port, buildCombinedConfigureCommand(resolvedConfiguration), {
-      retryIntervalMs: 600,
+      retryIntervalMs: 1500,
       timeoutMs: 8000,
       onLog,
     });

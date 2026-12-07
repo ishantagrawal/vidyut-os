@@ -374,8 +374,10 @@ void emitSerialInfo(const char *status = "OK", const char *error = nullptr) {
   bool onlineProvisioned = legacySigningSecret.length() == 64
       && (legacyBeaconCode.length() > 0 || legacyBeaconId.length() > 0 || legacyNodeId.length() > 0);
   response["provisioned"] = offlineProvisioned || onlineProvisioned;
-  serializeJson(response, Serial);
-  Serial.println();
+  String serialized;
+  serializeJson(response, serialized);
+  Serial.println(serialized);
+  Serial.flush();
 }
 
 String payloadDigest(const String &op, const String &parameter) {
@@ -1128,8 +1130,11 @@ class CheckInCallbacks : public NimBLECharacteristicCallbacks {
 };
 
 void handleSerialCommand(const String &line) {
+  String trimmedLine = line;
+  trimmedLine.trim();
+  if (!trimmedLine.length()) return;
   JsonDocument command;
-  DeserializationError parseError = deserializeJson(command, line);
+  DeserializationError parseError = deserializeJson(command, trimmedLine);
   if (parseError) {
     emitSerialInfo("ERROR", "Invalid JSON command.");
     return;
@@ -1411,6 +1416,7 @@ void processSerialInput() {
     char ch = static_cast<char>(Serial.read());
     if (ch == '\r') continue;
     if (ch == '\n') {
+      serialCommandLine.trim();
       if (serialCommandLine.length()) handleSerialCommand(serialCommandLine);
       serialCommandLine = "";
     } else if (serialCommandLine.length() < 4096) {
@@ -1423,6 +1429,7 @@ void processSerialInput() {
 }
 
 void setup() {
+  Serial.setRxBufferSize(2048);
   Serial.begin(115200);
   delay(500);
   Serial.println("[BOOT] 1-serial");
