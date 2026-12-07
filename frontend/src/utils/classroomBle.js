@@ -206,7 +206,7 @@ export function mergeRetainedBeacons(
   return Array.from(byAddress.values());
 }
 
-export async function scanClassroomBeacons({ durationMs = 5000 } = {}) {
+export async function scanClassroomBeacons({ durationMs = 5000, allowSimulator = true } = {}) {
   const now = Date.now();
   if (isNative()) {
     const result = await ClassroomBlePlugin.scanClassroomBeacons({ durationMs });
@@ -262,6 +262,12 @@ export async function scanClassroomBeacons({ durationMs = 5000 } = {}) {
     }
   }
   const simulator = readSimulator();
+  if (!allowSimulator && !simulator.beacon) {
+    return {
+      beacons: [],
+      scanUnsupported: true,
+    };
+  }
   return {
     beacons: [{
       ...DEMO_BEACON,
@@ -281,7 +287,11 @@ export async function pairClassroomBeacon() {
     throw new Error('Bluetooth pairing is unavailable in this browser. Use Chrome or Edge over HTTPS.');
   }
   const device = await navigator.bluetooth.requestDevice({
-    filters: [{ services: [CLASSROOM_SERVICE_UUID] }],
+    filters: [
+      { services: [CLASSROOM_SERVICE_UUID] },
+      { namePrefix: 'Vidyut-' },
+      { namePrefix: 'Room-' },
+    ],
     optionalServices: [CLASSROOM_SERVICE_UUID],
   });
   webBluetoothDevices.set(device.id, device);
@@ -329,17 +339,20 @@ export async function pairClassroomBeacon() {
   } finally {
     if (device.gatt?.connected) device.gatt.disconnect();
   }
+  const fallbackRoomId = String(device.name || '').replace(/^Vidyut-/i, '').trim() || 'Classroom Beacon';
   return {
     beacons: [{
       deviceAddress: address,
-      room_id: info.room_id || device.name || 'Classroom Beacon',
+      room_id: info.room_id || fallbackRoomId,
       state: info.state || 'IDLE',
       sessionId: info.session_id || '0000000000000000',
       rollingNonce: '00000000',
       checkedInCount: Number(info.checked_in_count || 0),
       beacon_code: info.beacon_code || '',
+      ibeaconUuid: info.ibeacon_uuid || '',
       timeSynced: Boolean(info.time_synced ?? true),
-      rssi: null,
+      connectedVerified: true,
+      rssi: typeof info.rssi === 'number' ? info.rssi : null,
       lastSeenAt: Date.now(),
     }],
   };

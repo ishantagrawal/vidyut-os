@@ -259,11 +259,44 @@ def test_register_classroom_hardware_auto_upserts_attendance_v2_beacon(provision
         request,
     )
     assert second["classroom_beacon_id"] == "BCN-HW-AABBCCDDEE01"
+    assert second["is_active"] is True
     assert second["beacon_code"] == result["beacon_code"]
     assert len(second["beacon_code"]) >= 6
     assert second["signing_secret"] == result["signing_secret"]
     assert len(second["tenant_hmac_key"]) >= 32
     assert isinstance(second["epoch_sec"], int) and second["epoch_sec"] > 1_700_000_000
+
+    # Re-provisioning reactivates a previously deactivated beacon automatically
+    conn = main.get_conn()
+    try:
+        conn.execute(
+            "UPDATE attendance_v2_beacons SET is_active = 0 WHERE id = ?",
+            ("BCN-HW-AABBCCDDEE01",),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    reactivated = main.register_beacon_hardware(
+        main.BeaconHardwareRegistrationReq(
+            room_id="Room-1",
+            mac_address="AA:BB:CC:DD:EE:01",
+            node_mode="classroom",
+            firmware_version="1.2.2",
+            event="provisioned",
+        ),
+        request,
+    )
+    assert reactivated["is_active"] is True
+    request.app.state.attendance_v2_backend = {
+        "ACTIVE_COLLEGE_ID": main.ACTIVE_COLLEGE_ID,
+        "get_conn": main.get_conn,
+        "db_exec": main.db_exec,
+    }
+    try:
+        refreshed = attendance_v2.list_beacons(request, scope="CLASS")
+    finally:
+        request.app.state.attendance_v2_backend = original_app_state
+    assert refreshed[0]["is_active"] == 1
 
 
 def test_start_session_is_idempotent_within_ten_minutes(provisioning_db):

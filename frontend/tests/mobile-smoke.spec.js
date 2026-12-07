@@ -422,9 +422,9 @@ test('Student classroom BLE check-in auto-scans, stores signed receipt, and uses
 
   // Opening Classroom Check-In auto-scans without needing an extra click
   await checkInBtn.click();
-  await expect(page.getByRole('button', { name: 'Mark classroom attendance' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Save Offline BLE Receipt' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Refresh nearby beacons' })).toBeVisible();
-  await page.getByRole('button', { name: 'Mark classroom attendance' }).click();
+  await page.getByRole('button', { name: 'Save Offline BLE Receipt' }).click();
   await expect(page.getByText(/Attendance receipt saved on this device/)).toBeVisible();
   const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('classroom_ble_receipts_22CE047') || '[]'));
   expect(saved).toHaveLength(1);
@@ -1398,7 +1398,117 @@ test('Student unified BLE check-in shows both matching Online Live sessions and 
 
   await page.getByRole('button', { name: 'Classroom Check-In (BLE)' }).click();
   await expect(page.getByRole('button', { name: /Check In Online/i })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Mark classroom attendance' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Save Offline BLE Receipt' })).toBeVisible();
   await expect(page.getByText('No active classroom beacon is in range')).toHaveCount(0);
+});
+
+test('Student Attendance tab shows Live Class In Progress and standard Chrome Verify Beacon via Bluetooth unlocks Check In Online', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installApiMock(page, 'Student', { startLive: true });
+  await page.addInitScript(() => {
+    window.__bluetoothEpochWrites = [];
+    window.__requestDeviceFilters = [];
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const requestUrl = typeof input === 'string' ? input : input.url;
+      const url = new URL(requestUrl, window.location.href);
+      if (url.pathname === '/api/attendance-v2/student/open-sessions') {
+        return new Response(JSON.stringify([{
+          id: 'SES-LIVE-R101',
+          scope: 'CLASS',
+          status: 'OPEN',
+          course_id: 'COURSE-301',
+          course_code: 'CS301',
+          course_title: 'Operating Systems',
+          class_group: 'CSE · TY · A',
+          faculty_name: 'Prof. Sharma',
+          beacon: {
+            id: 'BCN-ROOM101',
+            name: 'Room-101',
+            beacon_code: 'AABB1122',
+            is_active: 1
+          },
+          already_marked: false
+        }]), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return origFetch(input, init);
+    };
+
+    const timeSyncCharacteristic = {
+      readValue: async () => new TextEncoder().encode(JSON.stringify({
+        room_id: 'Room-101',
+        beacon_code: 'AABB1122',
+        state: 'IDLE',
+        session_id: '0000000000000000',
+        time_synced: false
+      })),
+      writeValueWithResponse: async (bytes) => {
+        window.__bluetoothEpochWrites.push(JSON.parse(new TextDecoder().decode(bytes)));
+      }
+    };
+    const device = {
+      id: 'room101-ble-id',
+      name: 'Vidyut-Room-101',
+      gatt: {
+        connected: false,
+        connect: async () => {
+          device.gatt.connected = true;
+          return {
+            getPrimaryService: async () => ({
+              getCharacteristic: async () => timeSyncCharacteristic
+            })
+          };
+        },
+        disconnect: () => { device.gatt.connected = false; }
+      }
+    };
+    Object.defineProperty(navigator, 'bluetooth', {
+      configurable: true,
+      value: {
+        requestDevice: async (options) => {
+          window.__requestDeviceFilters.push(options?.filters || []);
+          return device;
+        }
+      }
+    });
+  });
+
+  await page.goto('/app');
+  await page.getByLabel('Roll number / username').fill('22CE047');
+  await page.getByLabel('Password', { exact: true }).fill('test-password');
+  await page.getByRole('button', { name: 'Sign in securely' }).click();
+  await expect(page.getByRole('button', { name: 'Home', exact: true })).toBeVisible();
+
+  await expect(page.getByText('CS301 live now')).toBeVisible();
+
+  await page.locator('.v-tab-bar button', { hasText: 'Attendance' }).click();
+  await expect(page.getByText('Live Class In Progress')).toBeVisible();
+  await expect(page.getByText(/Operating Systems/)).toBeVisible();
+  await expect(page.getByText('No attendance sessions yet')).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Check In Now' }).click();
+  await expect(page.getByText(/Operating Systems \(CS301\)/)).toBeVisible();
+  await expect(page.getByText(/Room Room-101 · Prof\. Sharma/)).toBeVisible();
+  await expect(page.getByText(/Tap 'Verify Beacon via Bluetooth' below/i).first()).toBeVisible();
+  await expect(page.getByText('No active classroom beacon is in range')).toHaveCount(0);
+
+  const checkInOnlineBtn = page.getByRole('button', { name: 'Check In Online' });
+  await expect(checkInOnlineBtn).toBeDisabled();
+
+  await page.getByRole('button', { name: 'Verify Beacon via Bluetooth' }).click();
+  await expect(page.getByText('Verified Room-101 via Bluetooth.')).toBeVisible();
+  await expect(checkInOnlineBtn).toBeEnabled();
+
+  const { filters, writes } = await page.evaluate(() => ({
+    filters: window.__requestDeviceFilters,
+    writes: window.__bluetoothEpochWrites
+  }));
+  expect(filters).toHaveLength(1);
+  expect(filters[0]).toEqual(expect.arrayContaining([
+    expect.objectContaining({ namePrefix: 'Vidyut-' }),
+    expect.objectContaining({ namePrefix: 'Room-' })
+  ]));
+  expect(writes).toHaveLength(1);
+  expect(writes[0].epoch_sec).toBeGreaterThan(1700000000);
 });
 

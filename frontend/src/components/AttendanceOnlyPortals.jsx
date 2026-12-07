@@ -1412,7 +1412,9 @@ export function StudentAttendance({ apiUrl, modules, user, onHome }) {
               <h2>
                 {summary.length
                   ? `Safe in ${safeSubjectsCount} of ${summary.length} subject${summary.length === 1 ? '' : 's'}`
-                  : 'No attendance sessions yet'}
+                  : activeSessions.length > 0
+                    ? 'Live class in progress'
+                    : 'No attendance sessions yet'}
               </h2>
               {attentionCount > 0 && (
                 <span className="av-st-warn-pill">

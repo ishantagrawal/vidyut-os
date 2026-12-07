@@ -10566,6 +10566,7 @@ def register_beacon_hardware(body: BeaconHardwareRegistrationReq, request: Reque
         classroom_beacon_id = None
         beacon_code = ""
         signing_secret = ""
+        auto_activated = False
         if node_mode == "classroom" and event in {"provisioned", "registered"}:
             tenant_id = str(getattr(request.state, "college_id", None) or college_id).upper()
             classroom_beacon_id, beacon_code, signing_secret = _sync_provisioned_classroom_beacon(
@@ -10577,6 +10578,19 @@ def register_beacon_hardware(body: BeaconHardwareRegistrationReq, request: Reque
                 actor_user_id=str(actor.get("user_id") or ""),
                 now=now,
             )
+            auto_activated = True
+        elif node_mode == "hostel" and event in {"provisioned", "registered"} and _attendance_v2_beacons_table_exists(conn):
+            db_exec(
+                conn,
+                """
+                UPDATE attendance_v2_beacons
+                SET is_active = 1
+                WHERE college_id = ? AND scope = 'HOSTEL'
+                  AND (LOWER(name) = LOWER(?) OR LOWER(wing_name) = LOWER(?))
+                """,
+                (college_id, room_id, room_id),
+            )
+            auto_activated = True
         _record_security_audit(
             conn,
             f"BEACON_HARDWARE_{event.upper()}",
@@ -10587,6 +10601,7 @@ def register_beacon_hardware(body: BeaconHardwareRegistrationReq, request: Reque
         )
         conn.commit()
         _HOT_READ_CACHE.invalidate_prefix(("v2_beacons", college_id))
+        _HOT_READ_CACHE.invalidate_prefix(("v2_student_sessions", college_id))
         _HOT_READ_CACHE.invalidate_prefix(("esp32_beacon", college_id))
         _HOT_READ_CACHE.invalidate_prefix(("esp32_session", college_id))
         return {
@@ -10596,6 +10611,7 @@ def register_beacon_hardware(body: BeaconHardwareRegistrationReq, request: Reque
             "node_mode": node_mode,
             "firmware_version": firmware_version,
             "classroom_beacon_id": classroom_beacon_id,
+            "is_active": auto_activated,
             "beacon_code": beacon_code,
             "signing_secret": signing_secret,
             "tenant_hmac_key": active_secret,

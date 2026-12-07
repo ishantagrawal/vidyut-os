@@ -76,6 +76,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const [selectedClub, setSelectedClub] = useState(null);
   const [clubSubView, setClubSubView] = useState('hub');
   const [selectedNotice, setSelectedNotice] = useState(null);
+  const [selectedLiveSession, setSelectedLiveSession] = useState(null);
 
   const handleStudentBack = useCallback(() => {
     if (page === 'classroom_ble') {
@@ -335,6 +336,38 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
       activeController?.abort();
     };
   }, [apiUrl, attHostelKey, attSessionsKey, attSummaryKey, cKey, modules?.class_attendance, modules?.hostel_attendance]);
+  useEffect(() => {
+    const enabled = modules?.class_attendance || modules?.hostel_attendance;
+    if (!enabled) return undefined;
+    if (!['attendance_v2', 'classroom_ble', 'attendance'].includes(page)) return undefined;
+    let active = true;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 15000);
+    void (async () => {
+      try {
+        const response = await apiFetch(`${apiUrl}/api/attendance-v2/student/open-sessions`, {
+          signal: controller.signal,
+          suppressNetworkErrorBanner: true,
+        });
+        if (!response.ok) return;
+        const sessionsData = await response.json().catch(() => null);
+        if (!active || controller.signal.aborted || !Array.isArray(sessionsData)) return;
+        setHomeOpenSessions(sessionsData);
+        setCached(attSessionsKey, sessionsData);
+        writeSwrCache(attSessionsKey, sessionsData);
+      } catch {
+        // Silent background refresh when opening Attendance views.
+      } finally {
+        window.clearTimeout(timer);
+      }
+    })();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [apiUrl, attSessionsKey, modules?.class_attendance, modules?.hostel_attendance, page]);
+
   const profileWings = profileHostelOptions.find(
     (hostel) => hostel.name.toLowerCase() === profileDraft.hostel_block.toLowerCase()
   )?.wings || [];
@@ -751,7 +784,11 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const classAttendancePercent = classSessionsTotal
     ? Math.round((classPresentTotal / classSessionsTotal) * 100)
     : null;
-  const latestHomeSession = homeOpenSessions[0] || null;
+  const openClassSessions = useMemo(
+    () => (homeOpenSessions || []).filter((session) => session.scope === 'CLASS'),
+    [homeOpenSessions]
+  );
+  const latestHomeSession = openClassSessions[0] || homeOpenSessions[0] || null;
   const hostelRecords = homeHostelHistory?.records || [];
   const latestHostelStatus = hostelRecords.length ? hostelRecords[hostelRecords.length - 1].status : '';
   const homeSessionTime = latestHomeSession?.created_at
@@ -914,7 +951,15 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                 </section>
 
                 <div className="ptm-student-stats">
-                  <StatTile label="Class" value={classAttendancePercent === null ? '—' : `${classAttendancePercent}%`} detail={classSessionsTotal ? 'This semester' : 'No sessions yet'} />
+                  <StatTile
+                    label="Class"
+                    value={classAttendancePercent === null ? '—' : `${classAttendancePercent}%`}
+                    detail={openClassSessions.length > 0
+                      ? `${openClassSessions[0].course_code || openClassSessions[0].course_title || 'Class'} live now`
+                      : (classSessionsTotal ? 'This semester' : 'No sessions yet')}
+                    badge={openClassSessions.length > 0 ? <span className="ptm-live-badge"><i /> Live</span> : null}
+                    tone={openClassSessions.length > 0 ? 'success' : 'default'}
+                  />
                   <StatTile label="Hostel" value={latestHostelStatus === 'PRESENT' ? 'In' : '—'} detail={homeHostelHistory?.wing_name || safeUser.wing || 'Not assigned'} />
                   <StatTile label="Requests" value={complaints.filter((item) => item.status !== 'Completed').length} detail={actionNeeded ? `${actionNeeded} pending` : 'No pending requests'} tone={actionNeeded ? 'warning' : 'default'} />
                 </div>
@@ -1488,10 +1533,63 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
               </Suspense>
             )}
             {showAttendanceV2 && page === 'attendance_v2' && (
-              <StudentAttendanceV2 apiUrl={apiUrl} modules={modules} user={user} onHome={() => setPage('home')} />
+              <>
+                {openClassSessions.length > 0 ? (
+                  <section className="ptm-attendance-hero" aria-label="Live Class In Progress" style={{ marginBottom: 14 }}>
+                    <div className="ptm-attendance-hero-copy">
+                      <span className="ptm-live-badge"><i /> Live Class In Progress</span>
+                      <h2>{openClassSessions[0].course_title || openClassSessions[0].course_code || 'Live Class'}</h2>
+                      <p>
+                        {[
+                          openClassSessions[0].class_group,
+                          openClassSessions[0].beacon?.name || 'Classroom',
+                          openClassSessions[0].faculty_name
+                        ].filter(Boolean).join(' · ')}
+                      </p>
+                    </div>
+                    <div className="ptm-attendance-hero-actions">
+                      <Button
+                        type="button"
+                        onClick={() => {
+                          setSelectedLiveSession(openClassSessions[0]);
+                          setPage('classroom_ble');
+                        }}
+                      >
+                        Check In Now
+                      </Button>
+                    </div>
+                  </section>
+                ) : (
+                  <section className="ptm-card" aria-label="Classroom Check-In (BLE)" style={{ marginBottom: 14 }}>
+                    <div className="ptm-row-between" style={{ gap: 12, alignItems: 'center' }}>
+                      <div>
+                        <div className="ptm-section-title" style={{ marginBottom: 4 }}>Classroom Check-In (BLE)</div>
+                        <p className="ptm-list-sub" style={{ margin: 0 }}>
+                          Verify your nearby classroom ESP32 beacon or save an offline attendance receipt.
+                        </p>
+                      </div>
+                      <Button
+                        type="button"
+                        onClick={() => {
+                          setSelectedLiveSession(null);
+                          setPage('classroom_ble');
+                        }}
+                      >
+                        Check In Now
+                      </Button>
+                    </div>
+                  </section>
+                )}
+                <StudentAttendanceV2 apiUrl={apiUrl} modules={modules} user={user} onHome={() => setPage('home')} />
+              </>
             )}
             {page === 'classroom_ble' && (
-              <StudentClassroomAttendance user={safeUser} apiUrl={apiUrl} />
+              <StudentClassroomAttendance
+                user={safeUser}
+                apiUrl={apiUrl}
+                initialOpenSessions={openClassSessions}
+                focusedSession={selectedLiveSession}
+              />
             )}
             {showOutpass && page === 'leave_pass' && !isDayScholar && (
               <Suspense fallback={<ListRowSkeleton count={3} />}>

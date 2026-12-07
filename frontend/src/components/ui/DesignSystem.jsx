@@ -63,10 +63,13 @@ export function Card({ className = '', as: Element = 'section', ...props }) {
   return <Element className={`v-card ${className}`.trim()} {...props} />;
 }
 
-export function StatTile({ label, value, detail, tone = 'default', className = '' }) {
+export function StatTile({ label, value, detail, badge = null, tone = 'default', className = '' }) {
   return (
     <Card className={`v-stat-tile v-stat-tile--${tone} ${className}`.trim()}>
-      <span className="v-stat-tile__label">{label}</span>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+        <span className="v-stat-tile__label">{label}</span>
+        {badge}
+      </div>
       <strong className="v-stat-tile__value">{value}</strong>
       {detail && <span className="v-stat-tile__detail">{detail}</span>}
     </Card>
