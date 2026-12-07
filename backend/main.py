@@ -506,6 +506,13 @@ def _normalize_postgres_url(raw_url: str) -> str:
     return raw_url
 
 
+def _sqlite_journal_mode(db_file: str) -> str:
+    db_path = str(db_file).replace("\\", "/")
+    if not db_path.startswith("/"):
+        db_path = f"{os.getcwd().replace(os.sep, '/')}/{db_path}"
+    return "DELETE" if db_path.startswith("/home/") else "WAL"
+
+
 def _ensure_pg_pool():
     global pg_pool
     if not USE_POSTGRES or pg_pool is not None:
@@ -621,12 +628,13 @@ def get_conn():
         cursor.close()
         return raw_conn
 
-    # High-concurrency SQLite with WAL mode & 64MB RAM cache
+    # Keep SQLite off WAL on App Service's shared /home storage.
     conn = sqlite3.connect(DB_FILE, check_same_thread=False, timeout=20.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.execute("PRAGMA busy_timeout=5000;")
+    journal_mode = _sqlite_journal_mode(DB_FILE)
+    conn.execute("PRAGMA busy_timeout=10000;")
+    conn.execute(f"PRAGMA journal_mode={journal_mode};")
+    conn.execute(f"PRAGMA synchronous={'FULL' if journal_mode == 'DELETE' else 'NORMAL'};")
     conn.execute("PRAGMA cache_size=-64000;")
     return conn
 

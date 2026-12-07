@@ -391,11 +391,14 @@ function AuthenticatedApp() {
           : current
       ));
     };
+    const handleApiWaking = () => setLoginStage('Waking campus server...');
     window.addEventListener('vidyut-network-error', handleNetworkError);
     window.addEventListener('vidyut-network-recovered', handleNetworkRecovered);
+    window.addEventListener('vidyut-api-waking', handleApiWaking);
     return () => {
       window.removeEventListener('vidyut-network-error', handleNetworkError);
       window.removeEventListener('vidyut-network-recovered', handleNetworkRecovered);
+      window.removeEventListener('vidyut-api-waking', handleApiWaking);
     };
   }, []);
 

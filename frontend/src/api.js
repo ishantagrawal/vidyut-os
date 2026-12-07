@@ -57,6 +57,8 @@ export const API_URL = PRIMARY_API_URL;
 
 const ROUTE_TIMEOUT_MS = 5000;
 const SAME_ORIGIN_TIMEOUT_MS = 16000;
+const LOGIN_SAME_ORIGIN_TIMEOUT_MS = 15000;
+const LOGIN_COLD_START_RETRY_TIMEOUT_MS = 20000;
 const FINAL_ROUTE_TIMEOUT_MS = 45000;
 const ROUTE_REQUEST_BUDGET_MS = 16000;
 const ROUTE_CACHE_STORAGE_KEY = 'vidyut_working_api_route_v1';
@@ -74,9 +76,7 @@ const ALLOWED_API_ORIGINS = new Set(
     'https://api.svnitcampus.in',
     'https://edge-api.svnitcampus.in',
     'https://vidyut-api-proxy.svnitcampus.workers.dev',
-    'https://vidyut-api-proxy.workers.dev',
     'https://direct-api.svnitcampus.in',
-    'https://vidyut-api-f4fwggave3epbgan.indiasouthcentral-01.azurewebsites.net',
     'https://vidyut-api-f4fwgqave3epbgan.indiasouthcentral-01.azurewebsites.net',
     'https://hms-enterprise-mqvx.onrender.com',
   ].filter(Boolean),
@@ -544,6 +544,9 @@ export async function apiFetch(input, init = {}) {
   const credential = localStorage.getItem('vidyut_session_token')
     || sessionStorage.getItem('vidyut_session_token');
   const rawUrl = typeof input === 'string' ? input : input.url;
+  const requestPath = new URL(rawUrl, window.location.origin).pathname;
+  const isLoginRequest = requestPath === '/api/auth/login'
+    && (init.method || 'GET').toUpperCase() === 'POST';
 
   if (tenantDomain && !baseHeaders.has('X-Campus-Domain')) {
     baseHeaders.set('X-Campus-Domain', tenantDomain);
@@ -561,7 +564,9 @@ export async function apiFetch(input, init = {}) {
     ? orderedRoutes.map((route) => ({
       route,
       url: buildRouteUrl(rawUrl, route.baseUrl),
-      timeoutMs: route.id === 'same-origin' ? SAME_ORIGIN_TIMEOUT_MS : ROUTE_TIMEOUT_MS,
+      timeoutMs: route.id === 'same-origin'
+        ? (isLoginRequest ? LOGIN_SAME_ORIGIN_TIMEOUT_MS : SAME_ORIGIN_TIMEOUT_MS)
+        : ROUTE_TIMEOUT_MS,
     }))
     : [{
       route: { id: 'direct-url', label: originOf(rawUrl) || 'Direct', baseUrl: originOf(rawUrl) },
@@ -574,8 +579,17 @@ export async function apiFetch(input, init = {}) {
   let winningRoute = null;
   const failedAttempts = [];
   let lastError = null;
-  const routeDeadline = canRoute ? Date.now() + ROUTE_REQUEST_BUDGET_MS : Infinity;
+  const routeDeadline = canRoute
+    ? Date.now() + (
+      isLoginRequest
+        ? LOGIN_SAME_ORIGIN_TIMEOUT_MS
+          + LOGIN_COLD_START_RETRY_TIMEOUT_MS
+          + Math.max(0, attemptPlans.length - 1) * ROUTE_TIMEOUT_MS
+        : ROUTE_REQUEST_BUDGET_MS
+    )
+    : Infinity;
   let healthWakeAttempted = false;
+  let sameOriginColdStartRetried = false;
 
   for (const plan of attemptPlans) {
     if (init.signal?.aborted) {
@@ -613,9 +627,57 @@ export async function apiFetch(input, init = {}) {
         isColdStartRecoverable: Boolean(error?.isColdStartRecoverable),
       });
 
-      const requestPath = new URL(rawUrl, window.location.origin).pathname;
+      if (
+        isLoginRequest
+        && plan.route.id === 'same-origin'
+        && !sameOriginColdStartRetried
+        && error?.code === 'TIMEOUT'
+        && !init.signal?.aborted
+      ) {
+        sameOriginColdStartRetried = true;
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new Event('vidyut-api-waking'));
+        }
+        const retryRemainingMs = routeDeadline - Date.now();
+        if (retryRemainingMs > 0) {
+          const retryRoute = {
+            ...plan.route,
+            id: 'same-origin-cold-start-retry',
+            label: 'Same-origin /api cold-start retry',
+          };
+          try {
+            response = await performSingleFetch(
+              target,
+              init,
+              attemptHeaders,
+              Math.min(LOGIN_COLD_START_RETRY_TIMEOUT_MS, retryRemainingMs),
+              retryRoute,
+            );
+            effectiveOrigin = targetOrigin;
+            winningRoute = plan.route;
+            break;
+          } catch (retryError) {
+            if (retryError?.name === 'AbortError' && init.signal?.aborted) {
+              throw retryError;
+            }
+            lastError = retryError;
+            failedAttempts.push({
+              id: retryRoute.id,
+              label: retryRoute.label,
+              baseUrl: plan.route.baseUrl,
+              url: plan.url,
+              reason: retryError?.routeReason || retryError?.message || 'Request failed',
+              code: retryError?.code || 'NETWORK_BLOCKED',
+              status: retryError?.status,
+              isColdStartRecoverable: Boolean(retryError?.isColdStartRecoverable),
+            });
+          }
+        }
+      }
+
       if (
         canRoute
+        && !isLoginRequest
         && plan.route.id !== 'same-origin'
         && !healthWakeAttempted
         && requestPath !== '/api/health'

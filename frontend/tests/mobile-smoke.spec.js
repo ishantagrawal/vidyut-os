@@ -1557,6 +1557,64 @@ test('Light and Dark theme switcher persists cleanly with zero console errors or
   expect(pageErrors).toEqual([]);
 });
 
+test('Login retries same-origin once after a timeout and announces the cold start', async ({ page }) => {
+  await installApiMock(page);
+  await page.goto('/app');
+
+  const result = await page.evaluate(async () => {
+    const originalSetTimeout = window.setTimeout.bind(window);
+    const timeoutValues = [];
+    window.setTimeout = (callback, delay, ...args) => {
+      if (delay === 15000 || delay === 20000) {
+        timeoutValues.push(delay);
+        return originalSetTimeout(callback, 0, ...args);
+      }
+      return originalSetTimeout(callback, delay, ...args);
+    };
+
+    let sameOriginCalls = 0;
+    let wakingEvents = 0;
+    window.addEventListener('vidyut-api-waking', () => { wakingEvents += 1; });
+    window.fetch = (input, init = {}) => {
+      const requestUrl = typeof input === 'string' ? input : input.url;
+      const url = new URL(requestUrl, window.location.href);
+      if (url.origin === window.location.origin && url.pathname === '/api/auth/login') {
+        sameOriginCalls += 1;
+        return new Promise((resolve, reject) => {
+          const rejectOnAbort = () => reject(init.signal.reason || new DOMException('Aborted', 'AbortError'));
+          if (init.signal.aborted) rejectOnAbort();
+          else init.signal.addEventListener('abort', rejectOnAbort, { once: true });
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }));
+    };
+
+    const { apiFetch, clearCachedApiRoute } = await import('/src/api.js');
+    clearCachedApiRoute();
+    const response = await apiFetch('/api/auth/login', {
+      method: 'POST',
+      body: '{}',
+      suppressNetworkErrorBanner: true,
+    });
+    return {
+      status: response.status,
+      sameOriginCalls,
+      wakingEvents,
+      timeoutValues,
+    };
+  });
+
+  expect(result).toEqual({
+    status: 200,
+    sameOriginCalls: 2,
+    wakingEvents: 1,
+    timeoutValues: [15000, 20000],
+  });
+});
+
 test('5-screen Student Portal renders cleanly at 390x844 in Light and Dark themes with drawers', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const consoleErrors = [];

@@ -23,6 +23,19 @@ import main
 
 
 class StartupResilienceTests(unittest.TestCase):
+    def test_auth_sqlite_connection_uses_bounded_lock_wait_and_safe_home_journal(self):
+        with tempfile.TemporaryDirectory(prefix="vidyut-sqlite-lock-tests-") as db_dir:
+            db_file = os.path.join(db_dir, "test.db")
+            with patch.object(main, "USE_POSTGRES", False), patch.object(main, "DB_FILE", db_file):
+                conn = main.get_conn()
+                try:
+                    self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 10000)
+                    self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+                finally:
+                    conn.close()
+
+        self.assertEqual(main._sqlite_journal_mode("/home/site/wwwroot/hms.db"), "DELETE")
+
     def test_import_main_is_non_blocking_and_tolerates_missing_optional_libs(self):
         env = os.environ.copy()
         env.update({
