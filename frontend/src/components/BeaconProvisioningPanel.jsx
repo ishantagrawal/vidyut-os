@@ -7,7 +7,7 @@ import {
   flashAndConfigureEsp32,
   quickManageEsp32,
 } from '../utils/espFlasher.js';
-import { scanAdminBeacons, sendAdminBeaconCommand } from '../utils/classroomBle.js';
+import { mergeRetainedBeacons, scanAdminBeacons, sendAdminBeaconCommand } from '../utils/classroomBle.js';
 
 async function responseJson(response) {
   const data = await response.json().catch(() => ({}));
@@ -17,7 +17,7 @@ async function responseJson(response) {
   return data;
 }
 
-export default function BeaconProvisioningPanel({ apiUrl }) {
+export default function BeaconProvisioningPanel({ apiUrl, onRegistered }) {
   const [bundle, setBundle] = useState(null);
   const [roomId, setRoomId] = useState('');
   const [mode, setMode] = useState('classroom');
@@ -106,6 +106,7 @@ export default function BeaconProvisioningPanel({ apiUrl }) {
       }),
     });
     await refreshBundle();
+    onRegistered?.();
   };
 
   const loadUsbInfo = () => runSerial({ cmd: 'GET_INFO' }, 'Beacon information loaded over USB.');
@@ -163,8 +164,14 @@ export default function BeaconProvisioningPanel({ apiUrl }) {
     setBusy('scan');
     try {
       const result = await scanAdminBeacons({ durationMs: 5000 });
-      setBeacons(result.beacons || []);
-      if (!result.beacons?.length) setMessage('No classroom beacons were found. Move closer and scan again.');
+      const merged = mergeRetainedBeacons(beacons, result.beacons || [], Date.now());
+      setBeacons(merged);
+      if (merged.length > 0) {
+        setMessage((current) => (current === 'No classroom beacons were found. Move closer and scan again.' ? '' : current));
+        setError((current) => (/-127\s*dBm|Beacon signal is too weak|No classroom beacons/i.test(current) ? '' : current));
+      } else {
+        setMessage('No classroom beacons were found. Move closer and scan again.');
+      }
     } catch (scanError) {
       setError(extractErrorMessage(scanError));
     } finally {

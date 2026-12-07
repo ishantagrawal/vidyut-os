@@ -344,6 +344,37 @@ test('Faculty BLE simulator offloads a session and the offline queue replays its
   await expect.poll(() => page.evaluate(() => window.__classroomSyncBatches.length)).toBe(1);
 });
 
+test('Faculty page auto-populates editable Course code & Section and retains scanned beacons for 20s', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await signIn(page, 'Faculty');
+  const courseInput = page.getByLabel('Course code');
+  const sectionInput = page.getByRole('textbox', { name: 'Section' });
+  await expect(courseInput).toHaveValue('Civil');
+  await expect(sectionInput).toHaveValue('A');
+
+  await page.getByLabel('Subject').selectOption('COURSE-1');
+  await expect(courseInput).toHaveValue('CE101');
+  await expect(sectionInput).toHaveValue('A');
+
+  await courseInput.fill('CUSTOM-202');
+  await sectionInput.fill('B');
+  await expect(courseInput).toHaveValue('CUSTOM-202');
+  await expect(sectionInput).toHaveValue('B');
+
+  const retention = await page.evaluate(async () => {
+    const { mergeRetainedBeacons } = await import('/src/utils/classroomBle.js');
+    const seen = mergeRetainedBeacons([], [{ deviceAddress: 'WEB:1', room_id: 'Room-1', rssi: -55 }], 1000);
+    const keptAt19s = mergeRetainedBeacons(seen, [], 20000);
+    const expiredAt21s = mergeRetainedBeacons(keptAt19s, [], 22001);
+    return {
+      seenCount: seen.length,
+      keptCount: keptAt19s.length,
+      expiredCount: expiredAt21s.length,
+    };
+  });
+  expect(retention).toEqual({ seenCount: 1, keptCount: 1, expiredCount: 0 });
+});
+
 test('Student classroom BLE check-in auto-scans, stores signed receipt, and uses unified hero/nav UI', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
   await page.addInitScript(() => {

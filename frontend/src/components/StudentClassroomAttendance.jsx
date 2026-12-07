@@ -1,8 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { apiFetch } from '../api';
 import { readSwrCache, writeSwrCache } from '../utils/swrCache';
-import { scanClassroomBeacons, submitStudentCheckIn } from '../utils/classroomBle';
+import { mergeRetainedBeacons, scanClassroomBeacons, submitStudentCheckIn } from '../utils/classroomBle';
 import { Button, Card, StatusPill } from './ui/DesignSystem';
 
 function receiptKey(userId) {
@@ -20,6 +20,7 @@ function isIosWebBrowser() {
 export default function StudentClassroomAttendance({ user, apiUrl }) {
   const iosWebUnsupported = useMemo(() => isIosWebBrowser(), []);
   const [beacons, setBeacons] = useState([]);
+  const beaconsRef = useRef([]);
   const [selectedBeacon, setSelectedBeacon] = useState(null);
   const [receipts, setReceipts] = useState(() => {
     try {
@@ -68,10 +69,17 @@ export default function StudentClassroomAttendance({ user, apiUrl }) {
     setLoading('scan');
     try {
       const result = await scanClassroomBeacons({ durationMs: 2500 });
-      const active = (result.beacons || []).filter((beacon) => beacon.state === 'ACTIVE' && beacon.rssi >= -80);
+      const merged = mergeRetainedBeacons(beaconsRef.current, result.beacons || [], Date.now());
+      const active = merged.filter((beacon) => beacon.state === 'ACTIVE' && beacon.rssi >= -80);
+      beaconsRef.current = merged;
       setBeacons(active);
-      setSelectedBeacon(active[0] || null);
-      if (!active.length) setNotice('No active classroom beacon is in range (required signal: at least -80 dBm).');
+      setSelectedBeacon((current) => active.find((beacon) => beacon.deviceAddress === current?.deviceAddress) || active[0] || null);
+      if (active.length > 0) {
+        setNotice((current) => (current === 'No active classroom beacon is in range (required signal: at least -80 dBm).' ? '' : current));
+        setError((current) => (/No active classroom beacon|-127\s*dBm|Beacon signal is too weak/i.test(current) ? '' : current));
+      } else {
+        setNotice('No active classroom beacon is in range (required signal: at least -80 dBm).');
+      }
     } catch (scanError) {
       setError(scanError.message || 'Classroom beacon scan failed.');
     } finally {

@@ -38,21 +38,68 @@ function randomHex(bytes) {
   return Array.from(buffer, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+export const BEACON_RETENTION_MS = 20000;
+
+export function mergeRetainedBeacons(
+  previousBeacons = [],
+  scannedBeacons = [],
+  now = Date.now(),
+  retentionMs = BEACON_RETENTION_MS,
+) {
+  const byAddress = new Map();
+  for (const beacon of previousBeacons) {
+    if (!beacon?.deviceAddress) continue;
+    const seenAt = Number(beacon.lastSeenAt || 0);
+    if (seenAt > 0 && now - seenAt <= retentionMs) {
+      byAddress.set(beacon.deviceAddress, beacon);
+    }
+  }
+  for (const beacon of scannedBeacons) {
+    if (!beacon?.deviceAddress) continue;
+    byAddress.set(beacon.deviceAddress, {
+      ...beacon,
+      lastSeenAt: Number(beacon.lastSeenAt || 0) || now,
+    });
+  }
+  return Array.from(byAddress.values());
+}
+
 export async function scanClassroomBeacons({ durationMs = 5000 } = {}) {
-  if (isNative()) return ClassroomBlePlugin.scanClassroomBeacons({ durationMs });
+  const now = Date.now();
+  if (isNative()) {
+    const result = await ClassroomBlePlugin.scanClassroomBeacons({ durationMs });
+    return {
+      ...result,
+      beacons: (result?.beacons || []).map((beacon) => ({
+        ...beacon,
+        lastSeenAt: Number(beacon.lastSeenAt || 0) || now,
+      })),
+    };
+  }
   const simulator = readSimulator();
   return {
     beacons: [{
       ...DEMO_BEACON,
       ...(simulator.beacon || {}),
       rssi: -54,
+      lastSeenAt: now,
     }],
     simulated: true,
   };
 }
 
 export async function scanAdminBeacons({ durationMs = 5000 } = {}) {
-  if (isNative()) return ClassroomBlePlugin.scanClassroomBeacons({ durationMs });
+  const now = Date.now();
+  if (isNative()) {
+    const result = await ClassroomBlePlugin.scanClassroomBeacons({ durationMs });
+    return {
+      ...result,
+      beacons: (result?.beacons || []).map((beacon) => ({
+        ...beacon,
+        lastSeenAt: Number(beacon.lastSeenAt || 0) || now,
+      })),
+    };
+  }
   if (!navigator.bluetooth?.requestLEScan) {
     throw new Error('Live BLE scanning is unavailable in this browser. Use Chrome or Edge with Web Bluetooth enabled; you can still select a beacon from the connection picker when sending a command.');
   }
@@ -76,6 +123,7 @@ export async function scanAdminBeacons({ durationMs = 5000 } = {}) {
       rollingNonce: hex(frame.subarray(nonceOffset, countOffset)),
       checkedInCount: frame[countOffset] | (frame[countOffset + 1] << 8),
       rssi: event.rssi,
+      lastSeenAt: Date.now(),
     });
   };
   let scan;

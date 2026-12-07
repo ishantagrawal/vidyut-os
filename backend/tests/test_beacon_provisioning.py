@@ -19,6 +19,7 @@ os.environ.setdefault("DB_FILE", os.path.join(_test_db_dir.name, "test.db"))
 os.environ.setdefault("AUTH_SECRET", "unit-test-secret-with-at-least-32-characters")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import attendance_v2
 import main
 
 
@@ -199,3 +200,63 @@ def test_firmware_metadata_loads_latest_manifest_from_r2(provisioning_db, monkey
     assert metadata["available"] is True
     assert metadata["version"] == "1.2.0"
     assert metadata["files"]["firmware.bin"]["sha256"] == hashlib.sha256(b"test").hexdigest()
+
+
+def test_register_classroom_hardware_auto_upserts_attendance_v2_beacon(provisioning_db):
+    conn = main.get_conn()
+    try:
+        conn.executescript(attendance_v2.TABLES["attendance_v2_beacons"])
+        conn.commit()
+    finally:
+        conn.close()
+
+    request = admin_request("Dean")
+    request.scope["app"] = main.app
+    request.state.user = {"user_id": "DEAN1", "role": "Dean"}
+    request.state.college_id = "TEST"
+    request.state.tenant = {"modules": {"class_attendance": True}}
+
+    result = main.register_beacon_hardware(
+        main.BeaconHardwareRegistrationReq(
+            room_id="Room-1",
+            mac_address="AA:BB:CC:DD:EE:01",
+            node_mode="classroom",
+            firmware_version="1.2.0",
+            event="provisioned",
+        ),
+        request,
+    )
+    assert result["success"] is True
+    assert result["classroom_beacon_id"] == "BCN-HW-AABBCCDDEE01"
+
+    original_app_state = getattr(request.app.state, "attendance_v2_backend", None)
+    request.app.state.attendance_v2_backend = {
+        "ACTIVE_COLLEGE_ID": main.ACTIVE_COLLEGE_ID,
+        "get_conn": main.get_conn,
+        "db_exec": main.db_exec,
+    }
+    try:
+        beacons = attendance_v2.list_beacons(request, scope="CLASS")
+    finally:
+        request.app.state.attendance_v2_backend = original_app_state
+
+    assert len(beacons) == 1
+    assert beacons[0]["id"] == "BCN-HW-AABBCCDDEE01"
+    assert beacons[0]["name"] == "Room-1"
+    assert beacons[0]["scope"] == "CLASS"
+    assert beacons[0]["is_active"] == 1
+    assert beacons[0]["is_provisioned"] is True
+
+    # Re-registering the same room does not duplicate rows
+    second = main.register_beacon_hardware(
+        main.BeaconHardwareRegistrationReq(
+            room_id="Room-1",
+            mac_address="AA:BB:CC:DD:EE:01",
+            node_mode="classroom",
+            firmware_version="1.2.1",
+            event="provisioned",
+        ),
+        request,
+    )
+    assert second["classroom_beacon_id"] == "BCN-HW-AABBCCDDEE01"
+

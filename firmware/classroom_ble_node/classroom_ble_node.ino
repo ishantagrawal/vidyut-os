@@ -58,6 +58,20 @@ String roomId;
 String hmacSecret;
 String previousHmacSecret;
 String nodeMode = "classroom";
+String legacyBeaconId;
+String legacyNodeId;
+String legacyBeaconCode;
+String legacySigningSecret;
+String legacyTenantDomain;
+String legacyWifiSsid;
+String legacyWifiPassword;
+String legacyApiBaseUrl;
+bool wifiNtpStarted = false;
+bool wifiNtpCompleted = false;
+uint32_t wifiNtpStartedMs = 0;
+bool primaryAdvUsesIBeacon = false;
+bool advertiseIBeaconPhase = false;
+uint32_t lastPrimaryAdvSwitchMs = 0;
 void updateAdvertisingFrame();
 bool activeSession = false;
 bool dumpStreamed = false;
@@ -127,6 +141,115 @@ bool validNodeMode(const String &value) {
   return value == "classroom" || value == "hostel";
 }
 
+bool isHexString(const String &value, size_t exactLength) {
+  if (value.length() != exactLength) return false;
+  for (size_t i = 0; i < value.length(); ++i) {
+    if (!isxdigit(static_cast<unsigned char>(value[i]))) return false;
+  }
+  return true;
+}
+
+String extractBeaconCodeFromNodeId(const String &value) {
+  String trimmed = value;
+  trimmed.trim();
+  String lower = trimmed;
+  lower.toLowerCase();
+  if (lower.startsWith("node-")) {
+    String suffix = trimmed.substring(5);
+    suffix.toUpperCase();
+    if (isHexString(suffix, 8)) return suffix;
+  }
+  return "";
+}
+
+String deriveSafeRoomId(const String &preferred, const String &code, const String &beaconIdValue) {
+  String candidate = preferred;
+  candidate.trim();
+  if (validRoomId(candidate)) return candidate;
+  String codeCandidate = code;
+  codeCandidate.trim();
+  codeCandidate.toUpperCase();
+  if (validRoomId(codeCandidate)) return codeCandidate;
+  String sanitized;
+  for (size_t i = 0; i < beaconIdValue.length() && sanitized.length() < 12; ++i) {
+    char ch = beaconIdValue[i];
+    if (isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '_' || ch == '.') {
+      sanitized += ch;
+    }
+  }
+  if (validRoomId(sanitized)) return sanitized;
+  return "ROOM-NODE";
+}
+
+bool applyLegacyProvision(const String &newBeaconId, const String &newNodeId,
+                          const String &newBeaconCode, const String &newSigningSecret,
+                          const String &newTenantDomain, const String &newWifiSsid,
+                          const String &newWifiPassword, const String &newApiBaseUrl,
+                          const String &preferredRoomId, const String &preferredMode) {
+  String cleanBeaconId = newBeaconId;
+  cleanBeaconId.trim();
+  String cleanNodeId = newNodeId;
+  cleanNodeId.trim();
+  String cleanBeaconCode = newBeaconCode;
+  cleanBeaconCode.trim();
+  cleanBeaconCode.toUpperCase();
+  if (!cleanBeaconCode.length()) {
+    cleanBeaconCode = extractBeaconCodeFromNodeId(cleanNodeId);
+  }
+  String cleanSecret = newSigningSecret;
+  cleanSecret.trim();
+  cleanSecret.toLowerCase();
+  if (!isHexString(cleanSecret, 64)) return false;
+  if (!cleanBeaconId.length() && !cleanBeaconCode.length() && !cleanNodeId.length()) return false;
+
+  String resolvedRoomId = roomId;
+  if (preferredRoomId.length()) {
+    String cleanPreferred = preferredRoomId;
+    cleanPreferred.trim();
+    if (!validRoomId(cleanPreferred)) return false;
+    resolvedRoomId = cleanPreferred;
+  } else if (!validRoomId(resolvedRoomId)) {
+    resolvedRoomId = deriveSafeRoomId("", cleanBeaconCode, cleanBeaconId);
+  }
+  String resolvedMode = preferredMode.length() ? preferredMode : nodeMode;
+  resolvedMode.trim();
+  resolvedMode.toLowerCase();
+  if (!validNodeMode(resolvedMode)) resolvedMode = "classroom";
+
+  configPreferences.putString("bcn_id", cleanBeaconId);
+  configPreferences.putString("node_id", cleanNodeId);
+  configPreferences.putString("bcn_code", cleanBeaconCode);
+  configPreferences.putString("sign_sec", cleanSecret);
+  configPreferences.putString("tenant_dom", newTenantDomain);
+  configPreferences.putString("wifi_ssid", newWifiSsid);
+  configPreferences.putString("wifi_pass", newWifiPassword);
+  configPreferences.putString("api_url", newApiBaseUrl);
+  configPreferences.putString("room_id", resolvedRoomId);
+  configPreferences.putString("mode", resolvedMode);
+
+  if (configPreferences.getString("sign_sec", "") != cleanSecret
+      || configPreferences.getString("bcn_id", "") != cleanBeaconId
+      || configPreferences.getString("bcn_code", "") != cleanBeaconCode
+      || configPreferences.getString("room_id", "") != resolvedRoomId) {
+    return false;
+  }
+
+  legacyBeaconId = cleanBeaconId;
+  legacyNodeId = cleanNodeId;
+  legacyBeaconCode = cleanBeaconCode;
+  legacySigningSecret = cleanSecret;
+  legacyTenantDomain = newTenantDomain;
+  legacyWifiSsid = newWifiSsid;
+  legacyWifiPassword = newWifiPassword;
+  legacyApiBaseUrl = newApiBaseUrl;
+  roomId = resolvedRoomId;
+  nodeMode = resolvedMode;
+  wifiNtpStarted = false;
+  wifiNtpCompleted = false;
+  updateAdvertisingFrame();
+  return true;
+}
+
 bool applyConfiguration(const String &newRoomId, const String &newSecret,
                         const String &newPreviousSecret, const String &newMode) {
   String cleanRoomId = newRoomId;
@@ -184,6 +307,7 @@ String readHardwareMacAddress() {
 
 void emitSerialInfo(const char *status = "OK", const char *error = nullptr) {
   JsonDocument response;
+  response["ok"] = strcmp(status, "OK") == 0;
   response["status"] = status;
   if (error) response["error"] = error;
   response["room_id"] = roomId;
@@ -193,7 +317,13 @@ void emitSerialInfo(const char *status = "OK", const char *error = nullptr) {
   response["checked_in_count"] = checkedInCount;
   response["firmware_version"] = FIRMWARE_VERSION;
   response["mac_address"] = readHardwareMacAddress();
-  response["provisioned"] = validRoomId(roomId) && hmacSecret.length() >= 32;
+  if (legacyBeaconId.length()) response["beacon_id"] = legacyBeaconId;
+  if (legacyNodeId.length()) response["node_id"] = legacyNodeId;
+  if (legacyBeaconCode.length()) response["beacon_code"] = legacyBeaconCode;
+  bool offlineProvisioned = validRoomId(roomId) && hmacSecret.length() >= 32;
+  bool onlineProvisioned = legacySigningSecret.length() == 64
+      && (legacyBeaconCode.length() > 0 || legacyBeaconId.length() > 0 || legacyNodeId.length() > 0);
+  response["provisioned"] = offlineProvisioned || onlineProvisioned;
   serializeJson(response, Serial);
   Serial.println();
 }
@@ -327,7 +457,8 @@ bool initializeTrustedClock() {
 }
 
 bool verifyFacultyTicket(const String &id, uint64_t expiresAt, const String &ticket) {
-  if (!rtcReady || expiresAt <= static_cast<uint64_t>(time(nullptr))) return false;
+  bool clockTrusted = rtcReady || time(nullptr) >= 1735689600;
+  if (!clockTrusted || expiresAt <= static_cast<uint64_t>(time(nullptr))) return false;
   String message = id + ":" + String(static_cast<unsigned long>(expiresAt));
   String candidateKeys[2] = {hmacSecret, previousHmacSecret};
   int signatureStart = 0;
@@ -409,6 +540,51 @@ void rotateNonceIfNeeded() {
   nonceStartedMs = now;
 }
 
+bool hasLegacyIBeaconReady() {
+  return legacyBeaconCode.length() == 8
+      && legacySigningSecret.length() == 64
+      && time(nullptr) >= 1700000000;
+}
+
+bool buildRotatingIBeaconData(NimBLEAdvertisementData &advData) {
+  uint8_t code[4] = {0};
+  uint8_t secretBytes[32] = {0};
+  if (!fromHex(legacyBeaconCode, code, sizeof(code))
+      || !fromHex(legacySigningSecret, secretBytes, sizeof(secretBytes))) {
+    return false;
+  }
+  time_t now = time(nullptr);
+  if (now < 1700000000) return false;
+  uint32_t slot = static_cast<uint32_t>(now / 30);
+  String upperCode = legacyBeaconCode;
+  upperCode.toUpperCase();
+  char message[32];
+  int messageLength = snprintf(
+      message, sizeof(message), "%s:%lu", upperCode.c_str(), static_cast<unsigned long>(slot));
+  uint8_t digest[32] = {0};
+  const mbedtls_md_info_t *mdInfo = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  if (!mdInfo || mbedtls_md_hmac(
+                     mdInfo, secretBytes, sizeof(secretBytes),
+                     reinterpret_cast<const unsigned char *>(message),
+                     static_cast<size_t>(messageLength), digest) != 0) {
+    return false;
+  }
+  uint8_t manufacturerData[25] = {
+      0x4c, 0x00, 0x02, 0x15,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0x00, 0x01, 0x00, 0x01, 0xc5};
+  memcpy(manufacturerData + 4, code, sizeof(code));
+  manufacturerData[8] = static_cast<uint8_t>(slot >> 24);
+  manufacturerData[9] = static_cast<uint8_t>(slot >> 16);
+  manufacturerData[10] = static_cast<uint8_t>(slot >> 8);
+  manufacturerData[11] = static_cast<uint8_t>(slot);
+  memcpy(manufacturerData + 12, digest, 8);
+  advData.setFlags(0x06);
+  advData.setManufacturerData(std::string(
+      reinterpret_cast<const char *>(manufacturerData), sizeof(manufacturerData)));
+  return true;
+}
+
 void updateAdvertisingFrame() {
   if (!bleReady) return;
   NimBLEAdvertisementData scanResponse;
@@ -430,6 +606,27 @@ void updateAdvertisingFrame() {
   scanResponse.setManufacturerData(std::string(
       reinterpret_cast<const char *>(manufacturerData.data()), manufacturerData.size()));
   NimBLEAdvertising *advertising = NimBLEDevice::getAdvertising();
+  if (!advertising) return;
+
+  bool alternateOnline = hasLegacyIBeaconReady();
+  uint32_t nowMs = millis();
+  if ((alternateOnline && nowMs - lastPrimaryAdvSwitchMs >= 1000)
+      || (!alternateOnline && primaryAdvUsesIBeacon)) {
+    NimBLEAdvertisementData primaryAdv;
+    bool nextIsIBeacon = alternateOnline && advertiseIBeaconPhase;
+    bool built = nextIsIBeacon ? buildRotatingIBeaconData(primaryAdv) : false;
+    if (!built) {
+      primaryAdv.setFlags(0x06);
+      primaryAdv.setCompleteServices(NimBLEUUID(SERVICE_UUID));
+      nextIsIBeacon = false;
+    }
+    if (advertising->isAdvertising()) advertising->stop();
+    advertising->setAdvertisementData(primaryAdv);
+    primaryAdvUsesIBeacon = nextIsIBeacon;
+    advertiseIBeaconPhase = !advertiseIBeaconPhase;
+    lastPrimaryAdvSwitchMs = nowMs;
+  }
+
   advertising->setScanResponseData(scanResponse);
   if (!advertising->isAdvertising()) advertising->start();
 }
@@ -635,12 +832,15 @@ void handleSerialCommand(const String &line) {
     emitSerialInfo("ERROR", "Invalid JSON command.");
     return;
   }
-  String op = command["cmd"] | "";
-  if (op == "GET_INFO") {
+  String op = String(command["cmd"] | "");
+  op.trim();
+  String opUpper = op;
+  opUpper.toUpperCase();
+  if (opUpper == "GET_INFO") {
     emitSerialInfo();
     return;
   }
-  if (op == "RESET_SESSION") {
+  if (opUpper == "RESET_SESSION") {
     if (!filesystemReady) {
       emitSerialInfo("ERROR", "LittleFS is unavailable; session data was not cleared.");
       return;
@@ -652,7 +852,7 @@ void handleSerialCommand(const String &line) {
     emitSerialInfo();
     return;
   }
-  if (op == "FACTORY_RESET") {
+  if (opUpper == "FACTORY_RESET") {
     if (!filesystemReady) {
       emitSerialInfo("ERROR", "LittleFS is unavailable; session data was not cleared.");
       return;
@@ -669,15 +869,28 @@ void handleSerialCommand(const String &line) {
     hmacSecret = "";
     previousHmacSecret = "";
     nodeMode = "classroom";
+    legacyBeaconId = "";
+    legacyNodeId = "";
+    legacyBeaconCode = "";
+    legacySigningSecret = "";
+    legacyTenantDomain = "";
+    legacyWifiSsid = "";
+    legacyWifiPassword = "";
+    legacyApiBaseUrl = "";
+    wifiNtpStarted = false;
+    wifiNtpCompleted = false;
     updateAdvertisingFrame();
     emitSerialInfo();
     return;
   }
-  if (op == "SET_CONFIG") {
+  bool isTenantConfig = opUpper == "SET_CONFIG" || opUpper == "CONFIGURE"
+      || (opUpper.isEmpty() && command["secret"].is<const char *>() && command["room_id"].is<const char *>());
+  if (isTenantConfig) {
     String newSecret = command["secret"] | "";
     String previousSecret = command["previous_secret"] | "";
     String newRoomId = command["room_id"] | "";
-    String newMode = command["mode"] | "";
+    String newMode = String(command["mode"] | "");
+    if (!newMode.length()) newMode = nodeMode;
     if (activeSession && (newSecret != hmacSecret || previousSecret != previousHmacSecret
         || newRoomId != roomId || newMode != nodeMode)) {
       emitSerialInfo("ERROR", "End or reset the active session before changing beacon configuration.");
@@ -685,6 +898,35 @@ void handleSerialCommand(const String &line) {
     }
     if (!applyConfiguration(newRoomId, newSecret, previousSecret, newMode)) {
       emitSerialInfo("ERROR", "room_id, secret, or mode is invalid, or NVS could not save the configuration.");
+      return;
+    }
+    emitSerialInfo();
+    return;
+  }
+  bool isLegacyProvision = opUpper == "PROVISION"
+      || (opUpper.isEmpty() && command["signing_secret"].is<const char *>()
+          && (command["beacon_code"].is<const char *>() || command["device_code"].is<const char *>()
+              || command["beacon_id"].is<const char *>() || command["node_id"].is<const char *>()));
+  if (isLegacyProvision) {
+    String newBeaconId = command["beacon_id"] | "";
+    String newNodeId = command["node_id"] | "";
+    String newBeaconCode = command["beacon_code"] | (command["device_code"] | "");
+    String newSigningSecret = command["signing_secret"] | "";
+    String newTenantDomain = command["tenant_domain"] | "";
+    String newWifiSsid = command["wifi_ssid"] | "";
+    String newWifiPassword = command["wifi_password"] | "";
+    String newApiBaseUrl = command["api_base_url"] | "";
+    String preferredRoomId = command["room_id"] | "";
+    String preferredMode = command["mode"] | "";
+    if (activeSession) {
+      emitSerialInfo("ERROR", "End or reset the active session before provisioning the beacon.");
+      return;
+    }
+    if (!applyLegacyProvision(
+            newBeaconId, newNodeId, newBeaconCode, newSigningSecret,
+            newTenantDomain, newWifiSsid, newWifiPassword, newApiBaseUrl,
+            preferredRoomId, preferredMode)) {
+      emitSerialInfo("ERROR", "Invalid provisioning payload or NVS could not save credentials.");
       return;
     }
     emitSerialInfo();
@@ -774,11 +1016,11 @@ void processSerialInput() {
     if (ch == '\n') {
       if (serialCommandLine.length()) handleSerialCommand(serialCommandLine);
       serialCommandLine = "";
-    } else if (serialCommandLine.length() < 1024) {
+    } else if (serialCommandLine.length() < 4096) {
       serialCommandLine += ch;
     } else {
       serialCommandLine = "";
-      emitSerialInfo("ERROR", "Serial command exceeds 1024 bytes.");
+      emitSerialInfo("ERROR", "Serial command exceeds 4096 bytes.");
     }
   }
 }
@@ -818,6 +1060,14 @@ void setup() {
         ? configPreferences.getString("mode", "classroom")
         : "classroom";
     if (!validNodeMode(nodeMode)) nodeMode = "classroom";
+    legacyBeaconId = configPreferences.isKey("bcn_id") ? configPreferences.getString("bcn_id", "") : "";
+    legacyNodeId = configPreferences.isKey("node_id") ? configPreferences.getString("node_id", "") : "";
+    legacyBeaconCode = configPreferences.isKey("bcn_code") ? configPreferences.getString("bcn_code", "") : "";
+    legacySigningSecret = configPreferences.isKey("sign_sec") ? configPreferences.getString("sign_sec", "") : "";
+    legacyTenantDomain = configPreferences.isKey("tenant_dom") ? configPreferences.getString("tenant_dom", "") : "";
+    legacyWifiSsid = configPreferences.isKey("wifi_ssid") ? configPreferences.getString("wifi_ssid", "") : "";
+    legacyWifiPassword = configPreferences.isKey("wifi_pass") ? configPreferences.getString("wifi_pass", "") : "";
+    legacyApiBaseUrl = configPreferences.isKey("api_url") ? configPreferences.getString("api_url", "") : "";
   }
 
   rtcReady = initializeTrustedClock();
@@ -864,8 +1114,38 @@ void setup() {
   Serial.println("[BOOT] 4-ready");
 }
 
+void maintainLegacyWifiNtp() {
+  if (wifiNtpCompleted || !legacyWifiSsid.length()) return;
+  if (time(nullptr) >= 1700000000) {
+    wifiNtpCompleted = true;
+    rtcReady = true;
+    if (wifiNtpStarted) {
+      WiFi.disconnect(true);
+      WiFi.mode(WIFI_OFF);
+      wifiNtpStarted = false;
+    }
+    return;
+  }
+  uint32_t nowMs = millis();
+  if (!wifiNtpStarted) {
+    wifiNtpStarted = true;
+    wifiNtpStartedMs = nowMs;
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(legacyWifiSsid.c_str(), legacyWifiPassword.c_str());
+    configTime(0, 0, "pool.ntp.org", "time.google.com");
+    return;
+  }
+  if (nowMs - wifiNtpStartedMs >= 25000) {
+    wifiNtpCompleted = true;
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    wifiNtpStarted = false;
+  }
+}
+
 void loop() {
   processSerialInput();
+  maintainLegacyWifiNtp();
   rotateNonceIfNeeded();
   if (millis() - lastAdvertisementMs >= 500) {
     lastAdvertisementMs = millis();

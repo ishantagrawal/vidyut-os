@@ -167,6 +167,7 @@ function AuthenticatedApp() {
     return failure && !failure.suppressed ? failure : null;
   });
   const [routeSwitching, setRouteSwitching] = useState(false);
+  const [facultyBleSelection, setFacultyBleSelection] = useState({ courseCode: '', section: '' });
   const [routeRetrying, setRouteRetrying] = useState(false);
   const overlayBackHandlerRef = React.useRef(() => false);
   overlayBackHandlerRef.current = () => {
@@ -1173,10 +1174,15 @@ function AuthenticatedApp() {
               )}
               {user.role === 'Student' && <StudentPortal user={user} apiUrl={API_URL} modules={modules} collegeName={tenant?.college_name} collegeLogo={tenant?.logo_url} onUserUpdate={handleStudentProfileRefresh} onLogout={handleLogout} />}
               {user.role === 'Warden' && <WardenPortal user={user} apiUrl={API_URL} modules={modules} />}
-              {user.role === 'Faculty' && modules.class_attendance === true && <AttendanceOnlyPortals user={user} apiUrl={API_URL} modules={modules} />}
+              {user.role === 'Faculty' && modules.class_attendance === true && <AttendanceOnlyPortals user={user} apiUrl={API_URL} modules={modules} onFacultySelectionChange={setFacultyBleSelection} />}
               {user.role === 'Faculty' && modules.class_attendance !== true && <ModuleUnavailableNotice />}
               {String(user.role || '').toLowerCase() === 'faculty' && (
-                <FacultyAttendancePortal user={user} apiUrl={API_URL} />
+                <FacultyAttendancePortal
+                  user={user}
+                  apiUrl={API_URL}
+                  suggestedCourseCode={facultyBleSelection.courseCode}
+                  suggestedSection={facultyBleSelection.section}
+                />
               )}
               {user.role === 'BeaconManager' && (modules.class_attendance === true || modules.hostel_attendance === true) && <AttendanceOnlyPortals user={user} apiUrl={API_URL} modules={modules} />}
               {user.role === 'BeaconManager' && modules.class_attendance !== true && modules.hostel_attendance !== true && <ModuleUnavailableNotice />}

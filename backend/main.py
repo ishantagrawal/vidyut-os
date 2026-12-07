@@ -10344,6 +10344,110 @@ def get_beacon_provisioning_bundle(request: Request):
         conn.close()
 
 
+def _attendance_v2_beacons_table_exists(conn) -> bool:
+    if USE_POSTGRES:
+        row = db_fetchone(
+            conn,
+            "SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'attendance_v2_beacons'",
+        )
+    else:
+        row = db_fetchone(
+            conn,
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'attendance_v2_beacons'",
+        )
+    return bool(row)
+
+
+def _new_classroom_beacon_credentials(conn, college_id: str) -> tuple[str, str]:
+    while True:
+        beacon_code = secrets.token_hex(4).upper()
+        exists = db_fetchone(
+            conn,
+            "SELECT 1 FROM attendance_v2_beacons WHERE college_id = ? AND beacon_code = ?",
+            (college_id, beacon_code),
+        )
+        if not exists:
+            break
+    secret_hex = secrets.token_hex(32)
+    encrypted = _beacon_signing_cipher().encrypt(secret_hex.encode("ascii")).decode("ascii")
+    return beacon_code, encrypted
+
+
+def _sync_provisioned_classroom_beacon(
+    conn,
+    *,
+    college_id: str,
+    tenant_id: str,
+    room_id: str,
+    mac_address: str,
+    actor_user_id: str,
+    now: str,
+) -> Optional[str]:
+    if not _attendance_v2_beacons_table_exists(conn):
+        return None
+    mac_slug = re.sub(r"[^A-Z0-9]", "", mac_address.upper())[:16] or "NODE"
+    hw_beacon_id = f"BCN-HW-{mac_slug}"
+    existing = db_fetchone(
+        conn,
+        """
+        SELECT id, beacon_code, signing_secret_enc
+        FROM attendance_v2_beacons
+        WHERE college_id = ? AND scope = 'CLASS' AND LOWER(name) = LOWER(?)
+        """,
+        (college_id, room_id),
+    )
+    if not existing:
+        existing = db_fetchone(
+            conn,
+            """
+            SELECT id, beacon_code, signing_secret_enc
+            FROM attendance_v2_beacons
+            WHERE college_id = ? AND id = ? AND scope = 'CLASS'
+            """,
+            (college_id, hw_beacon_id),
+        )
+    if existing:
+        beacon_id = str(existing["id"])
+        beacon_code = str(existing["beacon_code"] or "").strip()
+        signing_secret_enc = str(existing["signing_secret_enc"] or "").strip()
+        if not beacon_code or not signing_secret_enc:
+            beacon_code, signing_secret_enc = _new_classroom_beacon_credentials(conn, college_id)
+        db_exec(
+            conn,
+            """
+            UPDATE attendance_v2_beacons
+            SET name = ?, is_active = 1, beacon_code = ?, signing_secret_enc = ?
+            WHERE college_id = ? AND id = ?
+            """,
+            (room_id, beacon_code, signing_secret_enc, college_id, beacon_id),
+        )
+        return beacon_id
+
+    beacon_code, signing_secret_enc = _new_classroom_beacon_credentials(conn, college_id)
+    db_exec(
+        conn,
+        """
+        INSERT INTO attendance_v2_beacons
+            (college_id, tenant_id, id, name, scope, owner_id, uuid, major, minor,
+             min_rssi, beacon_code, signing_secret_enc, hostel_block, wing_name,
+             is_active, created_at)
+        VALUES (?, ?, ?, ?, 'CLASS', ?, ?, 1, 1, -78, ?, ?, '', '', 1, ?)
+        """,
+        (
+            college_id,
+            tenant_id,
+            hw_beacon_id,
+            room_id,
+            actor_user_id or "ADMIN",
+            str(uuid.uuid4()),
+            beacon_code,
+            signing_secret_enc,
+            now,
+        ),
+    )
+    return hw_beacon_id
+
+
 @app.post("/api/admin/beacons/register-hardware")
 def register_beacon_hardware(body: BeaconHardwareRegistrationReq, request: Request):
     actor = _beacon_provisioning_admin(request)
@@ -10418,6 +10522,18 @@ def register_beacon_hardware(body: BeaconHardwareRegistrationReq, request: Reque
                     now,
                 ),
             )
+        classroom_beacon_id = None
+        if node_mode == "classroom" and event in {"provisioned", "registered"}:
+            tenant_id = str(getattr(request.state, "college_id", None) or college_id).upper()
+            classroom_beacon_id = _sync_provisioned_classroom_beacon(
+                conn,
+                college_id=college_id,
+                tenant_id=tenant_id,
+                room_id=room_id,
+                mac_address=mac_address,
+                actor_user_id=str(actor.get("user_id") or ""),
+                now=now,
+            )
         _record_security_audit(
             conn,
             f"BEACON_HARDWARE_{event.upper()}",
@@ -10433,6 +10549,7 @@ def register_beacon_hardware(body: BeaconHardwareRegistrationReq, request: Reque
             "room_id": room_id,
             "node_mode": node_mode,
             "firmware_version": firmware_version,
+            "classroom_beacon_id": classroom_beacon_id,
             "last_provisioned_at": now if event == "provisioned" else (
                 previous_provisioned
             ),

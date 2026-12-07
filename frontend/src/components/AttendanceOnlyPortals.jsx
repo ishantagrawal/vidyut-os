@@ -1612,7 +1612,7 @@ function AttendanceShell({ title, tabs, tab, setTab, children, error, message, s
   );
 }
 
-function BeaconManager({ apiUrl, scope }) {
+function BeaconManager({ apiUrl, scope, refreshTrigger = 0 }) {
   const [beacons, setBeacons] = useState([]);
   const [hostels, setHostels] = useState([]);
   const [form, setForm] = useState({ name: '', hostel_block: '', wing_name: '', min_rssi: -78 });
@@ -1661,7 +1661,7 @@ function BeaconManager({ apiUrl, scope }) {
     return () => { active = false; };
   }, [apiUrl]);
   const load = useCallback(async () => setBeacons(await requestJson(apiUrl, `/beacons?scope=${scope}`)), [apiUrl, scope]);
-  useEffect(() => { void load().catch((loadError) => setError(extractErrorMessage(loadError))); }, [load]);
+  useEffect(() => { void load().catch((loadError) => setError(extractErrorMessage(loadError))); }, [load, refreshTrigger]);
   useEffect(() => {
     if (scope !== 'HOSTEL') return undefined;
     let active = true;
@@ -1803,6 +1803,11 @@ function BeaconManager({ apiUrl, scope }) {
       const rootCaPemOverride = localStorage.getItem('vidyut_esp32_root_ca_pem')?.trim();
       if (rootCaPemOverride) payload.root_ca_pem = rootCaPemOverride;
       await port.open({ baudRate: 115200 });
+      try {
+        await port.setSignals?.({ dataTerminalReady: false, requestToSend: false });
+      } catch {
+        // Ignore signal control errors on adapters that do not expose DTR/RTS lines.
+      }
       await new Promise((resolve) => window.setTimeout(resolve, 2000));
       if (!port.readable || !port.writable) throw new Error('The selected serial port is not available.');
       reader = port.readable.getReader();
@@ -1965,6 +1970,7 @@ function BeaconManager({ apiUrl, scope }) {
 }
 
 function BeaconManagerPortal({ apiUrl, modules }) {
+  const [beaconRefreshKey, setBeaconRefreshKey] = useState(0);
   const scopes = [
     ...(modules?.class_attendance ? ['CLASS'] : []),
     ...(modules?.hostel_attendance ? ['HOSTEL'] : [])
@@ -1976,8 +1982,8 @@ function BeaconManagerPortal({ apiUrl, modules }) {
         <div><p className="av-kicker">VIDYUT OS</p><h1>Beacon management</h1></div>
       </header>
       {!scopes.length && <p className="av-empty">Beacon attendance modules are not enabled for this college.</p>}
-      {scopes.map((scope) => <BeaconManager key={scope} apiUrl={apiUrl} scope={scope} />)}
-      <BeaconProvisioningPanel apiUrl={apiUrl} />
+      {scopes.map((scope) => <BeaconManager key={scope} apiUrl={apiUrl} scope={scope} refreshTrigger={beaconRefreshKey} />)}
+      <BeaconProvisioningPanel apiUrl={apiUrl} onRegistered={() => setBeaconRefreshKey((k) => k + 1)} />
     </div>
   );
 }
@@ -1990,7 +1996,7 @@ function classGroupLabel(group) {
   return `${group.department} · Year ${group.year} · Division ${group.division}`;
 }
 
-function FacultyAttendance({ apiUrl }) {
+function FacultyAttendance({ apiUrl, onSelectionChange }) {
   const [tab, setTab] = useState('session');
   const [courses, setCourses] = useState([]);
   const [beacons, setBeacons] = useState([]);
@@ -2127,7 +2133,16 @@ function FacultyAttendance({ apiUrl }) {
   const matchingClassGroups = classGroups.filter((group) => (
     classGroupLabel(group).toLowerCase().includes(classSearch.trim().toLowerCase())
   ));
+  const selectedCourse = courses.find((course) => course.id === activeCourse);
   const selectedClassGroup = classGroups.find((group) => classGroupKey(group) === activeGroup);
+  const derivedCourseCode = String(selectedCourse?.code || selectedClassGroup?.department || '').trim();
+  const derivedSection = String(selectedClassGroup?.division || '').replace(/^division\s+/i, '').trim();
+  useEffect(() => {
+    onSelectionChange?.({
+      courseCode: derivedCourseCode,
+      section: derivedSection,
+    });
+  }, [derivedCourseCode, derivedSection, onSelectionChange]);
   const selectedClassIsHidden = selectedClassGroup
     && !matchingClassGroups.some((group) => classGroupKey(group) === activeGroup);
   return (
@@ -2929,9 +2944,9 @@ function DeanAttendance({ apiUrl, user }) {
   </AttendanceShell>;
 }
 
-export default function AttendanceOnlyPortals({ apiUrl, user, modules = {} }) {
+export default function AttendanceOnlyPortals({ apiUrl, user, modules = {}, onFacultySelectionChange }) {
   if (user?.role === 'Student') return <StudentAttendance apiUrl={apiUrl} modules={modules} user={user} />;
-  if (user?.role === 'Faculty') return <FacultyAttendance apiUrl={apiUrl} />;
+  if (user?.role === 'Faculty') return <FacultyAttendance apiUrl={apiUrl} onSelectionChange={onFacultySelectionChange} />;
   if (user?.role === 'Warden') return <WardenAttendance apiUrl={apiUrl} modules={modules} user={user} />;
   if (user?.role === 'Dean') return <DeanAttendance apiUrl={apiUrl} user={user} />;
   if (user?.role === 'BeaconManager') return <BeaconManagerPortal apiUrl={apiUrl} modules={modules} />;

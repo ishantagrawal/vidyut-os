@@ -4,6 +4,7 @@ import { enqueueOfflineMutation, getOfflineQueueCount, replayOfflineQueue } from
 import { readSwrCache } from '../utils/swrCache';
 import {
   endAndDumpClassroomSession,
+  mergeRetainedBeacons,
   scanClassroomBeacons,
   startClassroomSession,
 } from '../utils/classroomBle';
@@ -24,13 +25,24 @@ function formatElapsed(startedAt, now) {
   return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
-export default function FacultyAttendancePortal({ user, apiUrl, adminView = false }) {
+export default function FacultyAttendancePortal({
+  user,
+  apiUrl,
+  adminView = false,
+  suggestedCourseCode = '',
+  suggestedSection = '',
+}) {
   const [beacons, setBeacons] = useState([]);
+  const beaconsRef = useRef([]);
   const [ticket, setTicket] = useState(() => readSwrCache(TICKET_CACHE_KEY, { maxAgeMs: 86400000 })?.data || null);
   const [sessions, setSessions] = useState(() => readSwrCache(HISTORY_CACHE_KEY)?.data?.sessions || []);
   const [selectedBeacon, setSelectedBeacon] = useState(null);
   const [courseCode, setCourseCode] = useState('');
   const [section, setSection] = useState('');
+  const courseCodeEditedRef = useRef(false);
+  const sectionEditedRef = useRef(false);
+  const prevSuggestedCourseRef = useRef('');
+  const prevSuggestedSectionRef = useRef('');
   const [activeSession, setActiveSession] = useState(null);
   const [loading, setLoading] = useState('');
   const loadingRef = useRef('');
@@ -39,6 +51,26 @@ export default function FacultyAttendancePortal({ user, apiUrl, adminView = fals
   const [notice, setNotice] = useState('');
   const [now, setNow] = useState(Date.now());
   const minRssi = -68;
+
+  useEffect(() => {
+    const next = String(suggestedCourseCode || '').trim();
+    const prev = prevSuggestedCourseRef.current;
+    prevSuggestedCourseRef.current = next;
+    if (!next || next === prev) return;
+    if (!prev && courseCodeEditedRef.current) return;
+    courseCodeEditedRef.current = false;
+    setCourseCode(next);
+  }, [suggestedCourseCode]);
+
+  useEffect(() => {
+    const next = String(suggestedSection || '').trim();
+    const prev = prevSuggestedSectionRef.current;
+    prevSuggestedSectionRef.current = next;
+    if (!next || next === prev) return;
+    if (!prev && sectionEditedRef.current) return;
+    sectionEditedRef.current = false;
+    setSection(next);
+  }, [suggestedSection]);
 
   const facultyId = String(user?.user_id || ticket?.faculty_id || '').toUpperCase();
   const assignedCourses = useMemo(
@@ -98,17 +130,25 @@ export default function FacultyAttendancePortal({ user, apiUrl, adminView = fals
     }
     try {
       const result = await scanClassroomBeacons({ durationMs: 2500 });
-      const nextBeacons = result.beacons || [];
-      setBeacons(nextBeacons);
-      setSelectedBeacon((current) => nextBeacons.find((beacon) => beacon.deviceAddress === current?.deviceAddress) || nextBeacons[0] || null);
-      if (!silent && !nextBeacons.length) setNotice('No classroom beacons found nearby.');
+      const mergedBeacons = mergeRetainedBeacons(beaconsRef.current, result.beacons || [], Date.now());
+      beaconsRef.current = mergedBeacons;
+      setBeacons(mergedBeacons);
+      setSelectedBeacon((current) => mergedBeacons.find((beacon) => beacon.deviceAddress === current?.deviceAddress) || mergedBeacons[0] || null);
+      if (mergedBeacons.length > 0) {
+        setNotice((current) => (current === 'No classroom beacons found nearby.' ? '' : current));
+        if (mergedBeacons.some((beacon) => beacon.rssi >= minRssi)) {
+          setError((current) => (/No classroom beacons found|-127\s*dBm|Beacon signal is too weak/i.test(current) ? '' : current));
+        }
+      } else if (!silent) {
+        setNotice('No classroom beacons found nearby.');
+      }
     } catch (scanError) {
       if (!silent) setError(scanError.message || 'Classroom beacon scan failed.');
     } finally {
       scanInFlightRef.current = false;
       if (!silent) setLoading('');
     }
-  }, []);
+  }, [minRssi]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -244,14 +284,29 @@ export default function FacultyAttendancePortal({ user, apiUrl, adminView = fals
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'end', margin: '18px 0' }}>
           <label className="v-field">
             <span className="v-field__label">Course code</span>
-            <input className="v-input" list="classroom-courses" value={courseCode} onChange={(event) => setCourseCode(event.target.value)} />
+            <input
+              className="v-input"
+              list="classroom-courses"
+              value={courseCode}
+              onChange={(event) => {
+                courseCodeEditedRef.current = true;
+                setCourseCode(event.target.value);
+              }}
+            />
             <datalist id="classroom-courses">
               {assignedCourses.map((course) => <option key={course.course_code || course.code} value={course.course_code || course.code}>{course.title || course.name}</option>)}
             </datalist>
           </label>
           <label className="v-field">
             <span className="v-field__label">Section</span>
-            <input className="v-input" value={section} onChange={(event) => setSection(event.target.value)} />
+            <input
+              className="v-input"
+              value={section}
+              onChange={(event) => {
+                sectionEditedRef.current = true;
+                setSection(event.target.value);
+              }}
+            />
           </label>
           <Button type="button" variant="secondary" onClick={() => refreshBeacons()} disabled={loading !== ''}>
             {loading === 'scan' ? 'Scanning…' : 'Scan classroom beacons'}
