@@ -2597,7 +2597,12 @@ def student_open_sessions(request: Request):
         enabled_scopes.append("HOSTEL")
     if not enabled_scopes:
         return []
-    _, rp_id = backend["expected_webauthn_origin"](request)
+    if request.headers.get("origin", "").strip():
+        _, rp_id = backend["expected_webauthn_origin"](request)
+    else:
+        rp_id = str(request.state.tenant.get("primary_domain") or "").strip().lower()
+        if not rp_id:
+            raise HTTPException(status_code=400, detail="A valid portal domain is required for attendance.")
     student_uid_upper = student["user_id"].upper()
     cache = backend.get("_HOT_READ_CACHE")
     cache_key = (

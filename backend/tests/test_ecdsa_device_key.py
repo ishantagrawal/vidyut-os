@@ -196,6 +196,15 @@ class EcdsaDeviceKeyFlowTests(unittest.TestCase):
         compact = f"{self.beacon_code}{slot:08x}{sig.hex()}"
         return f"{compact[0:8]}-{compact[8:12]}-{compact[12:16]}-{compact[16:20]}-{compact[20:32]}"
 
+    def test_student_open_sessions_accepts_same_origin_get_without_origin_header(self):
+        request = self._make_request("/api/attendance-v2/student/open-sessions")
+        request.state.tenant["primary_domain"] = "portal.example.edu"
+
+        sessions = attendance_v2.student_open_sessions(request)
+
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0]["rp_id"], "portal.example.edu")
+
     def test_ecdsa_spki_b64url_and_utf8_der_signature_enrollment_and_checkin(self):
         private_key = ec.generate_private_key(ec.SECP256R1())
         spki_der = private_key.public_key().public_bytes(
