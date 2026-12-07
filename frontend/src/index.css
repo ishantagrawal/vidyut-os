@@ -358,3 +358,140 @@ button {
     grid-template-columns: 1fr;
   }
 }
+
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) {
+  background: var(--bg-canvas, #F8FAFC);
+  color: var(--text-primary, #0F172A);
+}
+
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress):not(.ptm-login-screen--forgot) {
+  padding-top: max(2.5rem, env(safe-area-inset-top));
+}
+
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-hero {
+  color: var(--text-primary, #0F172A);
+}
+
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-hero::after {
+  background: #10B981;
+  box-shadow:
+    0 0 0 23px rgba(16, 185, 129, 0.12),
+    0 0 0 24px rgba(16, 185, 129, 0.08),
+    0 0 0 60px transparent,
+    0 0 0 61px rgba(16, 185, 129, 0.07),
+    0 0 0 119px transparent,
+    0 0 0 120px rgba(16, 185, 129, 0.05),
+    0 0 0 188px transparent,
+    0 0 0 189px rgba(16, 185, 129, 0.04);
+}
+
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-logo {
+  border: 1px solid var(--border-subtle, #E2E8F0);
+  background: var(--bg-surface, #FFFFFF);
+}
+
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-college strong,
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-hero-copy h1 {
+  color: var(--text-primary, #0F172A);
+}
+
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-college small,
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-hero-copy p {
+  color: var(--text-secondary, #475569);
+}
+
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-kicker {
+  color: var(--accent-primary, #0F172A);
+}
+
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-install-chip {
+  border-color: var(--border-subtle, #E2E8F0);
+  background: var(--bg-surface, #FFFFFF);
+  color: var(--text-primary, #0F172A);
+}
+
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-box,
+.ptm-root .ptm-login-screen--progress .ptm-login-progress-panel {
+  border: 1px solid var(--border-subtle, #E2E8F0);
+  background: var(--bg-surface, #FFFFFF);
+  color: var(--text-primary, #0F172A);
+}
+
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .v-field__control {
+  border-color: var(--border-subtle, #E2E8F0);
+  background: var(--bg-elevated, #F1F5F9);
+}
+
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .v-input,
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .v-field__label {
+  color: var(--text-primary, #0F172A);
+}
+
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .v-field__icon,
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-password-toggle {
+  color: var(--text-secondary, #475569);
+}
+
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-password-toggle:hover {
+  background: var(--bg-elevated, #F1F5F9);
+}
+
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-submit {
+  background: var(--accent-primary, #0F172A);
+  color: var(--accent-primary-ink, #FFFFFF);
+}
+
+.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-submit:hover:not(:disabled) {
+  background: var(--vidyut-primary-hover, #1E293B);
+}
+
+.ptm-root .ptm-login-screen--progress {
+  background: var(--bg-canvas, #F8FAFC);
+  color: var(--text-primary, #0F172A);
+}
+
+.ptm-root .ptm-login-screen--progress .ptm-login-progress-hero {
+  color: var(--text-primary, #0F172A);
+}
+
+.ptm-root .ptm-login-screen--progress .ptm-login-college strong,
+.ptm-root .ptm-login-screen--progress .ptm-login-hero-copy h1 {
+  color: var(--text-primary, #0F172A);
+}
+
+.ptm-root .ptm-login-screen--progress .ptm-login-college small,
+.ptm-root .ptm-login-screen--progress .ptm-login-hero-copy p,
+.ptm-root .ptm-login-screen--progress .ptm-login-progress-title,
+.ptm-root .ptm-login-screen--progress .ptm-login-progress-title small,
+.ptm-root .ptm-login-screen--progress .ptm-login-progress-steps li,
+.ptm-root .ptm-login-screen--progress .ptm-login-footer {
+  color: var(--text-secondary, #94A3B8);
+}
+
+.ptm-root .ptm-login-screen--progress .ptm-login-progress-title strong,
+.ptm-root .ptm-login-screen--progress .ptm-login-progress-steps li.is-complete,
+.ptm-root .ptm-login-screen--progress .ptm-login-progress-steps li.is-active {
+  color: var(--text-primary, #F8FAFC);
+}
+
+.ptm-root .ptm-login-screen--progress .ptm-login-progress-panel .v-progress > span {
+  background: #10B981;
+}
+
+.ptm-root .ptm-login-screen--progress .ptm-login-step-indicator {
+  color: #10B981;
+}
+
+.ptm-root .ptm-login-screen--progress .ptm-login-progress-steps li.is-active .ptm-login-step-indicator {
+  border-color: #10B981;
+  border-left-color: var(--border-subtle, #1E293B);
+}
+
+.ptm-root .ptm-login-screen--progress .ptm-login-skeleton span,
+.ptm-root .ptm-login-screen--progress .ptm-login-skeleton i {
+  background: var(--bg-elevated, #1E293B);
+}
+
+.ptm-root .ptm-login-screen--progress .ptm-login-footer {
+  border-color: var(--border-subtle, #1E293B);
+}

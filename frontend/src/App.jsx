@@ -257,7 +257,7 @@ function AuthenticatedApp() {
   };
 
   useEffect(() => {
-    if (!staffLoginLoading || loginProgress >= 90) return undefined;
+    if (!staffLoginLoading || loginProgress >= 90 || readStoredBootstrapCache()?.user) return undefined;
     const timer = window.setTimeout(() => {
       setLoginProgress((current) => Math.min(current + 10, 90));
     }, 250);
@@ -924,7 +924,7 @@ function AuthenticatedApp() {
           <main className="ptm-login-progress-panel" aria-live="polite">
             <div className="ptm-login-progress-title">
               <span>{loginStage || 'Signing in'}</span>
-              <strong>{loginProgress}<small>%</small></strong>
+              <strong className="tabular-nums">{loginProgress}<small>%</small></strong>
             </div>
             <ProgressBar value={loginProgress} label="Sign-in progress" />
             <ol className="ptm-login-progress-steps">
@@ -948,7 +948,7 @@ function AuthenticatedApp() {
           </main>
         </div>
       ) : (
-        <div className={`ptm-login-screen${forgotPassword ? ' ptm-login-screen--forgot' : ''}`}>
+        <div className={`ptm-login-screen${forgotPassword ? ' ptm-login-screen--forgot' : ' pt-[max(2.5rem,env(safe-area-inset-top))]'}`}>
           <section className="ptm-login-hero">
             {forgotPassword && (
               <button

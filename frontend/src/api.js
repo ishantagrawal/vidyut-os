@@ -50,19 +50,21 @@ export const SECONDARY_WORKER_API_URL = normalizeApiBase(
 export const DIRECT_API_URL = normalizeApiBase(
   import.meta.env.VITE_API_DIRECT_URL || 'https://direct-api.svnitcampus.in/api',
 );
+const CONFIGURED_API_BASE_URL = normalizeApiBase(import.meta.env.VITE_API_BASE_URL || '');
 export const FALLBACK_API_URL = stripTrailingSlashes(DIRECT_API_URL).replace(/\/api$/, '')
   || 'https://vidyut-api-f4fwgqave3epbgan.indiasouthcentral-01.azurewebsites.net';
 export const API_URL = PRIMARY_API_URL;
 
 const ROUTE_TIMEOUT_MS = 5000;
 const FINAL_ROUTE_TIMEOUT_MS = 45000;
-const COLD_START_RECOVERY_TIMEOUT_MS = 45000;
+const ROUTE_REQUEST_BUDGET_MS = 12000;
 const ROUTE_CACHE_STORAGE_KEY = 'vidyut_working_api_route_v1';
 const ROUTE_CACHE_TTL_MS = 10 * 60 * 1000;
 
 const ALLOWED_API_ORIGINS = new Set(
   [
     typeof window !== 'undefined' ? window.location.origin : '',
+    originOf(CONFIGURED_API_BASE_URL),
     originOf(PRIMARY_API_URL),
     originOf(WORKER_API_URL),
     originOf(SECONDARY_WORKER_API_URL),
@@ -142,7 +144,13 @@ export function getApiRoutes() {
     baseUrl: WORKER_API_URL,
   };
   const candidates = [
-    ...(isNative ? [primaryRoute, workerRoute] : [workerRoute, primaryRoute]),
+    ...(CONFIGURED_API_BASE_URL ? [{
+      id: 'configured',
+      label: 'Configured API base URL',
+      baseUrl: CONFIGURED_API_BASE_URL,
+    }] : []),
+    ...(isNative ? [primaryRoute, workerRoute] : []),
+    ...(!isNative ? [workerRoute, primaryRoute] : []),
     {
       id: 'worker-secondary',
       label: 'Secondary Worker (workers.dev)',
@@ -565,19 +573,26 @@ export async function apiFetch(input, init = {}) {
   let winningRoute = null;
   const failedAttempts = [];
   let lastError = null;
+  const routeDeadline = canRoute ? Date.now() + ROUTE_REQUEST_BUDGET_MS : Infinity;
+  let healthWakeAttempted = false;
 
   for (const plan of attemptPlans) {
     if (init.signal?.aborted) {
       throw init.signal.reason || new DOMException('Request aborted.', 'AbortError');
     }
+    const remainingMs = routeDeadline - Date.now();
+    if (remainingMs <= 0) break;
     const targetOrigin = originOf(plan.url) || window.location.origin;
     const attemptHeaders = new Headers(baseHeaders);
     if (credential && ALLOWED_API_ORIGINS.has(targetOrigin) && !attemptHeaders.has('Authorization')) {
       attemptHeaders.set('Authorization', `Bearer ${credential}`);
     }
     const target = typeof input === 'string' ? plan.url : input;
+    const attemptTimeoutMs = canRoute
+      ? Math.min(plan.timeoutMs, remainingMs)
+      : plan.timeoutMs;
     try {
-      response = await performSingleFetch(target, init, attemptHeaders, plan.timeoutMs, plan.route);
+      response = await performSingleFetch(target, init, attemptHeaders, attemptTimeoutMs, plan.route);
       effectiveOrigin = targetOrigin;
       winningRoute = plan.route;
       break;
@@ -596,62 +611,82 @@ export async function apiFetch(input, init = {}) {
         status: error?.status,
         isColdStartRecoverable: Boolean(error?.isColdStartRecoverable),
       });
-    }
-  }
 
-  const isColdStartAttempt = (attempt) => attempt.code === 'TIMEOUT' || attempt.isColdStartRecoverable;
-  const nonSameOriginAttempts = failedAttempts.filter((attempt) => attempt.id !== 'same-origin');
-  const coldStartSource = nonSameOriginAttempts.length > 0 ? nonSameOriginAttempts : failedAttempts;
+      const requestPath = new URL(rawUrl, window.location.origin).pathname;
+      if (
+        canRoute
+        && !healthWakeAttempted
+        && requestPath !== '/api/health'
+        && (error?.code === 'TIMEOUT' || error?.isColdStartRecoverable)
+        && !init.signal?.aborted
+      ) {
+        healthWakeAttempted = true;
+        const healthUrl = buildRouteUrl(`${window.location.origin}/api/health`, plan.route.baseUrl);
+        const healthRemainingMs = routeDeadline - Date.now();
+        if (healthUrl && healthRemainingMs > 0) {
+          const healthRoute = {
+            id: `${plan.route.id}-health`,
+            label: `${plan.route.label} health check`,
+            baseUrl: plan.route.baseUrl,
+          };
+          try {
+            const healthResponse = await performSingleFetch(
+              healthUrl,
+              { method: 'GET', signal: init.signal },
+              attemptHeaders,
+              Math.min(ROUTE_REQUEST_BUDGET_MS, healthRemainingMs),
+              healthRoute,
+            );
+            if (!healthResponse.ok) {
+              const healthError = new Error(`Health check returned HTTP ${healthResponse.status}.`);
+              healthError.code = 'NETWORK_BLOCKED';
+              healthError.routeReason = `Health check returned HTTP ${healthResponse.status}`;
+              throw healthError;
+            }
 
-  if (
-    !response
-    && canRoute
-    && coldStartSource.length > 0
-    && coldStartSource.some(isColdStartAttempt)
-    && (typeof navigator === 'undefined' || navigator.onLine !== false)
-    && !init.signal?.aborted
-  ) {
-    const isNative = Boolean(Capacitor.isNativePlatform?.());
-    const activeRoute = orderedRoutes[0];
-    const rawRecoveryCandidates = [
-      { id: 'direct-cold-start', label: 'Cold-start recovery (Direct Azure)', baseUrl: DIRECT_API_URL },
-      ...(activeRoute ? [{ id: 'active-cold-start', label: `Cold-start recovery (${activeRoute.label})`, baseUrl: activeRoute.baseUrl }] : []),
-      ...(isNative ? [] : [{ id: 'same-origin-cold-start', label: 'Cold-start recovery (same-origin /api)', baseUrl: '/api' }]),
-      { id: 'worker-cold-start', label: 'Cold-start recovery (Cloudflare Worker)', baseUrl: WORKER_API_URL },
-    ];
-    const seenRecoveryBases = new Set();
-    const recoveryPlans = rawRecoveryCandidates.filter((candidate) => {
-      if (!candidate.baseUrl || seenRecoveryBases.has(candidate.baseUrl)) return false;
-      seenRecoveryBases.add(candidate.baseUrl);
-      return true;
-    });
-    for (const route of recoveryPlans) {
-      if (route.baseUrl === '/api' && isNative) continue;
-      const url = buildRouteUrl(rawUrl, route.baseUrl);
-      if (!url) continue;
-      const targetOrigin = originOf(url) || window.location.origin;
-      const attemptHeaders = new Headers(baseHeaders);
-      if (credential && ALLOWED_API_ORIGINS.has(targetOrigin) && !attemptHeaders.has('Authorization')) {
-        attemptHeaders.set('Authorization', `Bearer ${credential}`);
-      }
-      try {
-        response = await performSingleFetch(url, init, attemptHeaders, COLD_START_RECOVERY_TIMEOUT_MS, route);
-        effectiveOrigin = targetOrigin;
-        winningRoute = route;
-        break;
-      } catch (error) {
-        if (error?.name === 'AbortError' && init.signal?.aborted) throw error;
-        lastError = error;
-        failedAttempts.push({
-          id: route.id,
-          label: route.label,
-          baseUrl: route.baseUrl,
-          url,
-          reason: error?.routeReason || error?.message || 'Request failed',
-          code: error?.code || 'NETWORK_BLOCKED',
-          status: error?.status,
-          isColdStartRecoverable: Boolean(error?.isColdStartRecoverable),
-        });
+            const retryRemainingMs = routeDeadline - Date.now();
+            if (retryRemainingMs > 0) {
+              try {
+                response = await performSingleFetch(
+                  target,
+                  init,
+                  attemptHeaders,
+                  Math.min(plan.timeoutMs, retryRemainingMs),
+                  { ...plan.route, id: `${plan.route.id}-retry`, label: `${plan.route.label} retry` },
+                );
+                effectiveOrigin = targetOrigin;
+                winningRoute = plan.route;
+                break;
+              } catch (retryError) {
+                if (retryError?.name === 'AbortError' && init.signal?.aborted) throw retryError;
+                lastError = retryError;
+                failedAttempts.push({
+                  id: `${plan.route.id}-retry`,
+                  label: `${plan.route.label} retry`,
+                  baseUrl: plan.route.baseUrl,
+                  url: plan.url,
+                  reason: retryError?.routeReason || retryError?.message || 'Request failed',
+                  code: retryError?.code || 'NETWORK_BLOCKED',
+                  status: retryError?.status,
+                  isColdStartRecoverable: Boolean(retryError?.isColdStartRecoverable),
+                });
+              }
+            }
+          } catch (healthError) {
+            if (healthError?.name === 'AbortError' && init.signal?.aborted) throw healthError;
+            lastError = healthError;
+            failedAttempts.push({
+              id: healthRoute.id,
+              label: healthRoute.label,
+              baseUrl: healthRoute.baseUrl,
+              url: healthUrl,
+              reason: healthError?.routeReason || healthError?.message || 'Health check failed',
+              code: healthError?.code || 'NETWORK_BLOCKED',
+              status: healthError?.status,
+              isColdStartRecoverable: Boolean(healthError?.isColdStartRecoverable),
+            });
+          }
+        }
       }
     }
   }
