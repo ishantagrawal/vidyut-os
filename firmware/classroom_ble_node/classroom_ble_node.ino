@@ -22,7 +22,7 @@ extern "C" {
 #define BEACON_COMPANY_ID 0xFFFF
 #endif
 
-#ifdef CONFIG_IDF_TARGET_ESP32C3
+#if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32S3)
 static const uint8_t DEFAULT_RTC_SDA_PIN = SDA;
 static const uint8_t DEFAULT_RTC_SCL_PIN = SCL;
 #else

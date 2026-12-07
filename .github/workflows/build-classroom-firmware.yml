@@ -25,6 +25,8 @@ jobs:
             expected_bootloader_offset: "0x1000"
           - env: esp32c3
             expected_bootloader_offset: "0x0"
+          - env: esp32s3
+            expected_bootloader_offset: "0x0"
     steps:
       - name: Check out source
         uses: actions/checkout@v4

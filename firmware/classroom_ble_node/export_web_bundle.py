@@ -69,7 +69,7 @@ def _bootloader_offset(env) -> str:
     board_config = env.BoardConfig()
     mcu = str(board_config.get("build.mcu", "")).lower()
     pio_env = str(env.subst("$PIOENV")).lower()
-    if mcu == "esp32c3" or "esp32c3" in pio_env:
+    if mcu in {"esp32c3", "esp32s3"} or "esp32c3" in pio_env or "esp32s3" in pio_env:
         return "0x0"
     return "0x1000"
 

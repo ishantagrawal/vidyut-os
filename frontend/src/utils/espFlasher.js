@@ -6,6 +6,21 @@ const FLASH_LAYOUT = [
 ];
 
 const SERIAL_BAUD_RATE = 115200;
+const imageAddresses = new WeakMap();
+
+function parseManifestAddresses(manifest) {
+  const parsed = {};
+  for (const { key } of FLASH_LAYOUT) {
+    const rawAddress = manifest?.files?.[`${key}.bin`]?.address;
+    if (typeof rawAddress === 'number' && Number.isFinite(rawAddress)) {
+      parsed[key] = rawAddress;
+    } else if (typeof rawAddress === 'string' && rawAddress.trim()) {
+      const value = Number.parseInt(rawAddress.trim(), 0);
+      if (Number.isFinite(value)) parsed[key] = value;
+    }
+  }
+  return parsed;
+}
 
 async function validateImage(filename, data, manifest) {
   const metadata = manifest?.files?.[filename];
@@ -35,6 +50,9 @@ function delay(milliseconds) {
 async function openSerialPort(port) {
   await port.open({ baudRate: SERIAL_BAUD_RATE });
   try {
+    // Clear any latched ESP32-S3 USB-Serial/JTAG download flag and release EN/GPIO0.
+    await port.setSignals({ dataTerminalReady: false, requestToSend: true });
+    await delay(100);
     await port.setSignals({ dataTerminalReady: false, requestToSend: false });
   } catch {
     // Some USB-CDC or virtual serial drivers do not support modem control signals.
@@ -44,6 +62,7 @@ async function openSerialPort(port) {
 async function sendSerialJson(port, command, {
   retryIntervalMs = 0,
   timeoutMs = 10000,
+  downloadTimeoutMs = 12000,
   onLog = () => {},
 } = {}) {
   if (!port.readable || !port.writable) throw new Error('The USB serial port is not open.');
@@ -58,6 +77,7 @@ async function sendSerialJson(port, command, {
   let retryTimer;
   let settled = false;
   let writing = false;
+  let downloadModeDetected = false;
   let response;
   let requestError;
 
@@ -98,6 +118,10 @@ async function sendSerialJson(port, command, {
             recordRawLine(line);
             const trimmed = line.trim();
             if (!trimmed) continue;
+            if (!downloadModeDetected && trimmed.toLowerCase().includes('waiting for download')) {
+              downloadModeDetected = true;
+              onLog('ESP32-S3 is still in bootloader mode — press the RST button once on the board...');
+            }
             let parsed;
             try {
               parsed = JSON.parse(trimmed);
@@ -115,18 +139,29 @@ async function sendSerialJson(port, command, {
         }
       })(),
       new Promise((_, reject) => {
-        timer = window.setTimeout(() => {
-          if (pending.trim()) recordRawLine(pending);
-          if (rawLines.length) {
-            onLog('ESP32 serial output before timeout:');
-            for (const rawLine of rawLines) {
-              onLog(rawLine);
+        const startedAt = Date.now();
+        const scheduleTimeout = (waitMs) => {
+          timer = window.setTimeout(() => {
+            if (downloadModeDetected) {
+              const elapsed = Date.now() - startedAt;
+              if (elapsed < downloadTimeoutMs) {
+                scheduleTimeout(downloadTimeoutMs - elapsed);
+                return;
+              }
             }
-          } else {
-            onLog('No serial output was received from the ESP32 before timeout.');
-          }
-          reject(new Error('Timed out waiting for an ESP32 serial response.'));
-        }, timeoutMs);
+            if (pending.trim()) recordRawLine(pending);
+            if (rawLines.length) {
+              onLog('ESP32 serial output before timeout:');
+              for (const rawLine of rawLines) {
+                onLog(rawLine);
+              }
+            } else {
+              onLog('No serial output was received from the ESP32 before timeout.');
+            }
+            reject(new Error('Timed out waiting for an ESP32 serial response.'));
+          }, waitMs);
+        };
+        scheduleTimeout(timeoutMs);
       }),
     ]);
   } catch (error) {
@@ -153,8 +188,11 @@ export async function quickManageEsp32(command) {
   const port = await navigator.serial.requestPort();
   try {
     await openSerialPort(port);
-    await delay(1000);
-    return await sendSerialJson(port, command);
+    await delay(1500);
+    return await sendSerialJson(port, command, {
+      retryIntervalMs: 600,
+      timeoutMs: 6000,
+    });
   } finally {
     if (port.readable || port.writable) await port.close();
   }
@@ -167,12 +205,17 @@ export async function flashAndConfigureEsp32({
   onLog = () => {},
 }) {
   assertSerialSupport();
+  const manifestAddresses = imageAddresses.get(images);
   const files = FLASH_LAYOUT.map(({ key, address }) => {
     const data = images?.[key];
     if (!(data instanceof Uint8Array) || data.length === 0) {
       throw new Error(`Missing or invalid firmware image: ${key}.bin`);
     }
-    return { key, address, data };
+    return {
+      key,
+      address: Number.isFinite(manifestAddresses?.[key]) ? manifestAddresses[key] : address,
+      data,
+    };
   });
   const totalBytes = files.reduce((total, file) => total + file.data.length, 0);
   const port = await navigator.serial.requestPort();
@@ -259,7 +302,9 @@ export async function fetchFirmwareImages(firmware) {
     await validateImage(image.filename, data, firmware);
     return [key, data];
   }));
-  return Object.fromEntries(entries);
+  const imagesObject = Object.fromEntries(entries);
+  imageAddresses.set(imagesObject, parseManifestAddresses(firmware));
+  return imagesObject;
 }
 
 export function firmwareImagesFromFiles(files) {
@@ -281,6 +326,8 @@ export function firmwareImagesFromFiles(files) {
       await validateImage(filename, data, manifest);
       return [key, data];
     }));
-    return Object.fromEntries(imageEntries);
+    const imagesObject = Object.fromEntries(imageEntries);
+    imageAddresses.set(imagesObject, parseManifestAddresses(manifest));
+    return imagesObject;
   });
 }
