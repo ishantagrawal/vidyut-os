@@ -127,11 +127,17 @@ export function TabBar({ items, active, onChange, className = '' }) {
         <button
           key={item.id}
           type="button"
-          className={`v-tab${active === item.id ? ' is-active' : ''}`}
+          className={`v-tab relative${active === item.id ? ' is-active' : ''}`}
           aria-label={item.label}
           aria-current={active === item.id ? 'page' : undefined}
           onClick={() => onChange(item.id)}
         >
+          {item.dot && (
+            <span
+              className="absolute top-1.5 right-[26%] h-1.5 w-1.5 rounded-full bg-emerald-500"
+              aria-hidden="true"
+            />
+          )}
           {item.icon && <Icon name={item.icon} size={22} />}
           <span>{item.label}</span>
         </button>

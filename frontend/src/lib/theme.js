@@ -40,7 +40,7 @@ export function applyThemePreference(preference, { persist = true } = {}) {
     root.style.colorScheme = resolved;
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {
-      meta.setAttribute('content', resolved === 'dark' ? '#0B1220' : '#FFFFFF');
+      meta.setAttribute('content', resolved === 'dark' ? '#090D16' : '#F8FAFC');
     }
     window.dispatchEvent(new CustomEvent('vidyut-theme-change', {
       detail: { preference: normalized, resolved },

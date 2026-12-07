@@ -14,7 +14,7 @@ const buttonVariants = cva(
   {
     variants: {
       variant: {
-        primary: 'bg-[var(--accent-primary)] text-white hover:opacity-95',
+        primary: 'bg-[var(--accent-primary)] text-[var(--accent-primary-ink)] hover:opacity-95',
         secondary: 'border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--accent-soft)]',
         outline: 'border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]',
         ghost: 'bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]',
@@ -267,7 +267,7 @@ export function ThemeSwitcher({ compact = false, className = '' }) {
             className={cn(
               'inline-flex min-h-9 items-center justify-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold transition',
               active
-                ? 'bg-[var(--accent-primary)] text-white shadow-sm'
+                ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-ink)] shadow-sm'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
             )}
           >

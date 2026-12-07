@@ -8,7 +8,7 @@
     <meta name="application-name" content="Vidyut OS" />
     <meta name="apple-mobile-web-app-title" content="Vidyut OS" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="theme-color" content="#FFFFFF" />
+    <meta name="theme-color" content="#F8FAFC" />
 
     <!-- Prevent dark-mode flash before first paint -->
     <script>
@@ -30,17 +30,17 @@
           root.style.colorScheme = resolved;
           var meta = document.querySelector('meta[name="theme-color"]');
           if (meta) {
-            meta.setAttribute('content', resolved === 'dark' ? '#0B1220' : '#FFFFFF');
+            meta.setAttribute('content', resolved === 'dark' ? '#090D16' : '#F8FAFC');
           }
         } catch (e) {}
       })();
     </script>
 
-    <!-- Google Fonts: Plus Jakarta Sans & Inter -->
+    <!-- Google Fonts: Plus Jakarta Sans, Inter & JetBrains Mono -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
       rel="stylesheet"
     />
 

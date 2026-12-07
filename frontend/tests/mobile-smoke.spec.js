@@ -284,7 +284,7 @@ test('A staff-reset device lock reopens the same active enrollment prompt', asyn
 test('Student calendar, out-pass, complaint, and profile request flows work on mobile', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
   await signIn(page);
-  await page.getByRole('button', { name: 'Calendar', exact: true }).click();
+  await page.getByRole('button', { name: 'Event calendar' }).click();
   await expect(page.getByRole('heading', { name: 'Event Calendar' })).toBeVisible();
   await page.getByRole('button', { name: new RegExp(new Date().toISOString().slice(0, 10)) }).click();
   for (const width of [360, 375, 390, 430]) {
@@ -304,15 +304,15 @@ test('Student calendar, out-pass, complaint, and profile request flows work on m
   await page.getByRole('button', { name: 'Submit leave request' }).click();
   await expect(page.getByText('Digital leave pass sent to your Warden for approval.')).toBeVisible();
 
-  await page.getByRole('button', { name: 'Requests', exact: true }).click();
-  await page.getByRole('button', { name: /New/ }).click();
+  await page.getByRole('button', { name: 'Complaints', exact: true }).click();
   await page.getByLabel('Select Maintenance Department').selectOption('HOSTEL');
   await page.getByLabel('Short Issue Title').fill('Leaking tap');
   await page.getByLabel('Detailed Description').fill('Tap is leaking');
   await page.getByRole('button', { name: 'Submit Grievance' }).click();
   await expect(page.getByText('Grievance submitted successfully.')).toBeVisible();
 
-  await page.getByRole('button', { name: 'Profile', exact: true }).click();
+  await page.getByRole('button', { name: 'Campus', exact: true }).click();
+  await page.getByRole('button', { name: 'Profile & Security' }).click();
   await page.getByLabel('Mobile number').fill('9876543212');
   await page.getByRole('button', { name: 'Send request to warden' }).click();
   await expect(page.getByText('Profile change request sent to your warden.')).toBeVisible();
@@ -1552,6 +1552,56 @@ test('Light and Dark theme switcher persists cleanly with zero console errors or
   await page.getByRole('button', { name: 'Switch to dark theme' }).click();
   await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme)).toBe('dark');
   await expectNoHorizontalOverflow(page);
+
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
+
+test('5-screen Student Portal renders cleanly at 390x844 in Light and Dark themes with drawers', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const consoleErrors = [];
+  const pageErrors = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  await signIn(page);
+
+  for (const themeLabel of ['Switch to dark theme', 'Switch to light theme']) {
+    await page.getByRole('button', { name: 'Home', exact: true }).click();
+    await page.getByRole('button', { name: themeLabel }).first().click();
+
+    // Screen 1: Home + Notifications Drawer
+    await expectNoHorizontalOverflow(page);
+    await page.getByRole('button', { name: 'Open notices' }).click();
+    await expect(page.getByText('Notifications & Campus Alerts')).toBeVisible();
+    await page.getByRole('button', { name: 'Done' }).click();
+
+    // Screen 2: Attendance (BLE)
+    await page.getByRole('button', { name: 'Attendance', exact: true }).click();
+    await expectNoHorizontalOverflow(page);
+
+    // Screen 3: Passes (Segmented toggle)
+    await page.getByRole('button', { name: 'Passes', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Digital Gate Leave Pass' })).toBeVisible();
+    await page.getByRole('button', { name: 'Hostel Leave' }).click();
+    await expectNoHorizontalOverflow(page);
+
+    // Screen 4: Complaints
+    await page.getByRole('button', { name: 'Complaints', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Hostel Complaints' })).toBeVisible();
+    await expectNoHorizontalOverflow(page);
+
+    // Screen 5: Campus (Clubs & Events + Profile & Security Certificate Drawer)
+    await page.getByRole('button', { name: 'Campus', exact: true }).click();
+    await expectNoHorizontalOverflow(page);
+    await page.getByRole('button', { name: 'Profile & Security' }).click();
+    await page.getByRole('button', { name: 'View Device Attestation Certificate' }).click();
+    await expect(page.getByRole('heading', { name: 'Device Attestation Certificate' })).toBeVisible();
+    await page.getByRole('button', { name: 'Done' }).click();
+    await expectNoHorizontalOverflow(page);
+  }
 
   expect(consoleErrors).toEqual([]);
   expect(pageErrors).toEqual([]);

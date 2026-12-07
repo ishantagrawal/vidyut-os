@@ -1,10 +1,15 @@
 @import "tailwindcss";
 @custom-variant dark (&:where([data-theme="dark"], .dark, [data-theme="dark"] *, .dark *));
 
+@theme inline {
+  --font-sans: 'Inter', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 :root {
   font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  color: var(--text-primary, #111827);
-  background: var(--bg-canvas, #f5f7fa);
+  color: var(--text-primary, #0F172A);
+  background: var(--bg-canvas, #F8FAFC);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
@@ -175,9 +180,9 @@ button {
 
 .leave-pass-guard-card {
   overflow: hidden;
-  border: 2px solid #16A34A;
-  border-radius: 14px;
-  background: #FFFFFF;
+  border: 1.5px solid rgba(16, 185, 129, 0.45);
+  border-radius: 16px;
+  background: var(--bg-surface, #FFFFFF);
 }
 
 .leave-pass-approval-banner {
@@ -187,7 +192,7 @@ button {
   padding: 14px;
   background: #047857;
   color: #FFFFFF;
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 800;
 }
 
@@ -199,9 +204,9 @@ button {
 }
 
 .leave-pass-live-dot {
-  width: 12px;
-  height: 12px;
-  flex: 0 0 12px;
+  width: 10px;
+  height: 10px;
+  flex: 0 0 10px;
   border-radius: 50%;
   background: #86EFAC;
   box-shadow: 0 0 0 0 rgba(134, 239, 172, 0.8);
@@ -215,23 +220,27 @@ button {
 }
 
 .leave-pass-type {
-  color: #065F46;
-  font-size: 13px;
+  color: var(--status-success, #059669);
+  font-size: 12px;
   letter-spacing: 0.08em;
 }
 
 .leave-pass-student-name {
-  color: #111827;
-  font-size: clamp(22px, 5vw, 30px);
+  color: var(--text-primary, #0F172A);
+  font-size: clamp(20px, 5vw, 26px);
   font-weight: 800;
   line-height: 1.15;
   overflow-wrap: anywhere;
 }
 
 .leave-pass-detail {
-  color: #1F2937;
-  font-size: 16px;
+  color: var(--text-secondary, #475569);
+  font-size: 14px;
   overflow-wrap: anywhere;
+}
+
+.leave-pass-detail strong {
+  color: var(--text-primary, #0F172A);
 }
 
 .leave-pass-validity {
@@ -246,12 +255,13 @@ button {
   gap: 4px;
   min-width: 0;
   padding: 12px;
-  border-radius: 10px;
-  background: #F0FDF4;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle, #E2E8F0);
+  background: var(--bg-canvas, #F8FAFC);
 }
 
 .leave-pass-validity span {
-  color: #166534;
+  color: var(--status-success, #059669);
   font-size: 11px;
   font-weight: 800;
   letter-spacing: 0.06em;
@@ -259,7 +269,51 @@ button {
 
 .leave-pass-validity strong {
   overflow-wrap: anywhere;
-  color: #111827;
+  color: var(--text-primary, #0F172A);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@keyframes radarPing {
+  0% { transform: scale(0.75); opacity: 0.7; }
+  80% { transform: scale(1.95); opacity: 0; }
+  100% { transform: scale(1.95); opacity: 0; }
+}
+.radar-ring-1 { animation: radarPing 2.4s cubic-bezier(0.16, 1, 0.3, 1) infinite; }
+.radar-ring-2 { animation: radarPing 2.4s cubic-bezier(0.16, 1, 0.3, 1) 0.8s infinite; }
+.radar-ring-3 { animation: radarPing 2.4s cubic-bezier(0.16, 1, 0.3, 1) 1.6s infinite; }
+
+@keyframes qrHoloSweep {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(220%); }
+}
+.qr-holo-bar {
+  animation: qrHoloSweep 2.2s linear infinite;
+}
+
+@keyframes drawCheck {
+  to { stroke-dashoffset: 0; }
+}
+.check-path {
+  stroke-dasharray: 48;
+  stroke-dashoffset: 48;
+  animation: drawCheck 0.45s cubic-bezier(0.65, 0, 0.45, 1) 0.1s forwards;
+}
+
+@keyframes shimmerMove {
+  0% { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+.skeleton-shimmer {
+  background: linear-gradient(90deg, rgba(148, 163, 184, 0.12) 25%, rgba(148, 163, 184, 0.24) 50%, rgba(148, 163, 184, 0.12) 75%);
+  background-size: 200% 100%;
+  animation: shimmerMove 1.15s ease-in-out infinite;
 }
 
 .leave-pass-return-action,
