@@ -913,12 +913,12 @@ function AuthenticatedApp() {
               </span>
               <span className="ptm-login-college">
                 <strong>{tenant?.college_name || 'College Portal'}</strong>
-                <small>Powered by Vidyut OS</small>
+                <small className="ptm-login-progress-powered-by">Powered by Vidyut OS</small>
               </span>
             </div>
             <div className="ptm-login-hero-copy">
-              <h1>Hi, {loginDisplayName || staffUsername || 'there'}.<br />One moment.</h1>
-              <p>Setting things up for you.</p>
+              <h1 className="ptm-login-progress-heading">Hi, {loginDisplayName || staffUsername || 'there'}.<br />One moment.</h1>
+              <p className="ptm-login-progress-description">Setting things up for you.</p>
             </div>
           </section>
           <main className="ptm-login-progress-panel" aria-live="polite">
@@ -948,7 +948,7 @@ function AuthenticatedApp() {
           </main>
         </div>
       ) : (
-        <div className={`ptm-login-screen${forgotPassword ? ' ptm-login-screen--forgot' : ' pt-[max(2.5rem,env(safe-area-inset-top))]'}`}>
+        <div className={`ptm-login-screen${forgotPassword ? ' ptm-login-screen--forgot' : ' pt-[max(1.25rem,env(safe-area-inset-top))]'}`}>
           <section className="ptm-login-hero">
             {forgotPassword && (
               <button

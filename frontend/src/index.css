@@ -495,3 +495,30 @@ button {
 .ptm-root .ptm-login-screen--progress .ptm-login-footer {
   border-color: var(--border-subtle, #1E293B);
 }
+
+.ptm-root .ptm-login-screen--progress .ptm-login-progress-hero {
+  background: #0B1220;
+  color: #FFFFFF;
+}
+
+.ptm-root .ptm-login-screen--progress .ptm-login-progress-hero .ptm-login-college strong,
+.ptm-root .ptm-login-screen--progress .ptm-login-progress-heading {
+  color: #FFFFFF !important;
+}
+
+.ptm-root .ptm-login-screen--progress .ptm-login-progress-powered-by,
+.ptm-root .ptm-login-screen--progress .ptm-login-progress-description {
+  color: #CBD5E1 !important;
+}
+
+@media (max-width: 640px) {
+  .ptm-root .ptm-login-screen {
+    justify-content: flex-start !important;
+    overflow-y: auto;
+    padding-top: max(1.25rem, env(safe-area-inset-top)) !important;
+  }
+
+  .ptm-root .ptm-login-screen .ptm-login-hero {
+    margin-top: 0 !important;
+  }
+}

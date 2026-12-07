@@ -56,8 +56,9 @@ export const FALLBACK_API_URL = stripTrailingSlashes(DIRECT_API_URL).replace(/\/
 export const API_URL = PRIMARY_API_URL;
 
 const ROUTE_TIMEOUT_MS = 5000;
+const SAME_ORIGIN_TIMEOUT_MS = 16000;
 const FINAL_ROUTE_TIMEOUT_MS = 45000;
-const ROUTE_REQUEST_BUDGET_MS = 12000;
+const ROUTE_REQUEST_BUDGET_MS = 16000;
 const ROUTE_CACHE_STORAGE_KEY = 'vidyut_working_api_route_v1';
 const ROUTE_CACHE_TTL_MS = 10 * 60 * 1000;
 
@@ -560,7 +561,7 @@ export async function apiFetch(input, init = {}) {
     ? orderedRoutes.map((route) => ({
       route,
       url: buildRouteUrl(rawUrl, route.baseUrl),
-      timeoutMs: ROUTE_TIMEOUT_MS,
+      timeoutMs: route.id === 'same-origin' ? SAME_ORIGIN_TIMEOUT_MS : ROUTE_TIMEOUT_MS,
     }))
     : [{
       route: { id: 'direct-url', label: originOf(rawUrl) || 'Direct', baseUrl: originOf(rawUrl) },
@@ -615,6 +616,7 @@ export async function apiFetch(input, init = {}) {
       const requestPath = new URL(rawUrl, window.location.origin).pathname;
       if (
         canRoute
+        && plan.route.id !== 'same-origin'
         && !healthWakeAttempted
         && requestPath !== '/api/health'
         && (error?.code === 'TIMEOUT' || error?.isColdStartRecoverable)
