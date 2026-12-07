@@ -8,8 +8,6 @@ on:
   push:
     branches:
       - 'main'
-    paths:
-      - 'backend/**'
   workflow_dispatch:
 
 jobs:
@@ -20,6 +18,18 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: 'frontend/package-lock.json'
+
+      - name: Install and build frontend bundle
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend run build
 
       - name: Set up Python version
         uses: actions/setup-python@v5
@@ -37,8 +47,10 @@ jobs:
       # By default, when you enable GitHub CI/CD integration through the Azure portal, the platform automatically sets the SCM_DO_BUILD_DURING_DEPLOYMENT application setting to true. This triggers the use of Oryx, a build engine that handles application compilation and dependency installation (e.g., pip install) directly on the platform during deployment. Hence, we exclude the antenv virtual environment directory from the deployment artifact to reduce the payload size. 
       - name: Package backend and Linux dependencies for Azure
         run: |
-          mkdir -p package/.python_packages/lib/site-packages package/models package/frontend/public/models
+          mkdir -p package/.python_packages/lib/site-packages package/models package/frontend/public/models package/frontend/dist
           tar -C backend --exclude='.env' --exclude='.venv' --exclude='venv' --exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' --exclude='tests' -cf - . | tar -C package -xf -
+          cp -r frontend/dist/. package/frontend/dist/
+          test -f package/frontend/dist/index.html
           cp backend/models/mobilefacenet.onnx package/models/mobilefacenet.onnx
           cp backend/models/mobilefacenet.onnx package/frontend/public/models/mobilefacenet.onnx
           test -f package/models/mobilefacenet.onnx

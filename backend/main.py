@@ -53,7 +53,8 @@ from webauthn.helpers.structs import (
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes, serialization
@@ -11024,3 +11025,61 @@ def get_student_classroom_attendance(request: Request):
         }
     finally:
         conn.close()
+
+
+def _resolve_frontend_dist_dir() -> Optional[Path]:
+    here = Path(__file__).resolve().parent
+    for candidate in (
+        here / "frontend" / "dist",
+        here.parent / "frontend" / "dist",
+        Path("/home/site/wwwroot/frontend/dist"),
+    ):
+        if (candidate / "index.html").is_file():
+            return candidate.resolve()
+    return None
+
+
+_FRONTEND_DIST_DIR = _resolve_frontend_dist_dir()
+_NO_CACHE_HEADERS = {
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+
+
+if _FRONTEND_DIST_DIR and (_FRONTEND_DIST_DIR / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=str(_FRONTEND_DIST_DIR / "assets")), name="frontend-assets")
+
+
+def _serve_dist_file_or_index(rel_path: str = "") -> FileResponse:
+    if not _FRONTEND_DIST_DIR:
+        raise HTTPException(status_code=404, detail="Frontend bundle not available.")
+    cleaned = rel_path.lstrip("/")
+    if cleaned:
+        target = (_FRONTEND_DIST_DIR / cleaned).resolve()
+        if str(target).startswith(str(_FRONTEND_DIST_DIR) + os.sep) and target.is_file():
+            is_hashed_asset = cleaned.startswith("assets/")
+            headers = (
+                {"Cache-Control": "public, max-age=31536000, immutable"}
+                if is_hashed_asset
+                else _NO_CACHE_HEADERS
+            )
+            return FileResponse(path=str(target), headers=headers)
+    return FileResponse(path=str(_FRONTEND_DIST_DIR / "index.html"), headers=_NO_CACHE_HEADERS)
+
+
+@app.get("/index.html", include_in_schema=False)
+@app.get("/app", include_in_schema=False)
+@app.get("/app/{full_path:path}", include_in_schema=False)
+def serve_frontend_spa(full_path: str = ""):
+    return _serve_dist_file_or_index(full_path)
+
+
+@app.get("/sw.js", include_in_schema=False)
+def serve_frontend_service_worker():
+    return _serve_dist_file_or_index("sw.js")
+
+
+@app.get("/manifest.json", include_in_schema=False)
+def serve_frontend_manifest():
+    return _serve_dist_file_or_index("manifest.json")

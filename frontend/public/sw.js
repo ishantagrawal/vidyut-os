@@ -1,4 +1,4 @@
-const CACHE_NAME = 'vidyut-shell-v1';
+const CACHE_NAME = 'vidyut-shell-v2';
 const SHELL_URLS = [
   '/',
   '/app',
@@ -50,22 +50,17 @@ self.addEventListener('fetch', (event) => {
   if (request.mode === 'navigate') {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {
-        const cachedShell = (await cache.match('/index.html')) || (await cache.match('/'));
-        const networkRefresh = fetch('/index.html', { cache: 'no-cache' })
-          .then((response) => {
-            if (response && response.ok) {
-              cache.put('/index.html', response.clone()).catch(() => {});
-            }
-            return response;
-          })
-          .catch(() => null);
-
-        if (cachedShell) {
-          event.waitUntil(networkRefresh);
-          return cachedShell;
+        try {
+          const liveResponse = await fetch('/index.html', { cache: 'no-cache' });
+          if (liveResponse && liveResponse.ok) {
+            cache.put('/index.html', liveResponse.clone()).catch(() => {});
+            return liveResponse;
+          }
+        } catch {
+          // Network unreachable — fall back to cached app shell below.
         }
-        const liveResponse = await networkRefresh;
-        if (liveResponse) return liveResponse;
+        const cachedShell = (await cache.match('/index.html')) || (await cache.match('/'));
+        if (cachedShell) return cachedShell;
         return new Response('Offline — Vidyut OS shell not cached yet.', {
           status: 503,
           headers: { 'Content-Type': 'text/plain' },
