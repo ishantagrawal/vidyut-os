@@ -758,6 +758,11 @@ def _exec_v2_non_critical(conn, backend, query, description=""):
                     conn.rollback()
                     db_exec(conn, "SET lock_timeout = '3s'")
                     db_exec(conn, "SET statement_timeout = '10s'")
+                    db_exec(
+                        conn,
+                        "SELECT set_config('app.college_id', ?, true)",
+                        (backend["ACTIVE_COLLEGE_ID"].get(),),
+                    )
                 except Exception:
                     pass
             return False
@@ -773,64 +778,230 @@ def _exec_v2_non_critical(conn, backend, query, description=""):
         return False
 
 
+def _v2_row_value(row, key, index=0):
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return row[index]
+
+
+def _v2_pg_schema_snapshot(conn, backend):
+    db_exec = backend["db_exec"]
+    tables = {
+        str(_v2_row_value(row, "table_name", 0) or "").strip()
+        for row in db_exec(
+            conn,
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = current_schema() AND table_name LIKE 'attendance_v2_%'",
+        ).fetchall()
+    }
+    if not tables:
+        return {
+            "tables": set(),
+            "columns": {},
+            "indexes": set(),
+            "rls": {},
+            "triggers": set(),
+            "policies": set(),
+        }
+    columns = {}
+    for row in db_exec(
+        conn,
+        "SELECT table_name, column_name FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND table_name LIKE 'attendance_v2_%'",
+    ).fetchall():
+        table_name = str(_v2_row_value(row, "table_name", 0) or "").strip()
+        column_name = str(_v2_row_value(row, "column_name", 1) or "").strip()
+        if table_name and column_name:
+            columns.setdefault(table_name, set()).add(column_name)
+    indexes = {
+        str(_v2_row_value(row, "indexname", 0) or "").strip()
+        for row in db_exec(
+            conn,
+            "SELECT indexname FROM pg_indexes "
+            "WHERE schemaname = current_schema() AND tablename LIKE 'attendance_v2_%'",
+        ).fetchall()
+    }
+    rls = {}
+    for row in db_exec(
+        conn,
+        """
+        SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p')
+          AND c.relname LIKE 'attendance_v2_%'
+        """,
+    ).fetchall():
+        table_name = str(_v2_row_value(row, "relname", 0) or "").strip()
+        if table_name:
+            rls[table_name] = (
+                bool(_v2_row_value(row, "relrowsecurity", 1)),
+                bool(_v2_row_value(row, "relforcerowsecurity", 2)),
+            )
+    triggers = {
+        (
+            str(_v2_row_value(row, "table_name", 0) or "").strip(),
+            str(_v2_row_value(row, "trigger_name", 1) or "").strip(),
+        )
+        for row in db_exec(
+            conn,
+            """
+            SELECT c.relname AS table_name, t.tgname AS trigger_name
+            FROM pg_trigger t
+            JOIN pg_class c ON c.oid = t.tgrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = current_schema() AND NOT t.tgisinternal
+              AND c.relname LIKE 'attendance_v2_%'
+            """,
+        ).fetchall()
+    }
+    policies = {
+        (
+            str(_v2_row_value(row, "tablename", 0) or "").strip(),
+            str(_v2_row_value(row, "policyname", 1) or "").strip(),
+        )
+        for row in db_exec(
+            conn,
+            "SELECT tablename, policyname FROM pg_policies "
+            "WHERE schemaname = current_schema() AND tablename LIKE 'attendance_v2_%'",
+        ).fetchall()
+    }
+    return {
+        "tables": tables,
+        "columns": columns,
+        "indexes": indexes,
+        "rls": rls,
+        "triggers": triggers,
+        "policies": policies,
+    }
+
+
 def _sync_v2_rls(conn, backend):
     db_exec = backend["db_exec"]
-    if backend["USE_POSTGRES"]:
+    use_postgres = bool(backend["USE_POSTGRES"])
+    if use_postgres:
         db_exec(conn, "SET lock_timeout = '3s'")
         db_exec(conn, "SET statement_timeout = '10s'")
+    pg_snapshot = _v2_pg_schema_snapshot(conn, backend) if use_postgres else {}
+    pg_tables = pg_snapshot.get("tables", set())
+    pg_columns = pg_snapshot.get("columns", {})
+    pg_indexes = pg_snapshot.get("indexes", set())
+    pg_rls = pg_snapshot.get("rls", {})
+    pg_triggers = pg_snapshot.get("triggers", set())
+    pg_policies = pg_snapshot.get("policies", set())
+    has_pg_snapshot = bool(use_postgres and pg_tables)
+    ddl_changed = False
+
+    def ensure_col(table_name, column_name, definition):
+        nonlocal ddl_changed
+        if has_pg_snapshot and table_name in pg_columns:
+            if column_name in pg_columns[table_name]:
+                return
+            if _exec_v2_non_critical(
+                conn,
+                backend,
+                f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}",
+                f"{table_name}.{column_name}",
+            ):
+                pg_columns[table_name].add(column_name)
+                ddl_changed = True
+            return
+        _ensure_column(conn, backend, table_name, column_name, definition)
+
     for table_name, statement in TABLES.items():
-        db_exec(conn, statement)
+        if not has_pg_snapshot or table_name not in pg_tables:
+            db_exec(conn, statement)
+            if has_pg_snapshot:
+                ddl_changed = True
         if table_name == "attendance_v2_beacons":
-            _ensure_column(conn, backend, table_name, "beacon_code", "TEXT NOT NULL DEFAULT ''")
-            _ensure_column(conn, backend, table_name, "signing_secret_enc", "TEXT NOT NULL DEFAULT ''")
-            _ensure_column(conn, backend, table_name, "room_secret_enc", "TEXT NOT NULL DEFAULT ''")
-            _ensure_column(conn, backend, table_name, "hostel_block", "TEXT NOT NULL DEFAULT ''")
-            _ensure_column(conn, backend, table_name, "wing_name", "TEXT NOT NULL DEFAULT ''")
-            _exec_v2_non_critical(
-                conn, backend,
+            ensure_col(table_name, "beacon_code", "TEXT NOT NULL DEFAULT ''")
+            ensure_col(table_name, "signing_secret_enc", "TEXT NOT NULL DEFAULT ''")
+            ensure_col(table_name, "room_secret_enc", "TEXT NOT NULL DEFAULT ''")
+            ensure_col(table_name, "hostel_block", "TEXT NOT NULL DEFAULT ''")
+            ensure_col(table_name, "wing_name", "TEXT NOT NULL DEFAULT ''")
+            if use_postgres:
+                db_exec(conn, "SELECT set_config('app.college_id', '*', true)")
+            needs_backfill = db_exec(
+                conn,
                 """
-                UPDATE attendance_v2_beacons
-                SET room_secret_enc = signing_secret_enc
+                SELECT 1 FROM attendance_v2_beacons
                 WHERE COALESCE(room_secret_enc, '') = ''
                   AND COALESCE(signing_secret_enc, '') != ''
+                LIMIT 1
                 """,
-                "attendance_v2_beacons.room_secret_enc_backfill",
-            )
+            ).fetchone()
+            if needs_backfill:
+                _exec_v2_non_critical(
+                    conn, backend,
+                    """
+                    UPDATE attendance_v2_beacons
+                    SET room_secret_enc = signing_secret_enc
+                    WHERE COALESCE(room_secret_enc, '') = ''
+                      AND COALESCE(signing_secret_enc, '') != ''
+                    """,
+                    "attendance_v2_beacons.room_secret_enc_backfill",
+                )
+            if use_postgres:
+                db_exec(
+                    conn,
+                    "SELECT set_config('app.college_id', ?, true)",
+                    (backend["ACTIVE_COLLEGE_ID"].get(),),
+                )
         elif table_name == "attendance_v2_hostel_wing_members":
-            _ensure_column(conn, backend, table_name, "hostel_block", "TEXT NOT NULL DEFAULT ''")
+            ensure_col(table_name, "hostel_block", "TEXT NOT NULL DEFAULT ''")
         elif table_name == "attendance_v2_sessions":
-            _ensure_column(conn, backend, table_name, "beacon_ids_json", "TEXT NOT NULL DEFAULT '[]'")
-            _ensure_column(conn, backend, table_name, "hostel_block", "TEXT NOT NULL DEFAULT ''")
-            _ensure_column(conn, backend, table_name, "department", "TEXT NOT NULL DEFAULT ''")
-            _ensure_column(conn, backend, table_name, "year", "TEXT NOT NULL DEFAULT ''")
-            _ensure_column(conn, backend, table_name, "division", "TEXT NOT NULL DEFAULT ''")
-            _ensure_column(conn, backend, table_name, "ble_nonce", "TEXT NOT NULL DEFAULT ''")
-            _ensure_column(conn, backend, table_name, "ble_nonce_expires_at", "TEXT NOT NULL DEFAULT ''")
-            _ensure_column(conn, backend, table_name, "session_nonce", "TEXT NOT NULL DEFAULT ''")
+            ensure_col(table_name, "beacon_ids_json", "TEXT NOT NULL DEFAULT '[]'")
+            ensure_col(table_name, "hostel_block", "TEXT NOT NULL DEFAULT ''")
+            ensure_col(table_name, "department", "TEXT NOT NULL DEFAULT ''")
+            ensure_col(table_name, "year", "TEXT NOT NULL DEFAULT ''")
+            ensure_col(table_name, "division", "TEXT NOT NULL DEFAULT ''")
+            ensure_col(table_name, "ble_nonce", "TEXT NOT NULL DEFAULT ''")
+            ensure_col(table_name, "ble_nonce_expires_at", "TEXT NOT NULL DEFAULT ''")
+            ensure_col(table_name, "session_nonce", "TEXT NOT NULL DEFAULT ''")
         elif table_name == "attendance_v2_student_devices":
-            _ensure_column(conn, backend, table_name, "ble_secret_enc", "TEXT NOT NULL DEFAULT ''")
+            ensure_col(table_name, "ble_secret_enc", "TEXT NOT NULL DEFAULT ''")
         elif table_name == "attendance_v2_enrollment_windows":
-            _ensure_column(conn, backend, table_name, "campaign_id", "TEXT NOT NULL DEFAULT ''")
-        if backend["USE_POSTGRES"]:
-            _exec_v2_non_critical(conn, backend, f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY", f"{table_name}.enable_rls")
-            _exec_v2_non_critical(conn, backend, f"ALTER TABLE {table_name} FORCE ROW LEVEL SECURITY", f"{table_name}.force_rls")
-            _exec_v2_non_critical(conn, backend, f"DROP POLICY IF EXISTS {table_name}_tenant_isolation ON {table_name}", f"{table_name}.drop_policy")
-            _exec_v2_non_critical(conn, backend, f"""
-                CREATE POLICY {table_name}_tenant_isolation ON {table_name}
-                USING (college_id = current_setting('app.college_id', true)
-                    OR current_setting('app.college_id', true) = '*')
-                WITH CHECK (college_id = current_setting('app.college_id', true)
-                    OR current_setting('app.college_id', true) = '*')
-            """, f"{table_name}.create_policy")
-            _exec_v2_non_critical(conn, backend, f"DROP TRIGGER IF EXISTS {table_name}_set_college_id ON {table_name}", f"{table_name}.drop_trigger")
-            _exec_v2_non_critical(conn, backend, f"""
-                CREATE TRIGGER {table_name}_set_college_id
-                BEFORE INSERT ON {table_name} FOR EACH ROW
-                EXECUTE FUNCTION set_active_college_id()
-            """, f"{table_name}.create_trigger")
+            ensure_col(table_name, "campaign_id", "TEXT NOT NULL DEFAULT ''")
+        if use_postgres:
+            rls_enabled, rls_forced = pg_rls.get(table_name, (False, False))
+            if not has_pg_snapshot or not rls_enabled:
+                _exec_v2_non_critical(conn, backend, f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY", f"{table_name}.enable_rls")
+                ddl_changed = True
+            if not has_pg_snapshot or not rls_forced:
+                _exec_v2_non_critical(conn, backend, f"ALTER TABLE {table_name} FORCE ROW LEVEL SECURITY", f"{table_name}.force_rls")
+                ddl_changed = True
+            policy_name = f"{table_name}_tenant_isolation"
+            if not has_pg_snapshot or (table_name, policy_name) not in pg_policies:
+                _exec_v2_non_critical(conn, backend, f"DROP POLICY IF EXISTS {policy_name} ON {table_name}", f"{table_name}.drop_policy")
+                _exec_v2_non_critical(conn, backend, f"""
+                    CREATE POLICY {policy_name} ON {table_name}
+                    USING (college_id = current_setting('app.college_id', true)
+                        OR current_setting('app.college_id', true) = '*')
+                    WITH CHECK (college_id = current_setting('app.college_id', true)
+                        OR current_setting('app.college_id', true) = '*')
+                """, f"{table_name}.create_policy")
+                ddl_changed = True
+            trigger_name = f"{table_name}_set_college_id"
+            if not has_pg_snapshot or (table_name, trigger_name) not in pg_triggers:
+                _exec_v2_non_critical(conn, backend, f"DROP TRIGGER IF EXISTS {trigger_name} ON {table_name}", f"{table_name}.drop_trigger")
+                _exec_v2_non_critical(conn, backend, f"""
+                    CREATE TRIGGER {trigger_name}
+                    BEFORE INSERT ON {table_name} FOR EACH ROW
+                    EXECUTE FUNCTION set_active_college_id()
+                """, f"{table_name}.create_trigger")
+                ddl_changed = True
     for statement in INDEXES:
+        if has_pg_snapshot:
+            match = re.match(
+                r"^\s*CREATE(?:\s+UNIQUE)?\s+INDEX(?:\s+IF\s+NOT\s+EXISTS)?\s+([a-zA-Z0-9_]+)",
+                statement,
+                re.IGNORECASE,
+            )
+            if match and match.group(1) in pg_indexes:
+                continue
         _exec_v2_non_critical(conn, backend, statement)
-    if backend["USE_POSTGRES"]:
+    if use_postgres and (not has_pg_snapshot or ddl_changed):
         _exec_v2_non_critical(conn, backend, """
             DO $$
             BEGIN
@@ -851,7 +1022,8 @@ def _ensure_column(conn, backend, table_name, column_name, definition):
     if backend["USE_POSTGRES"]:
         exists = backend["db_exec"](
             conn,
-            "SELECT 1 FROM information_schema.columns WHERE table_name = ? AND column_name = ?",
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?",
             (table_name, column_name),
         ).fetchone()
     else:
@@ -2726,7 +2898,7 @@ def _session_for_offline_batch(conn, backend, room_code, started_at):
     ).fetchall()
     matches = [
         dict(row) for row in rows
-        if _parse_time(row.get("created_at")) == requested_start
+        if _parse_time(row["created_at"]) == requested_start
     ]
     if not matches:
         raise HTTPException(status_code=404, detail="No server-created class session matches this room and start time.")

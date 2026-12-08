@@ -57,11 +57,12 @@ export const API_URL = PRIMARY_API_URL;
 const LOCAL_NATIVE_API_URL = 'http://127.0.0.1:8000/api';
 
 const ROUTE_TIMEOUT_MS = 5000;
+const COLD_START_ROUTE_TIMEOUT_MS = 25000;
 const SAME_ORIGIN_TIMEOUT_MS = 16000;
 const LOGIN_SAME_ORIGIN_TIMEOUT_MS = 15000;
 const LOGIN_COLD_START_RETRY_TIMEOUT_MS = 20000;
 const FINAL_ROUTE_TIMEOUT_MS = 45000;
-const ROUTE_REQUEST_BUDGET_MS = 16000;
+const ROUTE_REQUEST_BUDGET_MS = 25000;
 const ROUTE_CACHE_STORAGE_KEY = 'vidyut_working_api_route_v1';
 const ROUTE_CACHE_TTL_MS = 10 * 60 * 1000;
 
@@ -631,13 +632,21 @@ export async function apiFetch(input, init = {}) {
     && !init.noFallback
     && Boolean(buildRouteUrl(rawUrl, orderedRoutes[0]?.baseUrl || '/api'));
 
+  const getRouteTimeoutMs = (route) => {
+    if (route.id === 'same-origin') {
+      return isLoginRequest ? LOGIN_SAME_ORIGIN_TIMEOUT_MS : SAME_ORIGIN_TIMEOUT_MS;
+    }
+    if (route.id === 'primary' || route.id === 'direct') {
+      return COLD_START_ROUTE_TIMEOUT_MS;
+    }
+    return ROUTE_TIMEOUT_MS;
+  };
+
   const attemptPlans = canRoute
     ? orderedRoutes.map((route) => ({
       route,
       url: buildRouteUrl(rawUrl, route.baseUrl),
-      timeoutMs: route.id === 'same-origin'
-        ? (isLoginRequest ? LOGIN_SAME_ORIGIN_TIMEOUT_MS : SAME_ORIGIN_TIMEOUT_MS)
-        : ROUTE_TIMEOUT_MS,
+      timeoutMs: getRouteTimeoutMs(route),
     }))
     : [{
       route: { id: 'direct-url', label: originOf(rawUrl) || 'Direct', baseUrl: originOf(rawUrl) },
@@ -650,14 +659,12 @@ export async function apiFetch(input, init = {}) {
   let winningRoute = null;
   const failedAttempts = [];
   let lastError = null;
+  const plannedRouteBudgetMs = attemptPlans.reduce((total, plan) => total + plan.timeoutMs, 0)
+    + (isLoginRequest && attemptPlans.some((plan) => plan.route.id === 'same-origin')
+      ? LOGIN_COLD_START_RETRY_TIMEOUT_MS
+      : 0);
   const routeDeadline = canRoute
-    ? Date.now() + (
-      isLoginRequest
-        ? LOGIN_SAME_ORIGIN_TIMEOUT_MS
-          + LOGIN_COLD_START_RETRY_TIMEOUT_MS
-          + Math.max(0, attemptPlans.length - 1) * ROUTE_TIMEOUT_MS
-        : ROUTE_REQUEST_BUDGET_MS
-    )
+    ? Date.now() + Math.max(ROUTE_REQUEST_BUDGET_MS, plannedRouteBudgetMs)
     : Infinity;
   let healthWakeAttempted = false;
   let sameOriginColdStartRetried = false;
@@ -769,7 +776,7 @@ export async function apiFetch(input, init = {}) {
               healthUrl,
               { method: 'GET', signal: init.signal },
               attemptHeaders,
-              Math.min(ROUTE_REQUEST_BUDGET_MS, healthRemainingMs),
+              Math.min(Math.max(plan.timeoutMs, SAME_ORIGIN_TIMEOUT_MS), healthRemainingMs),
               healthRoute,
             );
             if (!healthResponse.ok) {

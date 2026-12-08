@@ -209,6 +209,253 @@ class StartupResilienceTests(unittest.TestCase):
         payload = json.loads(body_msg["body"].decode("utf-8"))
         self.assertEqual(payload["status"], "ok")
 
+    def test_init_db_restores_tenant_context_and_skips_redundant_postgres_ddl(self):
+        executed = []
+        active_college_id = ["SVNIT"]
+
+        core_tables = {
+            "users", "classroom_sessions", "classroom_attendance",
+            "classroom_beacon_settings", "beacon_hardware_nodes", "departments",
+            "clubs", "events", "complaints", "notices", "ads",
+            "event_photo_albums", "student_profile_requests",
+            "student_password_reset_requests", "tenants",
+            "academic_year_rollovers", "hostels", "academic_config",
+            "attendance_sessions", "attendance_records", "attendance_challenges",
+            "attendance_logs", "warden_test_overrides", "leave_passes",
+            "pass_scans", "webauthn_credentials", "webauthn_challenges",
+            "push_subscriptions", "device_push_tokens", "notification_outbox",
+            "rate_limit_buckets", "login_lockouts", "revoked_tokens",
+            "security_audit_logs", "account_deletion_requests",
+        }
+        v2_tables = set(main._attendance_v2_module.TABLES.keys())
+        tenant_key_columns = {
+            "users": "user_id",
+            "departments": "id",
+            "clubs": "club_id",
+            "events": "event_id",
+            "complaints": "ticket_id",
+            "notices": "notice_id",
+            "ads": "ad_id",
+            "event_photo_albums": "album_id",
+            "student_profile_requests": "request_id",
+            "student_password_reset_requests": "request_id",
+            "attendance_sessions": "session_id",
+            "attendance_records": "record_id",
+            "attendance_challenges": "nonce",
+            "attendance_logs": "log_id",
+            "warden_test_overrides": "override_id",
+            "leave_passes": "pass_id",
+            "pass_scans": "scan_id",
+            "webauthn_credentials": "credential_id",
+            "webauthn_challenges": "challenge_id",
+            "push_subscriptions": "endpoint",
+            "device_push_tokens": "token_id",
+            "notification_outbox": "notification_id",
+            "hostels": "hostel_id",
+            "academic_year_rollovers": "academic_year",
+            "security_audit_logs": "log_id",
+            "account_deletion_requests": "request_id",
+            "classroom_sessions": "id",
+            "classroom_attendance": "id",
+            "beacon_hardware_nodes": "mac_address",
+        }
+        all_tables = core_tables | v2_tables
+        global_tables = {"tenants", "rate_limit_buckets", "login_lockouts", "revoked_tokens"}
+        tenant_tables = all_tables - global_tables
+
+        existing_columns = {
+            t: {"college_id": "NO"} for t in tenant_tables
+        }
+        existing_columns["tenants"] = {"college_id": "NO", "razorpay_customer_id": "NO", "timezone": "NO"}
+        existing_columns["users"].update({
+            col: "NO" for col in (
+                "user_id", "division", "wing", "guardian_phone",
+                "guardian_whatsapp_consent", "biometric_status",
+                "biometric_cred_id", "device_hardware_id", "device_token_hash",
+                "face_reference_encrypted", "face_embedding_encrypted",
+                "face_embedding_model", "device_public_key", "face_enrolled_at",
+                "enroll_window_until", "consent_withdrawn_at", "ble_roll_id",
+                "managed_by", "password_reset_required",
+                "attendance_report_email", "attendance_report_email_verified",
+            )
+        })
+        existing_columns["hostels"].update({
+            col: "NO" for col in (
+                "attendance_start_time", "attendance_end_time",
+                "attendance_test_mode", "geofence_latitude",
+                "geofence_longitude", "geofence_radius_m",
+                "geofence_max_accuracy_m", "wing_beacons_json",
+            )
+        })
+        existing_columns["leave_passes"].update({
+            col: "NO" for col in (
+                "parent_phone", "reviewed_by", "review_remark", "student_name",
+                "wing", "room", "phone", "leave_type", "reason", "from_date",
+                "to_date", "days_count", "qr_token", "expected_return_time",
+                "actual_return_at", "return_status", "return_beacon_id", "approved_by",
+            )
+        })
+        existing_columns["attendance_sessions"].update({
+            col: "NO" for col in (
+                "hostel_key", "session_date", "session_secret",
+                "geofence_latitude", "geofence_longitude",
+                "geofence_radius_m", "geofence_max_accuracy_m",
+            )
+        })
+        existing_columns["attendance_records"]["exception_reason"] = "NO"
+        existing_columns["complaints"]["wing"] = "NO"
+        existing_columns["attendance_v2_beacons"].update({
+            "beacon_code": "NO", "signing_secret_enc": "NO",
+            "hostel_block": "NO", "wing_name": "NO",
+        })
+        existing_columns["attendance_v2_hostel_wing_members"]["hostel_block"] = "NO"
+        existing_columns["attendance_v2_sessions"].update({
+            "beacon_ids_json": "NO", "hostel_block": "NO", "department": "NO",
+            "year": "NO", "division": "NO", "ble_nonce": "NO", "ble_nonce_expires_at": "NO",
+        })
+        existing_columns["attendance_v2_student_devices"]["ble_secret_enc"] = "NO"
+        existing_columns["attendance_v2_enrollment_windows"]["campaign_id"] = "NO"
+
+        existing_indexes = {f"idx_{t}_college_id" for t in tenant_tables} | {
+            "idx_classroom_sessions_college_started", "idx_classroom_attendance_college_session",
+            "idx_users_upper_id", "idx_users_lower_email", "idx_users_role_hostel",
+            "idx_users_device_token_hash", "idx_complaints_student",
+            "idx_complaints_hostel", "idx_complaints_cat", "idx_events_date_status",
+            "idx_events_club", "idx_notices_status", "idx_event_albums_event",
+            "idx_profile_requests_hostel_status", "idx_profile_requests_student_status",
+            "idx_profile_requests_tenant_hostel_status", "idx_profile_requests_tenant_student_status",
+            "idx_attendance_logs_hostel_date_student", "idx_leave_passes_student",
+            "idx_leave_passes_hostel", "idx_attendance_expiry",
+            "idx_attendance_hostel_status", "idx_attendance_hostel_history",
+            "idx_attendance_student", "idx_webauthn_credentials_user",
+            "idx_webauthn_challenges_user", "idx_complaints_college_created_at_desc",
+            "idx_notices_college_created_at_desc", "idx_events_college_date_desc",
+            "idx_leave_passes_college_created_at_desc",
+            "idx_attendance_records_college_session_student",
+            "idx_security_audit_logs_college_created_at_desc",
+            "idx_users_college_role_user",
+            "idx_attendance_v2_beacons_owner", "idx_attendance_v2_beacons_code",
+            "idx_attendance_v2_courses_faculty", "idx_attendance_v2_enrollments_student",
+            "idx_attendance_v2_wing_student", "idx_attendance_v2_sessions_expiry",
+            "idx_attendance_v2_session_roster_student", "idx_attendance_v2_records_student",
+            "idx_attendance_v2_staff_email", "idx_attendance_v2_report_email_expiry",
+            "idx_attendance_v2_enrollment_campaigns_status",
+            "idx_attendance_v2_enrollment_campaign_students",
+            "idx_attendance_v2_single_open_enrollment_campaign",
+        }
+
+        class SnapshotCursor:
+            def __init__(self):
+                self._rows = []
+                self.description = []
+
+            def execute(self, query, params=()):
+                sql = " ".join(query.strip().split())
+                executed.append(sql)
+                self.description = []
+                if "set_config('app.college_id'" in sql:
+                    active_college_id[0] = params[0] if params else ""
+                    self._rows = [{"set_config": active_college_id[0]}]
+                elif sql.startswith("INSERT INTO tenants") or sql.startswith("INSERT INTO users"):
+                    if not active_college_id[0]:
+                        raise RuntimeError("new row violates row-level security policy")
+                    self._rows = []
+                elif "FROM information_schema.tables" in sql:
+                    if "attendance_v2_%" in sql:
+                        self._rows = [{"table_name": t} for t in sorted(v2_tables)]
+                    else:
+                        self._rows = [{"table_name": t} for t in sorted(all_tables)]
+                elif "FROM information_schema.columns" in sql:
+                    source = v2_tables if "attendance_v2_%" in sql else all_tables
+                    self._rows = [
+                        {"table_name": t, "column_name": c, "is_nullable": n}
+                        for t in sorted(source)
+                        for c, n in sorted(existing_columns.get(t, {}).items())
+                    ]
+                elif "FROM information_schema.table_constraints" in sql:
+                    self._rows = [
+                        {"table_name": t, "column_name": col}
+                        for t in sorted(tenant_tables)
+                        for col in ("college_id", tenant_key_columns.get(t, "id"))
+                    ]
+                elif "FROM pg_indexes" in sql:
+                    self._rows = [{"indexname": idx} for idx in sorted(existing_indexes)]
+                elif "FROM pg_class" in sql:
+                    source = v2_tables if "attendance_v2_%" in sql else all_tables
+                    self._rows = [
+                        {"relname": t, "relrowsecurity": True, "relforcerowsecurity": True}
+                        for t in sorted(source)
+                    ]
+                elif "FROM pg_trigger" in sql:
+                    source = v2_tables if "attendance_v2_%" in sql else tenant_tables
+                    self._rows = [
+                        {"table_name": t, "trigger_name": f"{t}_set_college_id"}
+                        for t in sorted(source)
+                    ]
+                elif "FROM pg_policies" in sql:
+                    if "attendance_v2_%" in sql:
+                        self._rows = [
+                            {"tablename": t, "policyname": f"{t}_tenant_isolation"}
+                            for t in sorted(v2_tables)
+                        ]
+                    else:
+                        self._rows = [
+                            {"tablename": t, "policyname": f"{t}_tenant_isolation"}
+                            for t in sorted(tenant_tables)
+                        ] + [
+                            {"tablename": t, "policyname": f"{t}_backend_only"}
+                            for t in sorted(global_tables)
+                        ]
+                elif "FROM pg_proc" in sql:
+                    self._rows = [{"?column?": 1}]
+                elif "SELECT 1 FROM attendance_v2_beacons" in sql:
+                    self._rows = [{"?column?": 1}]
+                else:
+                    self._rows = []
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+            def fetchall(self):
+                return list(self._rows)
+
+            def close(self):
+                pass
+
+        class SnapshotConn:
+            def cursor(self):
+                return SnapshotCursor()
+
+            def commit(self):
+                executed.append("COMMIT")
+                active_college_id[0] = ""
+
+            def rollback(self):
+                executed.append("ROLLBACK")
+                active_college_id[0] = ""
+
+            def close(self):
+                executed.append("CLOSE")
+
+        with (
+            patch.object(main, "USE_POSTGRES", True),
+            patch.object(main, "get_conn", return_value=SnapshotConn()),
+            patch.object(main, "_DB_INITIALIZED", False),
+        ):
+            main.init_db()
+            self.assertTrue(main._DB_INITIALIZED)
+
+        self.assertIn("ALTER TABLE attendance_v2_beacons ADD COLUMN room_secret_enc TEXT NOT NULL DEFAULT ''", executed)
+        self.assertIn("ALTER TABLE attendance_v2_sessions ADD COLUMN session_nonce TEXT NOT NULL DEFAULT ''", executed)
+        self.assertIn(
+            "UPDATE attendance_v2_beacons SET room_secret_enc = signing_secret_enc WHERE COALESCE(room_secret_enc, '') = '' AND COALESCE(signing_secret_enc, '') != ''",
+            executed,
+        )
+        self.assertFalse(any("ENABLE ROW LEVEL SECURITY" in sql for sql in executed))
+        self.assertFalse(any("DROP TRIGGER" in sql for sql in executed))
+        self.assertFalse(any("DROP POLICY" in sql for sql in executed))
+        self.assertFalse(any(sql.startswith("CREATE TABLE IF NOT EXISTS") for sql in executed))
+
 
 if __name__ == "__main__":
     unittest.main()
