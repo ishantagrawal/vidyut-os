@@ -103,8 +103,25 @@ function isInfrastructureHostname(hostname) {
 
 function isLocalNativeLiveReload() {
   if (!Capacitor.isNativePlatform?.() || typeof window === 'undefined') return false;
+  return import.meta.env.DEV || window.location.port === '5173';
+}
+
+function isLocalApiUrl(value) {
+  if (typeof window === 'undefined') return false;
+  try {
+    const hostname = new URL(value, window.location.origin).hostname.toLowerCase();
+    return ['localhost', '127.0.0.1', '::1', '[::1]'].includes(hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isBundledNativeLocalOrigin() {
+  if (!Capacitor.isNativePlatform?.() || typeof window === 'undefined' || isLocalNativeLiveReload()) {
+    return false;
+  }
   const hostname = String(window.location.hostname || '').trim().toLowerCase();
-  return hostname === 'localhost' || hostname === '127.0.0.1';
+  return ['localhost', '127.0.0.1', '::1', '[::1]'].includes(hostname);
 }
 
 export function resolveCampusDomain() {
@@ -187,7 +204,11 @@ export function getApiRoutes() {
   ];
   const seen = new Set(routes.map((route) => route.baseUrl));
   for (const candidate of candidates) {
-    if (candidate.baseUrl && !seen.has(candidate.baseUrl)) {
+    if (
+      candidate.baseUrl
+      && !seen.has(candidate.baseUrl)
+      && (!isNative || isLocalNativeLiveReload() || !isLocalApiUrl(candidate.baseUrl))
+    ) {
       seen.add(candidate.baseUrl);
       routes.push(candidate);
     }
@@ -236,12 +257,31 @@ export function clearCachedApiRoute() {
   }
 }
 
+function purgeCachedLocalApiRoute() {
+  try {
+    const raw = localStorage.getItem(ROUTE_CACHE_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.baseUrl !== 'string') return;
+    if (isLocalApiUrl(parsed.baseUrl)) {
+      clearCachedApiRoute();
+    }
+  } catch {
+    // Ignore storage and URL parsing failures; normal cache validation handles malformed entries.
+  }
+}
+
+if (isBundledNativeLocalOrigin()) {
+  purgeCachedLocalApiRoute();
+}
+
 function getOrderedApiRoutes() {
   const routes = getApiRoutes();
   if (isLocalNativeLiveReload()) {
     clearCachedApiRoute();
     return routes;
   }
+  if (isBundledNativeLocalOrigin()) purgeCachedLocalApiRoute();
   const cachedBase = readCachedRouteBase();
   if (!cachedBase) return routes;
   const cachedRoute = routes.find((route) => route.baseUrl === cachedBase);
@@ -264,6 +304,7 @@ export function switchToNextApiRoute() {
     clearCachedApiRoute();
     return routes[0];
   }
+  if (isBundledNativeLocalOrigin()) purgeCachedLocalApiRoute();
   const currentBase = readCachedRouteBase() || lastSuccessfulRoute?.baseUrl || routes[0].baseUrl;
   const currentIndex = routes.findIndex((route) => route.baseUrl === currentBase);
   const nextRoute = routes[(currentIndex + 1) % routes.length];

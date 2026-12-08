@@ -265,7 +265,7 @@
 .ptm-login-hero-copy { max-width: 560px; margin: auto 0; padding: 64px 0; }
 .ptm-login-kicker { color: var(--vidyut-muted); font-size: 11px; font-weight: 650; letter-spacing: .12em; }
 .ptm-login-hero .ptm-login-kicker { color: var(--vidyut-success-on-dark); }
-.ptm-login-hero-copy h1 { margin: 18px 0 12px; color: #fff; font-size: clamp(38px, 5vw, 62px); font-weight: 650; line-height: 1.06; letter-spacing: -.06em; }
+.ptm-login-hero-copy h1 { margin: 18px 0 12px; color: #fff; font-weight: 650; line-height: 1.06; letter-spacing: -.06em; }
 .ptm-login-hero-copy p { max-width: 440px; margin: 0; color: var(--vidyut-on-dark-muted); font-size: 17px; line-height: 1.6; }
 .ptm-root .ptm-login-box {
   width: 100%;
@@ -274,7 +274,7 @@
   padding: clamp(24px, 4vw, 40px);
   border: 0;
   border-radius: var(--vidyut-radius-sheet);
-  background: #fff;
+  background: var(--bg-surface, #fff);
 }
 .ptm-login-panel-head { margin-bottom: 28px; }
 .ptm-login-panel-head .ptm-login-kicker { color: var(--vidyut-primary); }
@@ -530,7 +530,7 @@
   .ptm-root .ptm-login-screen { grid-template-columns: minmax(0, 1fr); gap: 18px; padding: 18px 14px 28px; }
   .ptm-login-hero { min-height: 0; max-width: 540px; }
   .ptm-login-hero-copy { margin: 0; padding: 34px 0 24px; }
-  .ptm-login-hero-copy h1 { max-width: 430px; margin: 10px 0; font-size: clamp(32px, 8vw, 44px); }
+  .ptm-login-hero-copy h1 { max-width: 430px; margin: 10px 0; }
   .ptm-login-hero-copy p { font-size: 14px; }
   .ptm-root .ptm-login-box { max-width: 540px; padding: 24px 20px; border-radius: 24px; }
   .ptm-login-panel-head { margin-bottom: 22px; }
@@ -655,7 +655,7 @@
 .ptm-login-college strong { font-size: 15px; }
 .ptm-login-college small { font-size: 12px; }
 .ptm-login-hero-copy { max-width: 360px; margin: auto 0 0; padding: 44px 0 0; }
-.ptm-login-hero-copy h1 { margin: 0 0 14px; font-size: 38px; line-height: 1.08; letter-spacing: -.045em; }
+.ptm-login-hero-copy h1 { margin: 0 0 14px; line-height: 1.08; letter-spacing: -.045em; }
 .ptm-login-hero-copy p { max-width: 300px; font-size: 16px; line-height: 1.45; }
 .ptm-root .ptm-login-box {
   display: flex;
@@ -667,7 +667,7 @@
   margin: -1px 0 0;
   padding: 32px 24px 24px;
   border-radius: 28px 28px 0 0;
-  background: #fff;
+  background: var(--bg-surface, #fff);
 }
 .ptm-login-panel-head { margin: 0 0 18px; }
 .ptm-login-panel-head h2 { margin: 0; font-size: 24px; }

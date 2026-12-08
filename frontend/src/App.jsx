@@ -950,7 +950,9 @@ function AuthenticatedApp() {
             </div>
             <div className="ptm-login-hero-copy">
               {!forgotPassword && <span className="ptm-login-kicker">VIDYUT OS · CAMPUS PORTAL</span>}
-              <h1>{forgotPassword ? <>Forgot your<br />password?</> : <>Welcome<br />back.</>}</h1>
+              <h1 className="text-3xl lg:text-4xl break-words">
+                {forgotPassword ? <>Forgot your<br />password?</> : <>Welcome<br />back.</>}
+              </h1>
               <p>{forgotPassword
                 ? 'Your onboarding desk will review your request and issue a one-time password.'
                 : 'Sign in with your roll number to mark attendance, apply for leave and more.'}</p>
