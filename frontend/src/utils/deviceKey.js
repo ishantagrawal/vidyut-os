@@ -119,6 +119,18 @@ async function androidHasKey(alias) {
   }
 }
 
+async function androidGetKeyMetadata(alias) {
+  const raw = await Promise.resolve().then(() => window.VidyutDeviceKey.getKeyMetadata(alias));
+  const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  if (parsed?.error) throw new Error(parsed.error);
+  if (!parsed?.exists) return null;
+  if (!parsed.keyId || !parsed.publicKeySpkiB64) {
+    throw new Error('Android device key bridge returned incomplete key metadata.');
+  }
+  saveActiveKeyMeta(alias, parsed.keyId);
+  return { keyId: parsed.keyId, publicKeySpkiB64: parsed.publicKeySpkiB64 };
+}
+
 // ── WebCrypto + IndexedDB fallback ─────────────────────────────────────────────
 
 const ALGO = { name: 'ECDSA', namedCurve: 'P-256' };
@@ -160,6 +172,15 @@ async function webHasKey(alias) {
   }
 }
 
+async function webGetKeyMetadata(alias) {
+  const db = await openIdb();
+  const record = await idbGet(db, alias);
+  db.close();
+  if (!record) return null;
+  saveActiveKeyMeta(alias, record.keyId);
+  return { keyId: record.keyId, publicKeySpkiB64: record.spkiB64 };
+}
+
 // ── Public API ─────────────────────────────────────────────────────────────────
 
 /**
@@ -170,6 +191,16 @@ async function webHasKey(alias) {
 export async function enrollDeviceKey(alias) {
   if (hasAndroidBridge()) return androidEnroll(alias);
   return webEnroll(alias);
+}
+
+export async function getDeviceKeyMetadata(alias) {
+  if (hasAndroidBridge()) return androidGetKeyMetadata(alias);
+  return webGetKeyMetadata(alias);
+}
+
+export async function ensureDeviceKey(alias) {
+  const existing = await getDeviceKeyMetadata(alias);
+  return existing || enrollDeviceKey(alias);
 }
 
 /**

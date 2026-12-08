@@ -372,6 +372,7 @@ def test_start_session_is_idempotent_within_ten_minutes(provisioning_db):
         "ACTIVE_COLLEGE_ID": main.ACTIVE_COLLEGE_ID,
         "get_conn": main.get_conn,
         "db_exec": main.db_exec,
+        "_beacon_signing_cipher": main._beacon_signing_cipher,
     }
     try:
         course = attendance_v2.create_course(

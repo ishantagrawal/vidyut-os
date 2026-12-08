@@ -54,6 +54,7 @@ const CONFIGURED_API_BASE_URL = normalizeApiBase(import.meta.env.VITE_API_BASE_U
 export const FALLBACK_API_URL = stripTrailingSlashes(DIRECT_API_URL).replace(/\/api$/, '')
   || 'https://vidyut-api-f4fwgqave3epbgan.indiasouthcentral-01.azurewebsites.net';
 export const API_URL = PRIMARY_API_URL;
+const LOCAL_NATIVE_API_URL = 'http://127.0.0.1:8000/api';
 
 const ROUTE_TIMEOUT_MS = 5000;
 const SAME_ORIGIN_TIMEOUT_MS = 16000;
@@ -67,6 +68,7 @@ const ROUTE_CACHE_TTL_MS = 10 * 60 * 1000;
 const ALLOWED_API_ORIGINS = new Set(
   [
     typeof window !== 'undefined' ? window.location.origin : '',
+    ...(isLocalNativeLiveReload() ? [originOf(LOCAL_NATIVE_API_URL)] : []),
     originOf(CONFIGURED_API_BASE_URL),
     originOf(PRIMARY_API_URL),
     originOf(WORKER_API_URL),
@@ -99,6 +101,12 @@ function isInfrastructureHostname(hostname) {
   );
 }
 
+function isLocalNativeLiveReload() {
+  if (!Capacitor.isNativePlatform?.() || typeof window === 'undefined') return false;
+  const hostname = String(window.location.hostname || '').trim().toLowerCase();
+  return hostname === 'localhost' || hostname === '127.0.0.1';
+}
+
 export function resolveCampusDomain() {
   try {
     const stored = String(localStorage.getItem('vidyut_tenant_domain') || '')
@@ -126,6 +134,20 @@ export function resolveCampusDomain() {
 
 export function getApiRoutes() {
   const isNative = Boolean(Capacitor.isNativePlatform?.());
+  if (isLocalNativeLiveReload()) {
+    return [
+      {
+        id: 'local-fastapi',
+        label: 'Local FastAPI (127.0.0.1:8000)',
+        baseUrl: LOCAL_NATIVE_API_URL,
+      },
+      {
+        id: 'same-origin',
+        label: 'Same-origin /api (Vite proxy)',
+        baseUrl: '/api',
+      },
+    ];
+  }
   const routes = [];
   if (!isNative) {
     routes.push({
@@ -216,6 +238,10 @@ export function clearCachedApiRoute() {
 
 function getOrderedApiRoutes() {
   const routes = getApiRoutes();
+  if (isLocalNativeLiveReload()) {
+    clearCachedApiRoute();
+    return routes;
+  }
   const cachedBase = readCachedRouteBase();
   if (!cachedBase) return routes;
   const cachedRoute = routes.find((route) => route.baseUrl === cachedBase);
@@ -234,6 +260,10 @@ export function getActiveApiBaseUrl() {
 export function switchToNextApiRoute() {
   const routes = getApiRoutes();
   if (routes.length === 0) return null;
+  if (isLocalNativeLiveReload()) {
+    clearCachedApiRoute();
+    return routes[0];
+  }
   const currentBase = readCachedRouteBase() || lastSuccessfulRoute?.baseUrl || routes[0].baseUrl;
   const currentIndex = routes.findIndex((route) => route.baseUrl === currentBase);
   const nextRoute = routes[(currentIndex + 1) % routes.length];
@@ -545,7 +575,7 @@ export async function apiFetch(input, init = {}) {
     || sessionStorage.getItem('vidyut_session_token');
   const rawUrl = typeof input === 'string' ? input : input.url;
   const requestPath = new URL(rawUrl, window.location.origin).pathname;
-  const isLoginRequest = requestPath === '/api/auth/login'
+  const isLoginRequest = ['/api/auth/login', '/api/login'].includes(requestPath)
     && (init.method || 'GET').toUpperCase() === 'POST';
 
   if (tenantDomain && !baseHeaders.has('X-Campus-Domain')) {

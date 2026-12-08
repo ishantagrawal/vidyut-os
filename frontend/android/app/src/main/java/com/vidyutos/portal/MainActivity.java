@@ -107,7 +107,11 @@ public class MainActivity extends BridgeActivity {
 
         private String keystoreAlias(String alias) {
             // Sanitise the alias so it is safe as an Android KeyStore entry name.
-            return KEY_ALIAS_PREFIX + alias.replaceAll("[^a-zA-Z0-9_\\-]", "_");
+            String safeAlias = (alias == null ? "" : alias).replaceAll("[^a-zA-Z0-9_\\-]", "_");
+            if (safeAlias.matches("(?i)^vidyut-checkin-[a-z0-9_-]+$")) {
+                return safeAlias;
+            }
+            return KEY_ALIAS_PREFIX + safeAlias;
         }
 
         private boolean isTrustedWebOrigin() {
@@ -183,6 +187,32 @@ public class MainActivity extends BridgeActivity {
             }
         }
 
+        @JavascriptInterface
+        public String getKeyMetadata(String alias) {
+            if (!isTrustedWebOrigin()) {
+                return "{\"error\":\"Untrusted origin\"}";
+            }
+            try {
+                String ksAlias = keystoreAlias(alias);
+                KeyStore ks = KeyStore.getInstance(KEYSTORE);
+                ks.load(null);
+                if (!ks.containsAlias(ksAlias)) {
+                    return "{\"exists\":false}";
+                }
+                byte[] spki = ks.getCertificate(ksAlias).getPublicKey().getEncoded();
+                byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(spki);
+                StringBuilder keyId = new StringBuilder();
+                for (int i = 0; i < 16; i++) keyId.append(String.format("%02x", digest[i]));
+                String publicKeySpkiB64 = Base64.encodeToString(
+                        spki, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+                return "{\"exists\":true,\"keyId\":\"" + keyId
+                        + "\",\"publicKeySpkiB64\":\"" + publicKeySpkiB64 + "\"}";
+            } catch (Exception e) {
+                android.util.Log.e("VidyutDeviceKey", "getKeyMetadata failed", e);
+                return "{\"error\":\"Device-key metadata could not be read.\"}";
+            }
+        }
+
         /**
          * Sign `challengeB64` (base64url) with the private key stored under `alias`.
          * Returns a JSON string: { "signature": "<base64url ASN.1 DER sig>" }
@@ -243,6 +273,8 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(HardwareAuthPlugin.class);
         registerPlugin(ClassroomBlePlugin.class);
         registerPlugin(VidyutHttpPlugin.class);
+        registerPlugin(DownloadsPlugin.class);
+        registerPlugin(ExternalLinksPlugin.class);
         super.onCreate(savedInstanceState);
         if (bridge == null || bridge.getWebView() == null) {
             android.util.Log.e("VidyutOS", "Device key bridge could not access the app WebView.");

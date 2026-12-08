@@ -1,5 +1,12 @@
 import { attendanceUuidFromProof } from './reverseBle.ts';
 import { registerPlugin } from '@capacitor/core';
+import { apiFetch } from '../api';
+import {
+  ensureDeviceKey,
+  getActiveDeviceKey,
+  getDeviceKeyMetadata,
+  signChallenge,
+} from './deviceKey.js';
 
 const HardwareAuth = registerPlugin('HardwareAuth');
 
@@ -28,6 +35,72 @@ export async function installBleHmacKey(encryptedKey) {
     nonce: encryptedKey.ble_key_nonce,
     ciphertext: encryptedKey.ble_key_ciphertext
   });
+}
+
+export async function ensureStudentAttendanceDeviceKey({ apiUrl, studentId, referenceImageBase64 }) {
+  const normalizedStudentId = String(studentId || '').trim().toUpperCase();
+  if (!normalizedStudentId) throw new Error('A student ID is required to bind this device.');
+
+  const statusResponse = await apiFetch(`${apiUrl}/api/attendance-v2/device/status`, {
+    method: 'GET',
+    suppressNetworkErrorBanner: true,
+  });
+  const status = await statusResponse.json().catch(() => ({}));
+  if (!statusResponse.ok) {
+    throw new Error(status.detail || `Device enrollment status failed (${statusResponse.status}).`);
+  }
+
+  const alias = `vidyut-checkin-${normalizedStudentId}`;
+  if (status.device_locked) {
+    const activeAlias = getActiveDeviceKey().alias;
+    const existingAlias = activeAlias || alias;
+    const existingKey = await getDeviceKeyMetadata(existingAlias);
+    if (!existingKey) {
+      throw new Error('This account is already bound to another device. Ask Student Onboarding Staff to reset enrollment.');
+    }
+    return { alias: existingAlias, keyId: existingKey.keyId };
+  }
+  if (!status.enrollment_window_expires_at) {
+    throw new Error('Student device enrollment is closed. Ask Student Onboarding Staff to open a binding window.');
+  }
+  if (!referenceImageBase64) {
+    throw new Error('A verified face image is required to bind this device.');
+  }
+
+  const key = await ensureDeviceKey(alias);
+  const enrollmentNonce = btoa(`enroll:${key.keyId}`);
+  const enrollmentSignature = await signChallenge(alias, enrollmentNonce);
+  const blePublicKey = await getBleKeyAgreementPublicKey();
+  const registrationResponse = await apiFetch(
+    `${apiUrl}/api/attendance-v2/device/enrollment/complete`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        challenge_id: key.keyId,
+        credential: {
+          id: alias,
+          key_id: key.keyId,
+          public_key_spki_b64: key.publicKeySpkiB64,
+          signature: enrollmentSignature,
+          enrollment_nonce: enrollmentNonce,
+          type: 'ecdsa-device-key',
+        },
+        reference_image_base64: referenceImageBase64,
+        ble_public_key: blePublicKey,
+      }),
+      suppressNetworkErrorBanner: true,
+    },
+  );
+  const registration = await registrationResponse.json().catch(() => ({}));
+  if (!registrationResponse.ok) {
+    throw new Error(registration.detail || `Device binding failed (${registrationResponse.status}).`);
+  }
+  if (!registration.reverse_ble_enabled) {
+    throw new Error('The server did not provision Reverse BLE for this device.');
+  }
+  await installBleHmacKey(registration);
+  return { alias, keyId: key.keyId };
 }
 
 export async function computeBleAttendanceProof(nonce, rollId) {
@@ -101,15 +174,20 @@ export async function broadcastAttendanceForFiveSeconds(nonce, rollId, { onStatu
     });
     throw advError;
   }
-  onStatus?.({
-    stage: 'advertising',
-    sessionNonce: nonce,
-    rollId,
-    uuid: advResult.uuid || uuid,
-    started: Boolean(advResult.started)
-  });
+  let remainingSeconds = 5;
   try {
-    await waitWithAbort(5000, signal);
+    while (remainingSeconds > 0) {
+      onStatus?.({
+        stage: 'advertising',
+        sessionNonce: nonce,
+        rollId,
+        uuid: advResult.uuid || uuid,
+        remainingSeconds,
+        started: Boolean(advResult.started)
+      });
+      await waitWithAbort(1000, signal);
+      remainingSeconds -= 1;
+    }
   } finally {
     await stopBleAdvertising().catch(() => {});
   }
@@ -118,6 +196,7 @@ export async function broadcastAttendanceForFiveSeconds(nonce, rollId, { onStatu
     sessionNonce: nonce,
     rollId,
     uuid: advResult.uuid || uuid,
+    remainingSeconds: 0,
     started: Boolean(advResult.started)
   });
   return { uuid: advResult.uuid || uuid, started: Boolean(advResult.started) };
@@ -157,15 +236,20 @@ export async function broadcastIosAttendanceForFiveSeconds(sessionNonce, rollId,
     });
     throw advError;
   }
-  onStatus?.({
-    stage: 'advertising',
-    sessionNonce,
-    rollId,
-    uuid: advResult.uuid || uuid,
-    started: Boolean(advResult.started)
-  });
+  let remainingSeconds = 5;
   try {
-    await waitWithAbort(5000, signal);
+    while (remainingSeconds > 0) {
+      onStatus?.({
+        stage: 'advertising',
+        sessionNonce,
+        rollId,
+        uuid: advResult.uuid || uuid,
+        remainingSeconds,
+        started: Boolean(advResult.started)
+      });
+      await waitWithAbort(1000, signal);
+      remainingSeconds -= 1;
+    }
   } finally {
     await stopBleAdvertising().catch(() => {});
   }
@@ -174,6 +258,7 @@ export async function broadcastIosAttendanceForFiveSeconds(sessionNonce, rollId,
     sessionNonce,
     rollId,
     uuid: advResult.uuid || uuid,
+    remainingSeconds: 0,
     started: Boolean(advResult.started)
   });
   return { uuid: advResult.uuid || uuid, started: Boolean(advResult.started) };

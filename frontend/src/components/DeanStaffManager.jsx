@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiFetch } from '../api';
 import { extractErrorMessage } from '../utils/errorParser.ts';
+import CredentialActions from './CredentialActions';
 import './AttendanceOnlyPortals.css';
 
 const EMPTY_FORM = {
@@ -160,6 +161,7 @@ export default function DeanStaffManager({ apiUrl }) {
         user_id: account.user_id,
         full_name: account.full_name,
         role: account.role,
+        phone: data.phone || account.phone,
         temporary_password: data.temporary_password
       }]);
       setMessage('A new temporary password is ready. It is shown only once and must be changed at first sign-in.');
@@ -190,6 +192,7 @@ export default function DeanStaffManager({ apiUrl }) {
               <div className="av-list-row" key={item.user_id}>
                 <div><strong>{item.full_name} · {item.role}</strong><small>Username: <b className="av-tabular">{item.user_id}</b></small></div>
                 <code className="av-temp-password">{item.temporary_password}</code>
+                <CredentialActions item={item} />
               </div>
             ))}
           </div>

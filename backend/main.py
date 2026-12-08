@@ -281,6 +281,7 @@ app.add_middleware(
 )
 
 RATE_LIMITS = {
+    "/api/login": (10, 60),
     "/api/auth/login": (10, 60),
     "/api/auth/password-reset-requests": (5, 300),
     "/api/auth/password": (10, 300),
@@ -3085,6 +3086,7 @@ async def require_authentication(request: Request, call_next):
     if request.url.path == "/api/health":
         return await call_next(request)
     open_paths = {
+        "/api/login",
         "/api/auth/login",
         "/api/auth/password-reset-requests",
         "/api/hostels",
@@ -4327,6 +4329,7 @@ def _audit_auth_event(event_type: str, actor_id: str, request: Request, target_i
         conn.close()
 
 
+@app.post("/api/login", include_in_schema=False)
 @app.post("/api/auth/login")
 def password_login(req: PasswordLoginReq, request: Request):
     username = req.username.strip().upper()
@@ -4603,7 +4606,7 @@ def set_staff_account_password(req: StaffPasswordSetReq, request: Request):
     try:
         target = db_exec(
             conn,
-            "SELECT role, hostel_block, managed_by FROM users WHERE college_id = ? AND UPPER(user_id) = ?",
+            "SELECT role, hostel_block, managed_by, full_name, phone FROM users WHERE college_id = ? AND UPPER(user_id) = ?",
             (ACTIVE_COLLEGE_ID.get(), user_id),
         ).fetchone()
         if not target or target["role"] not in STAFF_LOGIN_ROLES or target["role"] in {"Student", "Founder"}:
@@ -4628,6 +4631,9 @@ def set_staff_account_password(req: StaffPasswordSetReq, request: Request):
         invalidate_user_cache(user_id)
         return {
             "success": True,
+            "user_id": user_id,
+            "full_name": target["full_name"],
+            "phone": target["phone"],
             "temporary_password": temporary_password,
             "message": f"Temporary password generated for {user_id}.",
         }
@@ -4775,7 +4781,13 @@ def _create_dean_staff_account(conn, values: dict, actor_id: str) -> dict:
         ),
     )
     invalidate_user_cache(user_id)
-    return {"user_id": user_id, "full_name": full_name, "role": role, "temporary_password": temporary_password}
+    return {
+        "user_id": user_id,
+        "full_name": full_name,
+        "role": role,
+        "phone": phone,
+        "temporary_password": temporary_password,
+    }
 
 
 @app.post("/api/dean/staff")
@@ -4950,6 +4962,7 @@ def _create_or_update_student_account(
         "full_name": full_name,
         "department": department,
         "division": fields["division"] or (existing["division"] if existing else ""),
+        "phone": fields["phone"] or (dict(existing).get("phone", "") if existing else ""),
         "roll_id": ble_roll_id,
         "ble_roll_id": ble_roll_id,
     }
@@ -5185,7 +5198,7 @@ def _import_onboarding_students_sync(raw: bytes, college_id: str) -> dict:
     try:
         existing_rows = db_exec(
             conn,
-            "SELECT user_id, role, password, division, ble_roll_id FROM users WHERE college_id = ?",
+            "SELECT user_id, role, password, division, ble_roll_id, phone FROM users WHERE college_id = ?",
             (college_id,),
         ).fetchall()
         existing_by_uid = {
@@ -5209,6 +5222,7 @@ def _import_onboarding_students_sync(raw: bytes, college_id: str) -> dict:
                     "password": PASSWORD_HASH_PREFIX,
                     "division": account.get("division", ""),
                     "ble_roll_id": account.get("ble_roll_id", 0),
+                    "phone": account.get("phone", ""),
                 }
                 accounts.append(account)
             except HTTPException as error:
@@ -5262,9 +5276,20 @@ def reset_onboarding_student_password(user_id: str, request: Request):
         )
         if result.rowcount != 1:
             raise HTTPException(status_code=404, detail="Student account not found.")
+        student = db_exec(
+            conn,
+            "SELECT full_name, phone FROM users WHERE college_id = ? AND UPPER(user_id) = ?",
+            (ACTIVE_COLLEGE_ID.get(), student_id),
+        ).fetchone()
         conn.commit()
         invalidate_user_cache(student_id)
-        return {"success": True, "user_id": student_id, "temporary_password": temporary_password}
+        return {
+            "success": True,
+            "user_id": student_id,
+            "full_name": student["full_name"],
+            "phone": student["phone"],
+            "temporary_password": temporary_password,
+        }
     except HTTPException:
         conn.rollback()
         raise
@@ -5282,7 +5307,7 @@ def list_onboarding_password_reset_requests(request: Request):
             conn,
             """
             SELECT r.request_id, r.student_id, r.status, r.created_at, u.full_name,
-                   u.department, u.year, u.division
+                   u.department, u.year, u.division, u.phone
             FROM student_password_reset_requests r
             LEFT JOIN users u
               ON u.college_id = r.college_id AND UPPER(u.user_id) = UPPER(r.student_id)
@@ -5326,6 +5351,11 @@ def issue_requested_student_password(request_id: str, request: Request):
         )
         if updated.rowcount != 1:
             raise HTTPException(status_code=404, detail="Student account not found.")
+        student = db_exec(
+            conn,
+            "SELECT full_name, phone FROM users WHERE college_id = ? AND UPPER(user_id) = ?",
+            (ACTIVE_COLLEGE_ID.get(), student_id),
+        ).fetchone()
         db_exec(
             conn,
             """
@@ -5353,6 +5383,8 @@ def issue_requested_student_password(request_id: str, request: Request):
         return {
             "success": True,
             "user_id": student_id,
+            "full_name": student["full_name"],
+            "phone": student["phone"],
             "temporary_password": temporary_password,
         }
     except HTTPException:
@@ -10465,10 +10497,11 @@ def _sync_provisioned_classroom_beacon(
             conn,
             """
             UPDATE attendance_v2_beacons
-            SET name = ?, is_active = 1, beacon_code = ?, signing_secret_enc = ?
+            SET name = ?, is_active = 1, beacon_code = ?, signing_secret_enc = ?,
+                room_secret_enc = ?
             WHERE college_id = ? AND id = ?
             """,
-            (room_id, beacon_code, signing_secret_enc, college_id, beacon_id),
+            (room_id, beacon_code, signing_secret_enc, signing_secret_enc, college_id, beacon_id),
         )
         return beacon_id, beacon_code, signing_secret
 
@@ -10478,9 +10511,9 @@ def _sync_provisioned_classroom_beacon(
         """
         INSERT INTO attendance_v2_beacons
             (college_id, tenant_id, id, name, scope, owner_id, uuid, major, minor,
-             min_rssi, beacon_code, signing_secret_enc, hostel_block, wing_name,
+             min_rssi, beacon_code, signing_secret_enc, room_secret_enc, hostel_block, wing_name,
              is_active, created_at)
-        VALUES (?, ?, ?, ?, 'CLASS', ?, ?, 1, 1, -78, ?, ?, '', '', 1, ?)
+        VALUES (?, ?, ?, ?, 'CLASS', ?, ?, 1, 1, -78, ?, ?, ?, '', '', 1, ?)
         """,
         (
             college_id,
@@ -10490,6 +10523,7 @@ def _sync_provisioned_classroom_beacon(
             actor_user_id or "ADMIN",
             str(uuid.uuid4()),
             beacon_code,
+            signing_secret_enc,
             signing_secret_enc,
             now,
         ),

@@ -1,38 +1,35 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { motion } from 'framer-motion';
-import { swrApiGet } from '../api';
+import { CloudUpload, RefreshCw, WifiOff } from 'lucide-react';
+import { apiFetch } from '../api';
 import { enqueueOfflineMutation, getOfflineQueueCount, replayOfflineQueue } from '../utils/offlineQueue';
-import { readSwrCache } from '../utils/swrCache';
-import { probeServerHealth } from '../utils/networkHealth';
 import {
-  endAndDumpClassroomSession,
-  formatBeaconRssi,
-  hasBluetoothPairSupport,
-  hasLiveBleScanSupport,
-  isRealRssi,
-  mergeRetainedBeacons,
-  pairClassroomBeacon,
+  acknowledgeReverseBeaconBatch,
   scanClassroomBeacons,
-  startClassroomSession,
-  syncBeaconClock,
+  writeReverseBeaconActivation,
+  readReverseBeaconBatch,
 } from '../utils/classroomBle';
-import { Button, Card, ProgressBar, StatusPill } from './ui/DesignSystem';
-import { Input, ShimmerSkeleton } from './ui/primitives';
+import { Button, Card, StatusPill } from './ui/DesignSystem';
+import { FacultyAttendanceReports } from './AttendanceOnlyPortals';
 
-const TICKET_CACHE_KEY = 'classroom_ble_faculty_ticket_v1';
-const HISTORY_CACHE_KEY = 'classroom_ble_faculty_sessions_v1';
-const DEFAULT_SECTIONS = ['A', 'B', 'C', 'D'];
+const FACULTY_QUERY_INTERVAL_MS = 4000;
+const SYNC_BATCH_PATH = '/api/attendance-v2/faculty/sync-esp-batch';
 
-function makeSessionId() {
-  const bytes = new Uint8Array(8);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+async function getJson(apiUrl, path) {
+  const response = await apiFetch(`${apiUrl}${path}`, {
+    method: 'GET',
+    suppressNetworkErrorBanner: true,
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data.detail || `Request failed (${response.status}).`);
+  }
+  return data;
 }
 
-function formatElapsed(startedAt, now) {
-  if (!startedAt) return '00:00';
-  const seconds = Math.max(0, Math.floor((now - startedAt) / 1000));
-  return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+function normalizeRoomName(value) {
+  return String(value || '').trim().replace(/^vidyut-/i, '').toLowerCase();
 }
 
 export default function FacultyAttendancePortal({
@@ -41,549 +38,656 @@ export default function FacultyAttendancePortal({
   adminView = false,
   suggestedCourseCode = '',
   suggestedSection = '',
-  suggestedCourses = [],
-  suggestedSections = [],
-  liveSessions = [],
   externalActiveSession = null,
-  onExternalSessionEnd = null,
 }) {
-  const [beacons, setBeacons] = useState([]);
-  const beaconsRef = useRef([]);
-  const [ticket, setTicket] = useState(() => readSwrCache(TICKET_CACHE_KEY, { maxAgeMs: 86400000 })?.data || null);
-  const [sessions, setSessions] = useState(() => readSwrCache(HISTORY_CACHE_KEY)?.data?.sessions || []);
-  const [selectedBeacon, setSelectedBeacon] = useState(null);
-  const [courseCode, setCourseCode] = useState('');
-  const [section, setSection] = useState('');
-  const courseCodeEditedRef = useRef(false);
-  const sectionEditedRef = useRef(false);
-  const prevSuggestedCourseRef = useRef('');
-  const prevSuggestedSectionRef = useRef('');
+  const queryClient = useQueryClient();
+  const facultyId = String(user?.user_id || '').toUpperCase();
+  const [activeTab, setActiveTab] = useState('sessions');
+  const [courseId, setCourseId] = useState('');
+  const [groupKey, setGroupKey] = useState('');
+  const [beaconId, setBeaconId] = useState('');
+  const [discoveredNodes, setDiscoveredNodes] = useState([]);
   const [activeSession, setActiveSession] = useState(null);
   const [loading, setLoading] = useState('');
-  const loadingRef = useRef('');
-  const scanInFlightRef = useRef(false);
-  const [scanAttempted, setScanAttempted] = useState(false);
-  const [isOnline, setIsOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine !== false));
-  const [forceOffline, setForceOffline] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [now, setNow] = useState(() => Date.now());
-  const minRssi = -68;
+  const [offlineQueueCount, setOfflineQueueCount] = useState(0);
 
-  const effectiveActiveSession = activeSession || externalActiveSession;
-
-  const checkHealth = useCallback(async () => {
-    const result = await probeServerHealth(apiUrl, 2500);
-    setIsOnline(result.online);
-    return result.online;
-  }, [apiUrl]);
-
-  useEffect(() => {
-    void checkHealth();
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void checkHealth();
-    }, 15000);
-    const onOnline = () => void checkHealth();
-    const onOffline = () => setIsOnline(false);
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener('online', onOnline);
-      window.removeEventListener('offline', onOffline);
-    };
-  }, [checkHealth]);
-
-  const activeLiveCourse = useMemo(
-    () => String(liveSessions?.[0]?.course_code || '').trim(),
-    [liveSessions],
+  const queryKey = useMemo(
+    () => ['faculty', 'attendance-v2', facultyId, apiUrl],
+    [apiUrl, facultyId],
   );
-  const activeLiveSection = useMemo(
-    () => String(liveSessions?.[0]?.division || '').replace(/^division\s+/i, '').trim(),
-    [liveSessions],
-  );
+  const {
+    data: portalData,
+    isFetching,
+    refetch,
+    error: queryError,
+  } = useQuery({
+    queryKey,
+    enabled: Boolean(apiUrl && facultyId),
+    refetchInterval: FACULTY_QUERY_INTERVAL_MS,
+    queryFn: async () => {
+      const [courses, beacons, groups, sessions] = await Promise.all([
+        getJson(apiUrl, '/api/attendance-v2/courses'),
+        getJson(apiUrl, '/api/attendance-v2/beacons?scope=CLASS'),
+        getJson(apiUrl, '/api/attendance-v2/directory/class-groups'),
+        getJson(apiUrl, '/api/attendance-v2/faculty/active-sessions'),
+      ]);
+      return { courses, beacons, groups, sessions };
+    },
+  });
+
+  const courses = Array.isArray(portalData?.courses) ? portalData.courses : [];
+  const beacons = Array.isArray(portalData?.beacons) ? portalData.beacons : [];
+  const groups = Array.isArray(portalData?.groups) ? portalData.groups : [];
+  const sessions = Array.isArray(portalData?.sessions) ? portalData.sessions : [];
+  const effectiveSession = activeSession || sessions[0] || externalActiveSession;
+  const assignedCourses = useMemo(() => (
+    courses.filter((course) => adminView || !course.faculty_id || String(course.faculty_id).toUpperCase() === facultyId)
+  ), [adminView, courses, facultyId]);
+
+  const selectedCourse = assignedCourses.find((course) => course.id === courseId) || null;
+  const selectedGroup = groups.find((group) => (
+    `${group.department}|${group.year}|${group.division}` === groupKey
+  )) || null;
+  const selectedBeacon = beacons.find((beacon) => beacon.id === beaconId) || null;
+  const selectedNode = discoveredNodes.find((node) => (
+    normalizeRoomName(node.room_id) === normalizeRoomName(selectedBeacon?.name)
+  )) || null;
 
   useEffect(() => {
-    const next = String(suggestedCourseCode || activeLiveCourse || '').trim();
-    const prev = prevSuggestedCourseRef.current;
-    prevSuggestedCourseRef.current = next;
-    if (!next || next === prev) return;
-    if (!prev && courseCodeEditedRef.current) return;
-    courseCodeEditedRef.current = false;
-    setCourseCode(next);
-  }, [activeLiveCourse, suggestedCourseCode]);
+    if (courseId || !assignedCourses.length) return;
+    const suggested = assignedCourses.find((course) => (
+      String(course.code || '').toLowerCase() === String(suggestedCourseCode || '').toLowerCase()
+    ));
+    setCourseId((suggested || assignedCourses[0]).id);
+  }, [assignedCourses, courseId, suggestedCourseCode]);
 
   useEffect(() => {
-    const next = String(suggestedSection || activeLiveSection || ticket?.assigned_sections?.[0] || '').trim();
-    const prev = prevSuggestedSectionRef.current;
-    prevSuggestedSectionRef.current = next;
-    if (!next || next === prev) return;
-    if (!prev && sectionEditedRef.current) return;
-    sectionEditedRef.current = false;
-    setSection(next);
-  }, [activeLiveSection, suggestedSection, ticket?.assigned_sections]);
-
-  const facultyId = String(user?.user_id || ticket?.faculty_id || '').toUpperCase();
-  const courseOptions = useMemo(() => {
-    const seen = new Set();
-    const items = [];
-    const add = (code, title = '') => {
-      const normalized = String(code || '').trim();
-      if (!normalized) return;
-      const key = normalized.toUpperCase();
-      if (seen.has(key)) return;
-      seen.add(key);
-      items.push({ code: normalized, title: String(title || '').trim() });
-    };
-    for (const course of (Array.isArray(ticket?.assigned_courses) ? ticket.assigned_courses : [])) {
-      add(course.course_code || course.code, course.title || course.name);
-    }
-    for (const course of (Array.isArray(suggestedCourses) ? suggestedCourses : [])) {
-      add(course.course_code || course.code, course.title || course.name);
-    }
-    if (suggestedCourseCode) add(suggestedCourseCode);
-    if (activeLiveCourse) add(activeLiveCourse);
-    if (ticket?.department) add(ticket.department, 'Department fallback');
-    return items;
-  }, [activeLiveCourse, suggestedCourseCode, suggestedCourses, ticket?.assigned_courses, ticket?.department]);
-
-  const sectionOptions = useMemo(() => {
-    const seen = new Set();
-    const items = [];
-    const add = (val) => {
-      const cleaned = String(val || '').replace(/^division\s+/i, '').trim();
-      if (!cleaned) return;
-      const key = cleaned.toUpperCase();
-      if (seen.has(key)) return;
-      seen.add(key);
-      items.push(cleaned);
-    };
-    if (suggestedSection) add(suggestedSection);
-    if (activeLiveSection) add(activeLiveSection);
-    for (const item of (Array.isArray(ticket?.assigned_sections) ? ticket.assigned_sections : [])) add(item);
-    for (const item of (Array.isArray(suggestedSections) ? suggestedSections : [])) add(item);
-    for (const item of DEFAULT_SECTIONS) add(item);
-    return items;
-  }, [activeLiveSection, suggestedSection, suggestedSections, ticket?.assigned_sections]);
-
-  const loadTicket = useCallback(async () => {
-    const cached = readSwrCache(TICKET_CACHE_KEY, { maxAgeMs: 86400000 });
-    try {
-      await swrApiGet(`${apiUrl}/api/faculty/beacon-ticket`, {
-        cacheKey: TICKET_CACHE_KEY,
-        maxAgeMs: 86400000,
-        suppressNetworkErrorBanner: true,
-        onData: (data) => setTicket(data),
-      });
-    } catch (requestError) {
-      if (!cached?.data) setError(`Faculty ticket is not available yet: ${requestError.message}`);
-      else setNotice('Using the cached faculty ticket. Refresh it before it expires.');
-    }
-  }, [apiUrl]);
-
-  const loadHistory = useCallback(async () => {
-    const cached = readSwrCache(HISTORY_CACHE_KEY, { maxAgeMs: 60000 });
-    try {
-      await swrApiGet(`${apiUrl}/api/faculty/classroom-sessions`, {
-        cacheKey: HISTORY_CACHE_KEY,
-        maxAgeMs: 60000,
-        suppressNetworkErrorBanner: true,
-        onData: (data) => setSessions(data.sessions || []),
-      });
-    } catch (requestError) {
-      if (!cached?.data) setError((current) => current || `Session history could not be refreshed: ${requestError.message}`);
-    }
-  }, [apiUrl]);
+    if (beaconId || !beacons.length) return;
+    const preferred = selectedCourse?.default_beacon_id;
+    setBeaconId(beacons.find((beacon) => beacon.id === preferred)?.id || beacons[0].id);
+  }, [beaconId, beacons, selectedCourse]);
 
   useEffect(() => {
-    void loadTicket();
-    void loadHistory();
-  }, [loadHistory, loadTicket]);
+    if (groupKey || !groups.length) return;
+    const preferred = groups.find((group) => (
+      String(group.department || '').toLowerCase() === String(user?.department || '').toLowerCase()
+      && String(group.year || '').toLowerCase() === String(user?.year || '').toLowerCase()
+      && String(group.division || '').toLowerCase() === String(user?.division || suggestedSection || '').toLowerCase()
+    ));
+    if (preferred) setGroupKey(`${preferred.department}|${preferred.year}|${preferred.division}`);
+  }, [groupKey, groups, suggestedSection, user?.department, user?.division, user?.year]);
 
-  useEffect(() => {
-    if (!effectiveActiveSession) return undefined;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [effectiveActiveSession]);
-
-  useEffect(() => {
-    loadingRef.current = loading;
-  }, [loading]);
-
-  const syncUnsyncedBeacons = useCallback((beaconList) => {
-    const unsynced = (beaconList || []).filter((beacon) => beacon && beacon.timeSynced === false && !beacon.simulated);
-    if (!unsynced.length) return;
-    const epochSec = Math.floor(Date.now() / 1000);
-    for (const beacon of unsynced) {
-      void syncBeaconClock({ deviceAddress: beacon.deviceAddress, epochSec }).catch(() => {});
-    }
-  }, []);
-
-  const refreshBeacons = useCallback(async (silent = false) => {
-    if (scanInFlightRef.current) return;
-    scanInFlightRef.current = true;
-    if (!silent) {
-      setError('');
-      setNotice('');
-      setLoading('scan');
-      setScanAttempted(true);
-    }
-    try {
-      const result = await scanClassroomBeacons({ durationMs: 2500 });
-      const pinned = effectiveActiveSession?.deviceAddress ? [effectiveActiveSession.deviceAddress] : [];
-      const mergedBeacons = mergeRetainedBeacons(beaconsRef.current, result.beacons || [], Date.now(), undefined, pinned);
-      beaconsRef.current = mergedBeacons;
-      setBeacons(mergedBeacons);
-      setSelectedBeacon((current) => mergedBeacons.find((beacon) => beacon.deviceAddress === current?.deviceAddress) || mergedBeacons[0] || null);
-      syncUnsyncedBeacons(result.beacons || []);
-      if (mergedBeacons.length > 0) {
-        setNotice((current) => (current === 'No classroom beacons found nearby.' ? '' : current));
-        if (mergedBeacons.some((beacon) => !isRealRssi(beacon.rssi) || beacon.rssi >= minRssi)) {
-          setError((current) => (/No classroom beacons found|Beacon signal is too weak/i.test(current) ? '' : current));
-        }
-      } else if (!silent) {
-        setNotice('No classroom beacons found nearby.');
-      }
-    } catch (scanError) {
-      if (!silent) setError(scanError.message || 'Classroom beacon scan failed.');
-    } finally {
-      scanInFlightRef.current = false;
-      if (!silent) setLoading('');
-    }
-  }, [effectiveActiveSession?.deviceAddress, minRssi, syncUnsyncedBeacons]);
-
-  const connectViaBluetoothPicker = async () => {
+  const refreshNodes = useCallback(async () => {
     setError('');
     setNotice('');
     setLoading('scan');
     try {
-      const result = await pairClassroomBeacon();
-      const pinned = effectiveActiveSession?.deviceAddress ? [effectiveActiveSession.deviceAddress] : [];
-      const mergedBeacons = mergeRetainedBeacons(beaconsRef.current, result.beacons || [], Date.now(), undefined, pinned);
-      beaconsRef.current = mergedBeacons;
-      setBeacons(mergedBeacons);
-      if (result.beacons?.[0]) setSelectedBeacon(result.beacons[0]);
-      setNotice(`Connected to ${result.beacons?.[0]?.room_id || 'classroom beacon'} via Bluetooth.`);
-    } catch (pairError) {
-      setError(pairError.message || 'Bluetooth beacon pairing failed.');
+      const result = await scanClassroomBeacons({ durationMs: 2500, allowSimulator: false });
+      setDiscoveredNodes(result.beacons || []);
+      if (!result.beacons?.length) setNotice('No Vidyut room nodes were found. Move closer and scan again.');
+    } catch (scanError) {
+      setError(scanError.message || 'Could not scan for the classroom ESP32.');
     } finally {
       setLoading('');
     }
-  };
+  }, []);
+
+  const resolveRoomDeviceAddress = useCallback(async (session) => {
+    const roomCode = session?.room_code || session?.roomId;
+    const existingAddress = session?.deviceAddress;
+    if (existingAddress) return existingAddress;
+
+    let matchingNode = discoveredNodes.find((node) => (
+      normalizeRoomName(node.room_id) === normalizeRoomName(roomCode)
+    ));
+    if (!matchingNode) {
+      const result = await scanClassroomBeacons({ durationMs: 1200, allowSimulator: false });
+      const scannedNodes = result.beacons || [];
+      setDiscoveredNodes(scannedNodes);
+      matchingNode = scannedNodes.find((node) => (
+        normalizeRoomName(node.room_id) === normalizeRoomName(roomCode)
+      ));
+    }
+    if (!matchingNode?.deviceAddress) {
+      throw new Error(`Could not find ${roomCode || 'the active room'} over Bluetooth. Scan near its ESP32 and try again.`);
+    }
+    setActiveSession((current) => (
+      current?.sessionId === (session?.sessionId || session?.id)
+        ? { ...current, deviceAddress: matchingNode.deviceAddress }
+        : current
+    ));
+    return matchingNode.deviceAddress;
+  }, [discoveredNodes]);
+
+  const refreshQueueCount = useCallback(async () => {
+    setOfflineQueueCount(await getOfflineQueueCount());
+  }, []);
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      if (!document.hidden && !loadingRef.current) void refreshBeacons(true);
-    }, 15000);
-    return () => window.clearInterval(timer);
-  }, [refreshBeacons]);
+    void refreshQueueCount();
+  }, [refreshQueueCount]);
 
-  const beginSession = async () => {
-    const targetBeacon = selectedBeacon || beacons[0] || null;
-    if (!targetBeacon) return;
-    if (isRealRssi(targetBeacon.rssi) && targetBeacon.rssi < minRssi) {
-      setError(`Beacon signal is too weak (${targetBeacon.rssi} dBm). Move closer (≥ ${minRssi} dBm).`);
+  const startSession = async () => {
+    if (!selectedCourse || !selectedBeacon || !selectedNode?.deviceAddress) {
+      setError('Choose a course and room, then scan and connect to its Vidyut ESP32.');
       return;
     }
-    if (!ticket?.faculty_hmac_ticket || Number(ticket.expires_at) <= Math.floor(Date.now() / 1000)) {
-      setError('A current cached faculty ticket is required to start attendance.');
+    if (!selectedBeacon.is_active || !selectedBeacon.beacon_code) {
+      setError('The selected room beacon must be active and provisioned before attendance can start.');
       return;
     }
-    const resolvedCourse = courseCode.trim() || courseOptions[0]?.code || '';
-    if (!resolvedCourse) {
-      setError('Enter the course code before starting attendance.');
-      return;
-    }
-    if (!courseCode.trim()) setCourseCode(resolvedCourse);
     setLoading('start');
     setError('');
+    setNotice('');
+    let startedSession = null;
     try {
-      const sessionId = makeSessionId();
-      await startClassroomSession({
-        deviceAddress: targetBeacon.deviceAddress,
-        sessionId,
-        facultyId,
-        courseCode: resolvedCourse,
-        expiresAt: Number(ticket.expires_at),
-        facultyTicket: ticket.faculty_hmac_ticket,
-        minRssi,
+      const response = await apiFetch(`${apiUrl}/api/attendance-v2/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scope: 'CLASS',
+          course_id: selectedCourse.id,
+          beacon_id: selectedBeacon.id,
+          ...(selectedGroup ? {
+            department: selectedGroup.department,
+            year: selectedGroup.year,
+            division: selectedGroup.division,
+          } : {}),
+          duration_minutes: 5,
+        }),
       });
-      const updatedBeacons = beaconsRef.current.map((beacon) => (
-        beacon.deviceAddress === targetBeacon.deviceAddress
-          ? { ...beacon, state: 'ACTIVE', sessionId, checkedInCount: 0, lastSeenAt: Date.now() }
-          : beacon
-      ));
-      beaconsRef.current = updatedBeacons;
-      setBeacons(updatedBeacons);
-      setSelectedBeacon((current) => (
-        current?.deviceAddress === targetBeacon.deviceAddress
-          ? { ...current, state: 'ACTIVE', sessionId, checkedInCount: 0 }
-          : current
-      ));
+      const responseData = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(responseData.detail || `Session start failed (${response.status}).`);
+      const nestedActivation = responseData.activation
+        && typeof responseData.activation === 'object'
+        && !Array.isArray(responseData.activation)
+        ? responseData.activation
+        : {};
+      const activation = { ...responseData, ...nestedActivation };
+      const sessionId = activation.session_id || activation.id || responseData.session_id || responseData.id;
+      const signedActivation = {
+        id: sessionId,
+        session_id: sessionId,
+        beacon_id: activation.beacon_id,
+        room_code: activation.room_code,
+        session_nonce: activation.session_nonce,
+        ble_nonce: activation.ble_nonce,
+        expires_at: activation.expires_at,
+        started_at: activation.started_at || responseData.started_at,
+        room_sig: activation.room_sig,
+        activation_sig: activation.activation_sig || activation.room_sig,
+      };
+      if (
+        !sessionId
+        || !signedActivation.beacon_id
+        || !signedActivation.room_code
+        || !signedActivation.session_nonce
+        || !signedActivation.ble_nonce
+        || !signedActivation.expires_at
+        || !signedActivation.room_sig
+        || !signedActivation.activation_sig
+      ) {
+        throw new Error('The server did not return a complete signed room activation.');
+      }
+      startedSession = signedActivation;
+      await writeReverseBeaconActivation({
+        deviceAddress: selectedNode.deviceAddress,
+        activationPayload: signedActivation,
+        minRssi: -80,
+      });
       setActiveSession({
+        ...signedActivation,
         sessionId,
-        roomId: targetBeacon.room_id,
-        courseCode: resolvedCourse,
-        section: section.trim(),
-        startedAt: Date.now(),
-        deviceAddress: targetBeacon.deviceAddress,
-        simulated: Boolean(targetBeacon.simulated),
+        roomId: signedActivation.room_code,
+        courseCode: selectedCourse.code,
+        courseTitle: selectedCourse.title,
+        section: selectedGroup?.division || '',
+        deviceAddress: selectedNode.deviceAddress,
+        startedAt: Date.parse(signedActivation.started_at || new Date().toISOString()),
       });
-      setNotice(`Attendance started in ${targetBeacon.room_id}.`);
+      setNotice(`Attendance started in ${signedActivation.room_code}.`);
+      await queryClient.invalidateQueries({ queryKey });
     } catch (startError) {
-      setError(startError.message || 'The beacon did not start attendance.');
+      if (startedSession?.id) {
+        try {
+          const closeResponse = await apiFetch(
+            `${apiUrl}/api/attendance-v2/sessions/${encodeURIComponent(startedSession.id)}/close`,
+            { method: 'POST' },
+          );
+          if (!closeResponse.ok) {
+            const closeData = await closeResponse.json().catch(() => ({}));
+            throw new Error(closeData.detail || `Session rollback failed (${closeResponse.status}).`);
+          }
+        } catch (closeError) {
+          setError(`${startError.message} The server session could not be rolled back: ${closeError.message}`);
+          setLoading('');
+          return;
+        }
+      }
+      setError(startError.message || 'Could not start attendance on the room device.');
     } finally {
       setLoading('');
     }
   };
 
-  const endSession = async () => {
-    if (!effectiveActiveSession) return;
-    const matchedBeacon = beaconsRef.current.find((b) => b.deviceAddress === effectiveActiveSession.deviceAddress) || selectedBeacon;
-    if (matchedBeacon && isRealRssi(matchedBeacon.rssi) && matchedBeacon.rssi < minRssi) {
-      setError(`Reconnect to the classroom beacon with a signal of at least ${minRssi} dBm to offload.`);
+  const syncRoomBatch = async () => {
+    const sessionId = effectiveSession?.sessionId || effectiveSession?.session_id || effectiveSession?.id;
+    const roomCode = effectiveSession?.room_code || effectiveSession?.roomId;
+    const sessionNonce = effectiveSession?.session_nonce;
+    if (!sessionId || !roomCode || !sessionNonce) {
+      setError('The active session is missing its signed room activation. Refresh the session and try again.');
       return;
     }
-    if (!ticket?.faculty_hmac_ticket) {
-      setError('The cached faculty ticket is missing; the beacon dump has not been acknowledged.');
-      return;
-    }
-    setLoading('dump');
+    setLoading('sync');
     setError('');
     setNotice('');
     try {
-      const dump = await endAndDumpClassroomSession({
-        deviceAddress: effectiveActiveSession.deviceAddress,
-        sessionId: effectiveActiveSession.sessionId,
-        facultyId,
-        expiresAt: Number(ticket.expires_at),
-        facultyTicket: ticket.faculty_hmac_ticket,
-        minRssi,
+      const deviceAddress = await resolveRoomDeviceAddress(effectiveSession);
+      const batch = await readReverseBeaconBatch({
+        deviceAddress,
+        sessionId,
+        sessionNonce,
+        minRssi: -80,
       });
-      const batch = {
-        session_id: effectiveActiveSession.sessionId,
-        room_id: effectiveActiveSession.roomId,
-        course_code: effectiveActiveSession.courseCode,
-        section: effectiveActiveSession.section,
-        started_at: new Date(effectiveActiveSession.startedAt).toISOString(),
-        ended_at: new Date().toISOString(),
-        records: dump.records || [],
-        raw_payload: dump.rawPayload || '',
-        simulated: Boolean(dump.simulated),
+      if (!Array.isArray(batch.detections) || !batch.detections.length) {
+        setNotice('No verified student detections are waiting in this room.');
+        return;
+      }
+      const payload = {
+        session_id: sessionId,
+        room_code: roomCode,
+        started_at: effectiveSession?.started_at || effectiveSession?.startedAt
+          ? new Date(effectiveSession.started_at || effectiveSession.startedAt).toISOString()
+          : undefined,
+        session_nonce: sessionNonce,
+        esp_batch_sig: batch.esp_batch_sig,
+        detections: batch.detections,
       };
-      if (dump.simulated) {
-        localStorage.setItem(
-          `classroom_ble_simulator_dump_${effectiveActiveSession.sessionId}`,
-          JSON.stringify(batch),
-        );
-        setNotice(`Browser simulator offloaded ${dump.count} sample records locally. Simulated records are not sent as verified attendance.`);
-      } else {
+      const body = JSON.stringify(payload);
+      const enqueue = async () => {
         await enqueueOfflineMutation({
-          url: `${apiUrl}/api/classroom-attendance/sync-batch`,
+          url: `${apiUrl}${SYNC_BATCH_PATH}`,
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(batch),
+          body,
         });
-        if (navigator.onLine !== false) await replayOfflineQueue();
-        const remaining = await getOfflineQueueCount();
-        setNotice(remaining
-          ? `Offloaded ${dump.count} records. Saved for automatic sync (${remaining} queued).`
-          : `Offloaded ${dump.count} records and synchronized them.`);
+        await acknowledgeReverseBeaconBatch({
+          deviceAddress,
+          sessionId,
+          sessionNonce,
+          batchAckSig: batch.esp_batch_sig,
+          minRssi: -80,
+        });
+        await refreshQueueCount();
+      };
+
+      if (navigator.onLine === false) {
+        await enqueue();
+        setNotice(`Saved ${batch.detections.length} detections on this phone for sync when online.`);
+        return;
       }
-      const updatedBeacons = beaconsRef.current.map((beacon) => (
-        beacon.deviceAddress === effectiveActiveSession.deviceAddress
-          ? { ...beacon, state: 'IDLE', sessionId: '0000000000000000', checkedInCount: 0 }
-          : beacon
-      ));
-      beaconsRef.current = updatedBeacons;
-      setBeacons(updatedBeacons);
-      setActiveSession(null);
-      onExternalSessionEnd?.();
-      await loadHistory();
-      await refreshBeacons(true);
-    } catch (dumpError) {
-      setError(dumpError.message || 'The beacon dump could not be safely saved.');
+      let response;
+      try {
+        response = await apiFetch(`${apiUrl}${SYNC_BATCH_PATH}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body,
+          suppressNetworkErrorBanner: true,
+        });
+      } catch (networkError) {
+        if (!(networkError instanceof TypeError) && navigator.onLine !== false) throw networkError;
+        await enqueue();
+        setNotice(`Saved ${batch.detections.length} detections on this phone for sync when online.`);
+        return;
+      }
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        if (response.status >= 500) {
+          await enqueue();
+          setNotice(`Server unavailable. Saved ${batch.detections.length} detections for retry.`);
+          return;
+        }
+        throw new Error(result.detail || `Batch sync failed (${response.status}).`);
+      }
+      await acknowledgeReverseBeaconBatch({
+        deviceAddress,
+        sessionId,
+        sessionNonce,
+        batchAckSig: batch.esp_batch_sig,
+        minRssi: -80,
+      });
+      await refreshQueueCount();
+      await queryClient.invalidateQueries({ queryKey });
+      await refetch();
+      setNotice(
+        `Synced ${result.synced_count} students; ${result.already_present_count} already present; ${result.skipped_count} skipped.`,
+      );
+    } catch (syncError) {
+      setError(syncError.message || 'Room batch sync failed.');
     } finally {
       setLoading('');
     }
   };
 
-  const nearestBeacon = selectedBeacon || beacons[0] || null;
-  const [renderTs] = useState(() => Math.floor(Date.now() / 1000));
-  const ticketValid = Boolean(ticket?.faculty_hmac_ticket && Number(ticket.expires_at) > renderTs);
-  const weakBeacon = Boolean(nearestBeacon && isRealRssi(nearestBeacon.rssi) && nearestBeacon.rssi < minRssi);
-  const effectiveOnline = isOnline && !forceOffline;
+  const resendRoomActivation = async () => {
+    const sessionId = effectiveSession?.sessionId || effectiveSession?.session_id || effectiveSession?.id;
+    const roomCode = effectiveSession?.room_code || effectiveSession?.roomId;
+    const activationPayload = {
+      ...effectiveSession,
+      id: sessionId,
+      session_id: sessionId,
+      room_code: roomCode,
+      session_nonce: effectiveSession?.session_nonce,
+      beacon_id: effectiveSession?.beacon_id,
+      ble_nonce: effectiveSession?.ble_nonce,
+      expires_at: effectiveSession?.expires_at,
+      room_sig: effectiveSession?.room_sig,
+      activation_sig: effectiveSession?.activation_sig,
+    };
+    if (
+      !sessionId
+      || !roomCode
+      || !activationPayload.session_nonce
+      || !activationPayload.beacon_id
+      || !activationPayload.ble_nonce
+      || !activationPayload.expires_at
+      || !activationPayload.room_sig
+      || !activationPayload.activation_sig
+    ) {
+      setError('The active session does not include a complete signed room activation.');
+      return;
+    }
+    setLoading('activation');
+    setError('');
+    setNotice('');
+    try {
+      const deviceAddress = await resolveRoomDeviceAddress(effectiveSession);
+      await writeReverseBeaconActivation({
+        deviceAddress,
+        activationPayload,
+        minRssi: -80,
+      });
+      setNotice(`Room activation resent to ${roomCode}.`);
+    } catch (activationError) {
+      setError(activationError.message || 'Could not resend the room activation.');
+    } finally {
+      setLoading('');
+    }
+  };
+
+  const closeSession = async () => {
+    const sessionId = effectiveSession?.sessionId || effectiveSession?.session_id || effectiveSession?.id;
+    if (!sessionId) return;
+    setLoading('close');
+    setError('');
+    try {
+      const response = await apiFetch(
+        `${apiUrl}/api/attendance-v2/sessions/${encodeURIComponent(sessionId)}/close`,
+        { method: 'POST' },
+      );
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.detail || `Could not close the session (${response.status}).`);
+      if (effectiveSession?.course_id) setCourseId(effectiveSession.course_id);
+      if (effectiveSession?.beacon_id) setBeaconId(effectiveSession.beacon_id);
+      if (effectiveSession?.department && effectiveSession?.year && effectiveSession?.division) {
+        setGroupKey(`${effectiveSession.department}|${effectiveSession.year}|${effectiveSession.division}`);
+      }
+      setActiveSession(null);
+      queryClient.setQueryData(queryKey, (current) => current && ({
+        ...current,
+        sessions: (current.sessions || []).filter(
+          (session) => (session.session_id || session.id) !== sessionId,
+        ),
+      }));
+      setNotice(`Attendance session closed. ${Number(result.present_count || 0)} present.`);
+      await queryClient.invalidateQueries({ queryKey });
+    } catch (closeError) {
+      setError(closeError.message || 'Could not close the attendance session.');
+    } finally {
+      setLoading('');
+    }
+  };
+
+  const openSessionForRoom = sessions.find((session) => (
+    (session.session_id || session.id) === (effectiveSession?.sessionId || effectiveSession?.id)
+  ));
+  const presentCount = Number(openSessionForRoom?.present_count ?? effectiveSession?.present_count ?? 0);
+  const effectiveRoomName = effectiveSession?.room_code || effectiveSession?.roomId || selectedBeacon?.name;
 
   return (
     <motion.div
       initial={{ opacity: 0, y: 6 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.18 }}
-      className="mx-auto grid w-full max-w-2xl gap-4 px-4 pb-28"
+      className="mx-auto grid w-full max-w-2xl min-w-0 box-border gap-4 px-4 pb-8"
     >
-      <Card className="ptm-card rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-        <div className="ptm-row-between" style={{ alignItems: 'center', marginBottom: 8 }}>
-          <div className="ptm-section-title" style={{ marginBottom: 0 }}>
-            {adminView ? 'Academics / Classroom BLE' : 'Classroom BLE Attendance'}
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <StatusPill tone={effectiveOnline ? 'success' : 'warning'}>
-              {effectiveOnline
-                ? 'Online Mode'
-                : (ticketValid ? 'Offline BLE Mode · Cached Ticket Ready' : 'Offline BLE Mode · Ticket Unavailable')}
-            </StatusPill>
-          </div>
-        </div>
-        <div className="ptm-row-between" style={{ alignItems: 'center', marginBottom: 10 }}>
-          <p className="ptm-list-sub" style={{ margin: 0 }}>
-            Start sessions and offload beacon records seamlessly online or over Bluetooth.
-          </p>
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={forceOffline}
-              onChange={(event) => setForceOffline(event.target.checked)}
-            />
-            Force Offline BLE Mode
-          </label>
-        </div>
-        <div className="ptm-list-row">
-          <div className="ptm-list-main">
-            <div className="ptm-list-title">Offline faculty ticket</div>
-            <div className="ptm-list-sub tabular-nums">
-              {ticketValid
-                ? `Valid until ${new Date(Number(ticket.expires_at) * 1000).toLocaleString()}`
-                : 'No unexpired ticket cached'}
-            </div>
-          </div>
-          <Button type="button" variant="secondary" onClick={loadTicket} disabled={loading !== ''}>Refresh ticket</Button>
-        </div>
-        {error && <div className="ptm-alert-error" role="alert">{error}</div>}
-        {notice && <div className="ptm-alert-success" role="status">{notice}</div>}
-
-        <div className="my-4 grid gap-3">
-          <div className="grid grid-cols-2 gap-3">
-            <label className="grid gap-1.5 text-sm font-semibold text-[var(--text-primary)]">
-              <span>Course code</span>
-              <Input
-                list="classroom-courses"
-                value={courseCode}
-                onChange={(event) => {
-                  courseCodeEditedRef.current = true;
-                  setCourseCode(event.target.value);
-                }}
-                placeholder="Select or enter course"
-              />
-              <datalist id="classroom-courses">
-                {courseOptions.map((course) => (
-                  <option key={course.code} value={course.code}>
-                    {course.title || course.code}
-                  </option>
-                ))}
-              </datalist>
-            </label>
-            <label className="grid gap-1.5 text-sm font-semibold text-[var(--text-primary)]">
-              <span>Section</span>
-              <Input
-                list="classroom-sections"
-                value={section}
-                onChange={(event) => {
-                  sectionEditedRef.current = true;
-                  setSection(event.target.value);
-                }}
-                placeholder="A"
-              />
-              <datalist id="classroom-sections">
-                {sectionOptions.map((item) => (
-                  <option key={item} value={item}>{item}</option>
-                ))}
-              </datalist>
-            </label>
-          </div>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <Button type="button" variant="secondary" className="w-full" onClick={() => refreshBeacons()} disabled={loading !== ''}>
-              {loading === 'scan' ? 'Scanning…' : 'Scan classroom beacons'}
-            </Button>
-            {((scanAttempted && beacons.length === 0) || !hasLiveBleScanSupport()) && hasBluetoothPairSupport() && (
-              <Button type="button" variant="secondary" className="w-full" onClick={connectViaBluetoothPicker} disabled={loading !== ''}>
-                Pair beacon via Bluetooth
-              </Button>
-            )}
-          </div>
-        </div>
-
-        {loading === 'scan' && beacons.length === 0 && (
-          <div className="my-3 grid gap-2">
-            <ShimmerSkeleton className="h-14 w-full" />
-          </div>
-        )}
-
-        {beacons.length > 0 && (
-          <div className="ptm-list">
-            {beacons.map((beacon) => {
-              const isSelected = selectedBeacon?.deviceAddress === beacon.deviceAddress;
-              const rssiKnown = isRealRssi(beacon.rssi);
-              const inRange = !rssiKnown || beacon.rssi >= minRssi;
-              const proximity = rssiKnown ? Math.max(0, Math.min(100, Math.round(((beacon.rssi + 100) / 40) * 100))) : 75;
-              return (
-                <button
-                  type="button"
-                  className="ptm-list-row"
-                  key={beacon.deviceAddress}
-                  onClick={() => setSelectedBeacon(beacon)}
-                  aria-pressed={isSelected}
-                  style={{ textAlign: 'left', width: '100%', border: 0, background: isSelected ? 'var(--accent-soft)' : 'transparent' }}
-                >
-                  <div className="ptm-list-main">
-                    <div className="ptm-list-title">{beacon.room_id} · {beacon.state}</div>
-                    <div className="ptm-list-sub tabular-nums">
-                      {beacon.checkedInCount} checked in · {formatBeaconRssi(beacon.rssi)}
-                      {beacon.beacon_code ? ` · Code ${beacon.beacon_code}` : ''}
-                      {beacon.simulated ? ' · browser simulator' : ''}
-                    </div>
-                    <ProgressBar value={proximity} label={`${beacon.room_id} BLE signal strength`} />
-                  </div>
-                  <StatusPill tone={inRange ? 'success' : 'warning'}>
-                    {inRange ? (rssiKnown ? 'In range' : 'Connected') : `Move closer (≥ ${minRssi} dBm)`}
-                  </StatusPill>
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        {effectiveActiveSession ? (
-          <motion.div
-            initial={{ opacity: 0, scale: 0.98 }}
-            animate={{ opacity: 1, scale: 1 }}
-            className="ptm-card mt-4 rounded-2xl border border-[var(--border-subtle)]"
+      <nav
+        className="grid w-full grid-cols-3 gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1"
+        aria-label="Faculty attendance sections"
+        role="tablist"
+      >
+        {[
+          { id: 'sessions', label: 'Sessions' },
+          { id: 'subjects', label: 'Subjects' },
+          { id: 'reports', label: 'Reports' },
+        ].map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            role="tab"
+            className={`min-w-0 truncate rounded-lg px-2 py-2 text-xs font-semibold ${
+              activeTab === item.id
+                ? 'bg-[var(--bg-canvas)] text-[var(--text-primary)] shadow-sm'
+                : 'text-[var(--text-secondary)]'
+            }`}
+            aria-selected={activeTab === item.id}
+            onClick={() => setActiveTab(item.id)}
           >
-            <div className="ptm-section-title">Attendance active · {effectiveActiveSession.roomId}</div>
-            <div className="ptm-list-sub tabular-nums">{effectiveActiveSession.courseCode} · {formatElapsed(effectiveActiveSession.startedAt, now)} · {selectedBeacon?.checkedInCount || 0} checked in</div>
-            <Button type="button" variant="danger" className="mt-3 w-full" onClick={endSession} disabled={loading !== ''}>
-              {loading === 'dump' ? 'Offloading from beacon…' : 'End & Offload from Beacon'}
-            </Button>
-          </motion.div>
-        ) : (
-          <Button type="button" className="w-full" onClick={beginSession} disabled={!ticketValid || !nearestBeacon || weakBeacon || loading !== ''}>
-            {loading === 'start' ? 'Starting…' : 'Start Attendance'}
-          </Button>
-        )}
-      </Card>
+            {item.label}
+          </button>
+        ))}
+      </nav>
 
-      <Card className="ptm-card rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-        <div className="ptm-section-title">Synced classroom sessions</div>
-        {sessions.length === 0
-          ? <p className="ptm-list-sub">No synced BLE sessions yet.</p>
-          : <div className="ptm-list">{sessions.map((session) => (
-            <div className="ptm-list-row" key={session.session_id}>
-              <div className="ptm-list-main">
-                <div className="ptm-list-title">{session.course_code} · {session.room_id}</div>
-                <div className="ptm-list-sub tabular-nums">{session.started_at} · {session.verified_count}/{session.total_packets} verified · {session.flagged_count} flagged</div>
+      {activeTab === 'sessions' && (
+        <Card className="ptm-card w-full max-w-full min-w-0 box-border rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+        <div className="flex min-w-0 items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h2 className="ptm-section-title mb-0">Reverse BLE Attendance</h2>
+            <p className="ptm-list-sub mt-2">
+              Activate the ESP32 and collect signed detections without room Wi-Fi.
+            </p>
+          </div>
+          <StatusPill
+            className="shrink-0 whitespace-nowrap"
+            tone={navigator.onLine === false ? 'warning' : 'success'}
+          >
+            {navigator.onLine === false ? 'Offline queue ready' : 'Online'}
+          </StatusPill>
+        </div>
+        {error && <div className="ptm-alert-error mt-3" role="alert">{error}</div>}
+        {notice && <div className="ptm-alert-success mt-3" role="status">{notice}</div>}
+        {queryError && !portalData && (
+          <div className="ptm-alert-error mt-3" role="alert">
+            Attendance setup could not be loaded: {queryError.message}
+          </div>
+        )}
+
+        {!effectiveSession ? (
+          <>
+            <div className="mt-4 grid gap-3">
+              <label className="grid gap-1.5 text-sm font-semibold text-[var(--text-primary)]">
+                Course
+                <select
+                  className="box-border min-h-11 w-full max-w-full min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3"
+                  value={courseId}
+                  onChange={(event) => setCourseId(event.target.value)}
+                >
+                  <option value="">Select a course</option>
+                  {assignedCourses.map((course) => (
+                    <option key={course.id} value={course.id}>{course.code} · {course.title}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="grid gap-1.5 text-sm font-semibold text-[var(--text-primary)]">
+                Section
+                <select
+                  className="box-border min-h-11 w-full max-w-full min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3"
+                  value={groupKey}
+                  onChange={(event) => setGroupKey(event.target.value)}
+                >
+                  <option value="">Use the selected course roster</option>
+                  {groups.map((group) => {
+                    const key = `${group.department}|${group.year}|${group.division}`;
+                    return (
+                      <option key={key} value={key}>
+                        {group.department} · {group.year} · {group.division} ({group.student_count})
+                      </option>
+                    );
+                  })}
+                </select>
+              </label>
+              <label className="grid gap-1.5 text-sm font-semibold text-[var(--text-primary)]">
+                Room
+                <select
+                  className="box-border min-h-11 w-full max-w-full min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3"
+                  value={beaconId}
+                  onChange={(event) => setBeaconId(event.target.value)}
+                >
+                  <option value="">Select a room</option>
+                  {beacons.map((beacon) => (
+                    <option key={beacon.id} value={beacon.id}>{beacon.name}</option>
+                  ))}
+                </select>
+              </label>
+              <div className="box-border w-full max-w-full min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-[var(--text-primary)]">Room ESP32</p>
+                    <p className="mt-1 break-words text-[11px] text-[var(--text-secondary)]">
+                      {selectedNode ? `${selectedNode.room_id} · ${selectedNode.rssi ?? 'Signal available'} dBm` : 'Scan for the selected room device.'}
+                    </p>
+                  </div>
+                  <Button
+                    className="shrink-0 whitespace-nowrap"
+                    type="button"
+                    variant="secondary"
+                    onClick={refreshNodes}
+                    disabled={loading !== ''}
+                  >
+                    <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+                    {loading === 'scan' ? 'Scanning…' : 'Scan'}
+                  </Button>
+                </div>
               </div>
             </div>
-          ))}</div>}
-      </Card>
+            <Button
+              type="button"
+              className="mt-4 w-full"
+              onClick={startSession}
+              disabled={loading !== '' || !selectedCourse || !selectedBeacon || !selectedNode}
+            >
+              {loading === 'start' ? 'Starting…' : 'Start Attendance'}
+            </Button>
+          </>
+        ) : (
+          <div className="mt-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4">
+            <div className="flex min-w-0 items-center justify-between gap-3">
+              <span className="inline-flex min-w-0 items-center gap-2 text-sm font-semibold text-emerald-700 dark:text-emerald-300">
+                <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-500" />
+                <span className="truncate">LIVE · {effectiveRoomName}</span>
+              </span>
+              <StatusPill className="shrink-0 whitespace-nowrap" tone="success">
+                Present: {presentCount}
+              </StatusPill>
+            </div>
+            <p className="mt-4 text-sm font-semibold text-[var(--text-primary)]">
+              {effectiveSession.courseCode || effectiveSession.course_code || 'Attendance'}
+              {' · '}
+              {effectiveSession.courseTitle || effectiveSession.course_title || 'Class attendance'}
+            </p>
+            <p className="mt-1 text-xs text-[var(--text-secondary)]">
+              {effectiveSession.section || effectiveSession.division || 'Course roster'}
+              {' · '}
+              {user?.full_name || user?.name || 'Faculty'}
+            </p>
+            <Button
+              type="button"
+              className="mt-4 w-full"
+              onClick={syncRoomBatch}
+              disabled={loading !== ''}
+            >
+              <CloudUpload className="mr-2 h-4 w-4" />
+              {loading === 'sync' ? 'Syncing room batch…' : 'Sync Room Batch'}
+            </Button>
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                className="text-xs font-semibold text-[var(--text-secondary)] underline-offset-4 hover:underline disabled:opacity-50"
+                onClick={resendRoomActivation}
+                disabled={loading !== ''}
+              >
+                {loading === 'activation' ? 'Re-sending…' : 'Re-send Room Activation'}
+              </button>
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={closeSession}
+                disabled={loading !== ''}
+              >
+                {loading === 'close' ? 'Closing…' : 'Close Session'}
+              </Button>
+            </div>
+          </div>
+        )}
+        {offlineQueueCount > 0 && (
+          <div className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs">
+            <span className="inline-flex items-center gap-2 text-amber-800 dark:text-amber-300">
+              <WifiOff className="h-4 w-4" />
+              {offlineQueueCount} batch{offlineQueueCount === 1 ? '' : 'es'} waiting to sync
+            </span>
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={async () => {
+                await replayOfflineQueue();
+                await refreshQueueCount();
+                await refetch();
+              }}
+            >
+              Retry
+            </Button>
+          </div>
+        )}
+        <p className="mt-3 text-[10px] text-[var(--text-secondary)]">
+          Room activation and detection transfer use local BLE. Internet is only needed to create sessions and submit batches.
+        </p>
+        </Card>
+      )}
+
+      {activeTab === 'subjects' && (
+        <Card className="ptm-card w-full max-w-full min-w-0 box-border rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+          <h2 className="ptm-section-title">Subjects</h2>
+          <div className="mt-3 grid gap-2">
+            {assignedCourses.map((course) => (
+              <div
+                key={course.id}
+                className="flex min-w-0 flex-col gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <span className="font-semibold text-[var(--text-primary)]">{course.code}</span>
+                <span className="min-w-0 break-words text-sm text-[var(--text-secondary)]">{course.title}</span>
+              </div>
+            ))}
+            {!assignedCourses.length && (
+              <p className="text-sm text-[var(--text-secondary)]">No courses are assigned to this faculty account yet.</p>
+            )}
+          </div>
+        </Card>
+      )}
+
+      {activeTab === 'reports' && <FacultyAttendanceReports apiUrl={apiUrl} />}
+      {isFetching && !portalData && <p className="text-xs text-[var(--text-secondary)]">Loading attendance setup…</p>}
     </motion.div>
   );
 }

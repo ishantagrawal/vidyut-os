@@ -209,13 +209,6 @@ function AuthenticatedApp() {
     return failure && !failure.suppressed ? failure : null;
   });
   const [routeSwitching, setRouteSwitching] = useState(false);
-  const [facultyBleSelection, setFacultyBleSelection] = useState({
-    courseCode: '',
-    section: '',
-    courses: [],
-    sections: [],
-    liveSessions: [],
-  });
   const [routeRetrying, setRouteRetrying] = useState(false);
   const overlayBackHandlerRef = React.useRef(() => false);
   overlayBackHandlerRef.current = () => {
@@ -819,6 +812,38 @@ function AuthenticatedApp() {
   if (!authReady) {
     return <DashboardSkeletonCards count={3} />;
   }
+  const browserAttendanceRole = ['student', 'faculty'].includes(
+    String(user?.role || '').toLowerCase(),
+  );
+  if (
+    user
+    && browserAttendanceRole
+    && !isNativeApp
+    && import.meta.env.VITE_E2E_WEB_BYPASS !== 'true'
+  ) {
+    return (
+      <div className="ptm-root min-h-screen">
+        <style>{PAYTM_APPLE_CSS}{uiSpecCss}</style>
+        <main className="mx-auto flex min-h-screen w-full max-w-2xl items-center justify-center px-4 py-10">
+          <section className="ptm-card w-full rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 text-center">
+            <h1 className="text-xl font-semibold text-[var(--text-primary)]">
+              Use the Vidyut OS Android App
+            </h1>
+            <p className="mt-3 text-sm text-[var(--text-secondary)]">
+              Student and Faculty attendance and campus tools are available exclusively on the official Vidyut OS Android APK.
+            </p>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="mt-6 min-h-11 rounded-xl bg-[#0F172A] px-5 font-semibold text-white dark:bg-emerald-500 dark:text-slate-950"
+            >
+              Sign out
+            </button>
+          </section>
+        </main>
+      </div>
+    );
+  }
   if (user?.password_reset_required) {
     return (
       <div className="ptm-root">
@@ -828,6 +853,7 @@ function AuthenticatedApp() {
   }
 
   const isFounder = user?.role === 'Founder' || user?.user_id === 'FOUNDER';
+  const isFaculty = String(user?.role || '').toLowerCase() === 'faculty';
   const isDayScholar = user?.hostel_block === 'Day Scholar';
   const studentProfileIncomplete =
     user?.role === 'Student' &&
@@ -1128,19 +1154,28 @@ function AuthenticatedApp() {
               <button type="button" className="ptm-header-left ptm-profile-trigger" onClick={() => setShowProfile(true)} aria-label="Open profile">
                 <div className="ptm-user-avatar">{initials}</div>
                 <div className="ptm-header-text">
-                  <div className="ptm-header-title" title={tenant?.college_name || 'Campus'}>
-                    {tenant?.college_name || 'Campus'}
+                  <div
+                    className="ptm-header-title"
+                    title={isFaculty ? user.full_name : (tenant?.college_name || 'Campus')}
+                  >
+                    {isFaculty ? user.full_name : (tenant?.college_name || 'Campus')}
                   </div>
-                  <div className="ptm-header-sub" title={user.full_name}>
-                    {user.full_name}
+                  <div
+                    className={`ptm-header-sub${isFaculty ? ' ptm-header-sub--faculty' : ''}`}
+                    title={isFaculty ? (user.department || 'Faculty') : user.full_name}
+                  >
+                    {isFaculty ? (user.department || 'Faculty') : user.full_name}
                   </div>
                 </div>
               </button>
               <div className="ptm-header-actions">
                 <ThemeSwitcher compact />
                 {!isFounder && (
-                  <button className="ptm-logout-btn" onClick={handleLogout}>
-                    Sign Out
+                  <button
+                    className={`ptm-logout-btn${isFaculty ? ' ptm-logout-btn--faculty' : ''}`}
+                    onClick={handleLogout}
+                  >
+                    {isFaculty ? 'Sign out' : 'Sign Out'}
                   </button>
                 )}
               </div>
@@ -1175,19 +1210,10 @@ function AuthenticatedApp() {
               )}
               {user.role === 'Student' && <StudentPortal user={user} apiUrl={API_URL} modules={modules} collegeName={tenant?.college_name} collegeLogo={tenant?.logo_url} onUserUpdate={handleStudentProfileRefresh} onLogout={handleLogout} />}
               {user.role === 'Warden' && <WardenPortal user={user} apiUrl={API_URL} modules={modules} />}
-              {user.role === 'Faculty' && modules.class_attendance === true && <AttendanceOnlyPortals user={user} apiUrl={API_URL} modules={modules} onFacultySelectionChange={setFacultyBleSelection} />}
-              {user.role === 'Faculty' && modules.class_attendance !== true && <ModuleUnavailableNotice />}
-              {String(user.role || '').toLowerCase() === 'faculty' && (
-                <FacultyAttendancePortal
-                  user={user}
-                  apiUrl={API_URL}
-                  suggestedCourseCode={facultyBleSelection.courseCode}
-                  suggestedSection={facultyBleSelection.section}
-                  suggestedCourses={facultyBleSelection.courses}
-                  suggestedSections={facultyBleSelection.sections}
-                  liveSessions={facultyBleSelection.liveSessions}
-                />
+              {isFaculty && modules.class_attendance === true && (
+                <FacultyAttendancePortal user={user} apiUrl={API_URL} />
               )}
+              {isFaculty && modules.class_attendance !== true && <ModuleUnavailableNotice />}
               {user.role === 'BeaconManager' && (modules.class_attendance === true || modules.hostel_attendance === true) && <AttendanceOnlyPortals user={user} apiUrl={API_URL} modules={modules} />}
               {user.role === 'BeaconManager' && modules.class_attendance !== true && modules.hostel_attendance !== true && <ModuleUnavailableNotice />}
               {(user.role === 'Gate Security' || user.role === 'GateSecurity') && tenant?.modules?.gate_outpass === true && <GateSecurityPortal user={user} apiUrl={API_URL} />}
@@ -1504,8 +1530,10 @@ const PAYTM_APPLE_CSS = `
   .ptm-header-text { min-width: 0; flex: 1 1 auto; overflow: hidden; }
   .ptm-header-title { display: -webkit-box; min-width: 0; overflow: hidden; color: var(--text-primary, #0F172A); font-size: 16px; font-weight: 800; line-height: 1.2; white-space: normal; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
   .ptm-header-sub { min-width: 0; overflow: hidden; color: var(--text-secondary, #475569); font-size: 12px; font-weight: 500; white-space: nowrap; text-overflow: ellipsis; }
+  .ptm-header-sub--faculty { white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
   .ptm-header-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
   .ptm-logout-btn { background: rgba(225, 29, 72, 0.12); color: var(--status-danger, #E11D48); border: none; padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap; }
+  .ptm-logout-btn--faculty { padding: 5px 8px; }
   .ptm-login-screen { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; background: var(--bg-canvas, #F8FAFC); }
   .ptm-login-box { width: 100%; max-width: 430px; background: var(--bg-surface, #FFFFFF); border: 1px solid var(--border-subtle, #E2E8F0); border-radius: 22px; padding: 26px 22px; box-shadow: 0 12px 32px rgba(15, 23, 42, 0.08); }
   .ptm-login-top-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }

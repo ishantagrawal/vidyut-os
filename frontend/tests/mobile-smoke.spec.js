@@ -795,6 +795,85 @@ test('Multi-route API failover caches working worker route and shows Switch Rout
   await expect(alertBanner).toHaveCount(0);
 });
 
+test('Native localhost live reload ignores cloud cache and falls back only to local API routes', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.CapacitorCustomPlatform = { name: 'android' };
+    window.__nativeRouteCalls = [];
+    window.__failDirectBackend = false;
+    window.fetch = async (input, init = {}) => {
+      const requestUrl = typeof input === 'string' ? input : input.url;
+      const url = new URL(requestUrl, window.location.href);
+      if (url.pathname.startsWith('/api/')) {
+        window.__nativeRouteCalls.push({
+          url: url.href,
+          authorization: new Headers(init.headers || {}).get('Authorization'),
+        });
+      }
+      if (url.origin === 'http://127.0.0.1:8000' && window.__failDirectBackend) {
+        throw new TypeError('Failed to fetch');
+      }
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+  });
+
+  await page.goto('/app');
+  const result = await page.evaluate(async () => {
+    const { apiFetch, getActiveApiBaseUrl, getApiRoutes } = await import('/src/api.js');
+    window.__nativeRouteCalls = [];
+    window.__failDirectBackend = true;
+    localStorage.setItem('vidyut_session_token', 'test-session-token');
+    localStorage.setItem('vidyut_working_api_route_v1', JSON.stringify({
+      baseUrl: 'https://edge-api.svnitcampus.in/api',
+      expiresAt: Date.now() + 600000,
+    }));
+
+    const routes = getApiRoutes();
+    const activeBase = getActiveApiBaseUrl();
+    const cacheAfterRouteSelection = localStorage.getItem('vidyut_working_api_route_v1');
+    const loginResponse = await apiFetch('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'TEST', password: 'not-used-by-mock' }),
+      suppressNetworkErrorBanner: true,
+    });
+    const attendanceResponse = await apiFetch('/api/attendance-v2/student/open-sessions', {
+      suppressNetworkErrorBanner: true,
+    });
+
+    return {
+      routeIds: routes.map((route) => route.id),
+      routeBases: routes.map((route) => route.baseUrl),
+      activeBase,
+      cacheAfterRouteSelection,
+      statuses: [loginResponse.status, attendanceResponse.status],
+      calls: window.__nativeRouteCalls,
+    };
+  });
+
+  expect(result.routeIds).toEqual(['local-fastapi', 'same-origin']);
+  expect(result.routeBases).toEqual(['http://127.0.0.1:8000/api', '/api']);
+  expect(result.activeBase).toBe('http://127.0.0.1:8000/api');
+  expect(result.cacheAfterRouteSelection).toBeNull();
+  expect(result.statuses).toEqual([200, 200]);
+  expect(result.calls).toHaveLength(4);
+  expect(result.calls.map(({ url }) => new URL(url).origin)).toEqual([
+    'http://127.0.0.1:8000',
+    'http://127.0.0.1:5187',
+    'http://127.0.0.1:8000',
+    'http://127.0.0.1:5187',
+  ]);
+  expect(result.calls.map(({ url }) => new URL(url).pathname)).toEqual([
+    '/api/auth/login',
+    '/api/auth/login',
+    '/api/attendance-v2/student/open-sessions',
+    '/api/attendance-v2/student/open-sessions',
+  ]);
+  expect(result.calls[2].authorization).toBe('Bearer test-session-token');
+  expect(result.calls[3].authorization).toBe('Bearer test-session-token');
+});
+
 test('SWR cache renders scoped cached dashboard immediately and isolates sessions', async ({ page }) => {
   await installApiMock(page, 'Student');
   await page.goto('/app');

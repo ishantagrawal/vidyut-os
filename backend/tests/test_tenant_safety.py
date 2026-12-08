@@ -729,7 +729,7 @@ class TenantSafetyTests(unittest.TestCase):
                         "TESTCOLLEGE", "TESTCOLLEGE", "DIVISION-ROOM-BEACON", "Civil Room",
                         "COURSE-OWNER", "00000000-0000-0000-0000-000000000001",
                         "A0A0A001",
-                        main._beacon_signing_cipher().encrypt(b"test-class-beacon-secret").decode("ascii"),
+                        main._beacon_signing_cipher().encrypt((b"T" * 32).hex().encode("ascii")).decode("ascii"),
                         datetime.now(timezone.utc).isoformat(),
                     ),
                 )
@@ -999,6 +999,8 @@ class TenantSafetyTests(unittest.TestCase):
                 )
             self.assertTrue(started["success"])
             self.assertEqual(captured[0][0], "reports@example.edu")
+            self.assertIn("development_notice", started)
+            self.assertEqual(started["verification_code"], captured[0][1])
             incorrect_code = f'{(int(captured[0][1]) + 1) % 1_000_000:06d}'
             with self.assertRaises(HTTPException):
                 main._attendance_v2_module.verify_report_email(

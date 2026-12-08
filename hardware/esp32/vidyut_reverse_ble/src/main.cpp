@@ -10,8 +10,10 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <mbedtls/md.h>
+#include <algorithm>
 #include <map>
 #include <time.h>
+#include <vector>
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -230,20 +232,40 @@ struct AttendanceRecord {
   int rssi = -127;
   String proof;
   String nonce;
+  String capturedAt;
 };
 
 struct ActiveSession {
   String id;
   String nonce;
+  String sessionNonce;
+  String roomCode;
+  String startedAt;
+  String expiresAt;
   uint8_t nonceBytes[4] = {0, 0, 0, 0};
   int8_t minRssi = kDefaultRssiThreshold;
+  time_t startedEpoch = 0;
+  uint32_t activatedAtMs = 0;
+  uint32_t activeUntilMs = 0;
   bool active = false;
+  bool reverseSigned = false;
 };
 
 ActiveSession session;
 std::map<uint32_t, AttendanceRecord> records;
+std::map<uint32_t, AttendanceRecord> pendingDumpRecords;
 std::map<std::string, unsigned long> lastBleLogAt;
 NimBLEScan *scanner = nullptr;
+NimBLEServer *bleServer = nullptr;
+NimBLECharacteristic *controlCharacteristic = nullptr;
+NimBLECharacteristic *dumpCharacteristic = nullptr;
+uint16_t activeBleConnectionHandle = 0xFFFF;
+String controlInput;
+String pendingDumpJson;
+String pendingDumpSignature;
+bool pendingDumpReady = false;
+bool pendingDumpStreaming = false;
+size_t pendingDumpOffset = 0;
 unsigned long lastPollAt = 0;
 unsigned long lastUploadAt = 0;
 unsigned long lastReconnectAt = 0;
@@ -343,17 +365,92 @@ bool hmacSha256(const uint8_t *key, size_t keyLength, const uint8_t *message,
   return info && mbedtls_md_hmac(info, key, keyLength, message, messageLength, output) == 0;
 }
 
+bool parseIsoEpoch(const String &value, time_t &epoch) {
+  int year, month, day, hour, minute, second;
+  if (sscanf(value.c_str(), "%d-%d-%dT%d:%d:%d",
+             &year, &month, &day, &hour, &minute, &second) != 6) return false;
+  if (month < 1 || month > 12 || day < 1 || day > 31
+      || hour > 23 || minute > 59 || second > 60) return false;
+  year -= month <= 2;
+  const int era = (year >= 0 ? year : year - 399) / 400;
+  const unsigned yearOfEra = static_cast<unsigned>(year - era * 400);
+  const unsigned adjustedMonth = static_cast<unsigned>(month + (month > 2 ? -3 : 9));
+  const unsigned dayOfYear = (153 * adjustedMonth + 2) / 5 + static_cast<unsigned>(day - 1);
+  const unsigned dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear;
+  const int64_t daysSinceEpoch = static_cast<int64_t>(era) * 146097 + dayOfEra - 719468;
+  epoch = static_cast<time_t>(daysSinceEpoch * 86400 + hour * 3600 + minute * 60 + second);
+  const char *zone = value.c_str() + 19;
+  if (*zone == '+' || *zone == '-') {
+    int zoneHours = 0, zoneMinutes = 0;
+    if (sscanf(zone + 1, "%d:%d", &zoneHours, &zoneMinutes) == 2) {
+      const time_t offset = static_cast<time_t>(zoneHours * 3600 + zoneMinutes * 60);
+      epoch += *zone == '+' ? -offset : offset;
+    }
+  }
+  return epoch > 0;
+}
+
+String isoEpoch(time_t epoch) {
+  struct tm utc = {};
+  if (!gmtime_r(&epoch, &utc)) return "";
+  char formatted[25];
+  if (strftime(formatted, sizeof(formatted), "%Y-%m-%dT%H:%M:%SZ", &utc) == 0) return "";
+  return String(formatted);
+}
+
+bool signingKey(uint8_t key[32]);
+
+bool validRoomActivation(const JsonDocument &activation, time_t &startedEpoch,
+                         time_t &expiresEpoch) {
+  const String sessionId = activation["session_id"] | "";
+  const String roomCode = activation["room_code"] | "";
+  const String sessionNonce = activation["session_nonce"] | "";
+  const String bleNonce = activation["ble_nonce"] | "";
+  const String startedAt = activation["started_at"] | "";
+  const String expiresAt = activation["expires_at"] | "";
+  const String roomSignature = activation["room_sig"] | "";
+  uint8_t nonceBytes[4];
+  if (sessionId.isEmpty() || roomCode.isEmpty() || sessionNonce.length() < 16
+      || !decodeHex(bleNonce, nonceBytes, sizeof(nonceBytes))
+      || startedAt.isEmpty() || expiresAt.isEmpty() || roomSignature.length() != 64
+      || !parseIsoEpoch(startedAt, startedEpoch) || !parseIsoEpoch(expiresAt, expiresEpoch)
+      || expiresEpoch <= startedEpoch || expiresEpoch - startedEpoch > 86400) {
+    return false;
+  }
+
+  JsonDocument canonical;
+  canonical["ble_nonce"] = bleNonce;
+  canonical["expires_at"] = expiresAt;
+  canonical["room_code"] = roomCode;
+  canonical["session_id"] = sessionId;
+  canonical["session_nonce"] = sessionNonce;
+  canonical["started_at"] = startedAt;
+  String message;
+  serializeJson(canonical, message);
+
+  uint8_t key[32], expected[32], supplied[32];
+  if (!signingKey(key) || !decodeHex(roomSignature, supplied, sizeof(supplied))
+      || !hmacSha256(key, sizeof(key),
+          reinterpret_cast<const uint8_t *>(message.c_str()), message.length(), expected)) {
+    memset(key, 0, sizeof(key));
+    return false;
+  }
+  memset(key, 0, sizeof(key));
+  uint8_t difference = 0;
+  for (size_t i = 0; i < sizeof(expected); ++i) difference |= expected[i] ^ supplied[i];
+  memset(expected, 0, sizeof(expected));
+  memset(supplied, 0, sizeof(supplied));
+  return difference == 0;
+}
+
 bool signingKey(uint8_t key[32]) {
   return decodeHex(config.signingSecret, key, 32);
 }
 
 bool safeConfig() {
   if (config.nodeId.isEmpty() || config.beaconId.length() < 4
-      || config.tenantDomain.isEmpty() || config.wifiSsid.isEmpty()
-      || config.apiBaseUrl.indexOf("https://") != 0
-      || config.apiBaseUrl.length() <= 8
-      || config.rootCaPem.isEmpty() || config.signingSecret.length() != 64) {
-    Serial.println("Required online device configuration is missing; attendance is disabled.");
+      || config.signingSecret.length() != 64) {
+    Serial.println("Required device identity or room signing configuration is missing; attendance is disabled.");
     return false;
   }
   uint8_t key[32];
@@ -363,6 +460,12 @@ bool safeConfig() {
   }
   memset(key, 0, sizeof(key));
   return true;
+}
+
+bool onlineConfig() {
+  return !config.wifiSsid.isEmpty() && !config.tenantDomain.isEmpty()
+      && config.apiBaseUrl.indexOf("https://") == 0
+      && config.apiBaseUrl.length() > 8 && !config.rootCaPem.isEmpty();
 }
 
 bool validProvisioningConfig(const JsonDocument &document, DeviceConfig &provisioned) {
@@ -511,7 +614,8 @@ void clearRecords() {
   if (recordsMutex) xSemaphoreGive(recordsMutex);
 }
 
-void clearUploadedRecords(const std::map<uint32_t, AttendanceRecord> &uploaded) {
+size_t clearUploadedRecords(const std::map<uint32_t, AttendanceRecord> &uploaded) {
+  size_t cleared = 0;
   if (recordsMutex) xSemaphoreTake(recordsMutex, portMAX_DELAY);
   for (const auto &entry : uploaded) {
     const auto current = records.find(entry.first);
@@ -520,9 +624,11 @@ void clearUploadedRecords(const std::map<uint32_t, AttendanceRecord> &uploaded) 
         && current->second.proof == entry.second.proof
         && current->second.nonce == entry.second.nonce) {
       records.erase(current);
+      ++cleared;
     }
   }
   if (recordsMutex) xSemaphoreGive(recordsMutex);
+  return cleared;
 }
 
 void stopScanner() {
@@ -668,6 +774,9 @@ class AttendanceScanCallbacks final : public NimBLEScanCallbacks {
     record.rssi = rssi;
     record.proof = toHex(bytes + 8, 8);
     record.nonce = session.nonce;
+    record.capturedAt = isoEpoch(
+        session.startedEpoch + static_cast<time_t>((millis() - session.activatedAtMs) / 1000U)
+    );
     records[rollId] = record;
     if (recordsMutex) xSemaphoreGive(recordsMutex);
 
@@ -723,6 +832,313 @@ class AttendanceScanCallbacks final : public NimBLEScanCallbacks {
 };
 
 AttendanceScanCallbacks scanCallbacks;
+
+String serializeReverseBatch(const std::map<uint32_t, AttendanceRecord> &snapshot,
+                             const String &roomCode, const String &sessionNonce,
+                             String &signature) {
+  std::vector<AttendanceRecord> ordered;
+  ordered.reserve(snapshot.size());
+  for (const auto &entry : snapshot) ordered.push_back(entry.second);
+  std::sort(ordered.begin(), ordered.end(), [](const AttendanceRecord &left, const AttendanceRecord &right) {
+    return String(left.rollId) < String(right.rollId);
+  });
+
+  JsonDocument canonical;
+  JsonArray detections = canonical["detections"].to<JsonArray>();
+  for (const auto &record : ordered) {
+    JsonObject item = detections.add<JsonObject>();
+    item["ble_nonce"] = record.nonce;
+    item["ble_proof"] = record.proof;
+    item["ble_roll_id"] = record.rollId;
+    item["captured_at"] = record.capturedAt;
+    item["device_sig"] = "";
+    item["roll_no"] = "";
+    item["rssi"] = record.rssi;
+    item["student_id"] = "";
+  }
+  canonical["room_code"] = roomCode;
+  canonical["session_nonce"] = sessionNonce;
+  String canonicalJson;
+  serializeJson(canonical, canonicalJson);
+
+  uint8_t key[32], digest[32];
+  if (!signingKey(key) || !hmacSha256(
+          key, sizeof(key), reinterpret_cast<const uint8_t *>(canonicalJson.c_str()),
+          canonicalJson.length(), digest)) {
+    memset(key, 0, sizeof(key));
+    signature = "";
+    return "";
+  }
+  memset(key, 0, sizeof(key));
+  signature = toHex(digest, sizeof(digest));
+  memset(digest, 0, sizeof(digest));
+
+  JsonDocument response;
+  JsonArray responseDetections = response["detections"].to<JsonArray>();
+  for (const auto &record : ordered) {
+    JsonObject item = responseDetections.add<JsonObject>();
+    item["ble_roll_id"] = record.rollId;
+    item["ble_nonce"] = record.nonce;
+    item["ble_proof"] = record.proof;
+    item["rssi"] = record.rssi;
+    item["device_sig"] = "";
+    item["captured_at"] = record.capturedAt;
+  }
+  response["esp_batch_sig"] = signature;
+  response["room_code"] = roomCode;
+  response["session_nonce"] = sessionNonce;
+  String output;
+  serializeJson(response, output);
+  return output;
+}
+
+void sendReverseControl(const char *status, const char *error = nullptr,
+                        size_t byteLength = 0, const String &signature = "",
+                        const String &sessionId = "") {
+  if (!controlCharacteristic) return;
+  JsonDocument response;
+  response["status"] = status;
+  if (error) response["error"] = error;
+  if (byteLength) response["byte_length"] = byteLength;
+  if (!signature.isEmpty()) response["esp_batch_sig"] = signature;
+  if (!sessionId.isEmpty()) response["session_id"] = sessionId;
+  String output;
+  serializeJson(response, output);
+  controlCharacteristic->setValue(output);
+  controlCharacteristic->indicate();
+}
+
+void activateReverseSession(const JsonDocument &command) {
+  time_t startedEpoch, expiresEpoch;
+  if (!validRoomActivation(command, startedEpoch, expiresEpoch)) {
+    sendReverseControl("ERROR", "The room activation signature or fields are invalid.");
+    return;
+  }
+  const time_t deviceEpoch = time(nullptr);
+  if (deviceEpoch >= 1700000000 && (deviceEpoch >= expiresEpoch || startedEpoch > deviceEpoch + 300)) {
+    sendReverseControl("ERROR", "The signed attendance session has expired or is not yet active.");
+    return;
+  }
+  stopScanner();
+  clearRecords();
+  pendingDumpReady = false;
+  pendingDumpStreaming = false;
+  pendingDumpOffset = 0;
+  pendingDumpJson = "";
+  pendingDumpSignature = "";
+  pendingDumpRecords.clear();
+  session.id = String(command["session_id"] | "");
+  session.nonce = String(command["ble_nonce"] | "");
+  session.sessionNonce = String(command["session_nonce"] | "");
+  session.roomCode = String(command["room_code"] | "");
+  session.startedAt = String(command["started_at"] | "");
+  session.expiresAt = String(command["expires_at"] | "");
+  decodeHex(session.nonce, session.nonceBytes, sizeof(session.nonceBytes));
+  session.startedEpoch = startedEpoch;
+  session.activatedAtMs = millis();
+  time_t elapsedBeforeActivation = 0;
+  if (deviceEpoch >= 1700000000 && deviceEpoch > startedEpoch) {
+    elapsedBeforeActivation = deviceEpoch - startedEpoch;
+  }
+  time_t remaining = expiresEpoch - startedEpoch - elapsedBeforeActivation;
+  if (remaining < 0) remaining = 0;
+  session.activeUntilMs = millis() + static_cast<uint32_t>(remaining) * 1000U;
+  session.minRssi = -80;
+  session.active = true;
+  session.reverseSigned = true;
+  startScanner();
+  sendReverseControl("OK", nullptr, 0, "", session.id);
+}
+
+void prepareReverseBatch(const JsonDocument &command) {
+  if (!session.reverseSigned || String(command["session_id"] | "") != session.id
+      || String(command["session_nonce"] | "") != session.sessionNonce) {
+    sendReverseControl("ERROR", "The requested reverse-beacon session is not active.");
+    return;
+  }
+  pendingDumpRecords = recordSnapshot();
+  pendingDumpSignature = "";
+  pendingDumpJson = serializeReverseBatch(
+      pendingDumpRecords, session.roomCode, session.sessionNonce, pendingDumpSignature);
+  if (pendingDumpJson.isEmpty() || pendingDumpSignature.isEmpty()) {
+    sendReverseControl("ERROR", "Could not create the signed attendance batch.");
+    return;
+  }
+  pendingDumpReady = true;
+  pendingDumpStreaming = false;
+  pendingDumpOffset = 0;
+  sendReverseControl("STREAM", nullptr, pendingDumpJson.length(), pendingDumpSignature);
+}
+
+void sendNextReverseDumpChunk() {
+  if (!pendingDumpReady || !pendingDumpStreaming || !dumpCharacteristic
+      || activeBleConnectionHandle == 0xFFFF || !bleServer) {
+    pendingDumpStreaming = false;
+    sendReverseControl("ERROR", "The room BLE connection ended during batch transfer.");
+    return;
+  }
+  if (pendingDumpOffset >= pendingDumpJson.length()) {
+    pendingDumpStreaming = false;
+    sendReverseControl("DONE", nullptr, pendingDumpJson.length());
+    return;
+  }
+
+  const uint16_t negotiatedMtu = bleServer->getPeerMTU(activeBleConnectionHandle);
+  const size_t maxPayload = negotiatedMtu > 3 ? negotiatedMtu - 3 : 20;
+  const size_t chunkSize = std::min<size_t>(180, maxPayload);
+  const size_t length = std::min(chunkSize, pendingDumpJson.length() - pendingDumpOffset);
+  const bool sent = dumpCharacteristic->indicate(
+      reinterpret_cast<const uint8_t *>(pendingDumpJson.c_str() + pendingDumpOffset),
+      length,
+      activeBleConnectionHandle);
+  if (!sent) {
+    pendingDumpStreaming = false;
+    sendReverseControl("ERROR", "The room BLE batch chunk could not be sent.");
+    return;
+  }
+  pendingDumpOffset += length;
+}
+
+void streamReverseBatch() {
+  if (!pendingDumpReady || pendingDumpStreaming || !dumpCharacteristic) {
+    sendReverseControl("ERROR", "There is no prepared attendance batch to transfer.");
+    return;
+  }
+  pendingDumpStreaming = true;
+  pendingDumpOffset = 0;
+  sendNextReverseDumpChunk();
+}
+
+void acknowledgeReverseBatch(const JsonDocument &command) {
+  const String suppliedSignature = String(command["esp_batch_sig"] | "");
+  if (!pendingDumpReady || String(command["session_id"] | "") != session.id
+      || String(command["session_nonce"] | "") != session.sessionNonce
+      || suppliedSignature != pendingDumpSignature) {
+    sendReverseControl("ERROR", "The attendance batch acknowledgement did not match.");
+    return;
+  }
+  const size_t clearedCount = clearUploadedRecords(pendingDumpRecords);
+  pendingDumpRecords.clear();
+  pendingDumpJson = "";
+  pendingDumpSignature = "";
+  pendingDumpReady = false;
+  pendingDumpOffset = 0;
+  JsonDocument response;
+  response["status"] = "OK";
+  response["cleared_count"] = clearedCount;
+  String output;
+  serializeJson(response, output);
+  controlCharacteristic->setValue(output);
+  controlCharacteristic->indicate();
+}
+
+void processReverseControlMessage(const String &message) {
+  JsonDocument command;
+  if (deserializeJson(command, message)) {
+    sendReverseControl("ERROR", "Invalid control JSON.");
+    return;
+  }
+  const String action = command["cmd"] | "";
+  if (action == "ACTIVATE_SESSION") {
+    activateReverseSession(command);
+  } else if (action == "DUMP_BATCH") {
+    prepareReverseBatch(command);
+  } else if (action == "CONTINUE_BATCH") {
+    streamReverseBatch();
+  } else if (action == "ACK_BATCH") {
+    acknowledgeReverseBatch(command);
+  } else {
+    sendReverseControl("ERROR", "Unsupported room control command.");
+  }
+}
+
+class ReverseControlCallbacks final : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic *characteristic, NimBLEConnInfo &) override {
+    const std::string incoming = characteristic->getValue();
+    for (const char value : incoming) {
+      if (value == '\n') {
+        controlInput.trim();
+        if (!controlInput.isEmpty()) processReverseControlMessage(controlInput);
+        controlInput = "";
+      } else if (controlInput.length() < 4096) {
+        controlInput += value;
+      } else {
+        controlInput = "";
+        sendReverseControl("ERROR", "Control payload exceeds the size limit.");
+      }
+    }
+  }
+};
+
+class ReverseDumpCallbacks final : public NimBLECharacteristicCallbacks {
+  void onStatus(NimBLECharacteristic *, NimBLEConnInfo &, int code) override {
+    if (!pendingDumpStreaming) return;
+    if (code != BLE_HS_EDONE) {
+      pendingDumpStreaming = false;
+      sendReverseControl("ERROR", "The Faculty APK did not acknowledge a batch chunk.");
+      return;
+    }
+    sendNextReverseDumpChunk();
+  }
+};
+
+class ReverseBleServerCallbacks final : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer *, NimBLEConnInfo &connInfo) override {
+    activeBleConnectionHandle = connInfo.getConnHandle();
+  }
+
+  void onDisconnect(NimBLEServer *, NimBLEConnInfo &connInfo, int) override {
+    if (activeBleConnectionHandle == connInfo.getConnHandle()) {
+      activeBleConnectionHandle = 0xFFFF;
+      pendingDumpStreaming = false;
+      pendingDumpOffset = 0;
+    }
+    NimBLEAdvertising *advertising = NimBLEDevice::getAdvertising();
+    if (advertising != nullptr && !advertising->isAdvertising()) {
+      if (advertising->start()) {
+        Serial.println("[BLE] Advertising restarted after disconnect.");
+      } else {
+        Serial.println("[BLE] Could not restart advertising after disconnect.");
+      }
+    }
+  }
+};
+
+String reverseBleDeviceName() {
+  if (config.nodeId.substring(0, 7).equalsIgnoreCase("Vidyut-")) {
+    return config.nodeId;
+  }
+  return "Vidyut-" + config.nodeId;
+}
+
+void startReverseBleServer() {
+  bleServer = NimBLEDevice::createServer();
+  static ReverseBleServerCallbacks serverCallbacks;
+  bleServer->setCallbacks(&serverCallbacks);
+  NimBLEService *service = bleServer->createService(
+      NimBLEUUID("4fafc201-1fb5-459e-8fcc-c5c9c331914b"));
+  controlCharacteristic = service->createCharacteristic(
+      NimBLEUUID("beb5483e-36e1-4688-b7f5-ea07361b26a8"),
+      NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::INDICATE);
+  dumpCharacteristic = service->createCharacteristic(
+      NimBLEUUID("6e400003-b5a3-f393-e0a9-e50e24dcca9e"),
+      NIMBLE_PROPERTY::INDICATE);
+  static ReverseControlCallbacks controlCallbacks;
+  static ReverseDumpCallbacks dumpCallbacks;
+  controlCharacteristic->setCallbacks(&controlCallbacks);
+  dumpCharacteristic->setCallbacks(&dumpCallbacks);
+  bleServer->start();
+  NimBLEAdvertising *advertising = NimBLEDevice::getAdvertising();
+  advertising->addServiceUUID(service->getUUID());
+  advertising->enableScanResponse(true);
+  advertising->setName(reverseBleDeviceName().c_str());
+  if (advertising->start()) {
+    Serial.printf("[BLE] Reverse service advertising started as %s.\n",
+        reverseBleDeviceName().c_str());
+  } else {
+    Serial.println("[BLE] Failed to start reverse service advertising.");
+  }
+}
 
 void configureTlsTrust(WiFiClientSecure &client, String &caBundle) {
   if (config.rootCaPem.isEmpty() || config.rootCaPem == kDefaultRootCaPem) {
@@ -812,7 +1228,7 @@ bool refreshActiveSession() {
   }
 
   const String sessionId = String(payload["session_id"] | "");
-  const String nonce = String(payload["session_nonce"] | "");
+  const String nonce = String(payload["ble_nonce"] | payload["session_nonce"] | "");
   const int minRssi = payload["min_rssi"] | static_cast<int>(kDefaultRssiThreshold);
   const uint32_t expiresAt = payload["expires_at"] | 0U;
   uint8_t nonceBytes[4];
@@ -832,9 +1248,19 @@ bool refreshActiveSession() {
   clearRecords();
   session.id = sessionId;
   session.nonce = nonce;
+  session.sessionNonce = String(payload["session_nonce"] | nonce);
+  session.roomCode = config.beaconId;
+  session.startedEpoch = now;
+  session.activatedAtMs = millis();
+  const uint32_t remainingSeconds = expiresAt > static_cast<uint32_t>(now)
+      ? expiresAt - static_cast<uint32_t>(now) : 0U;
+  session.activeUntilMs = millis() + remainingSeconds * 1000U;
+  session.startedAt = isoEpoch(now);
+  session.expiresAt = String(expiresAt);
   memcpy(session.nonceBytes, nonceBytes, sizeof(session.nonceBytes));
   session.minRssi = static_cast<int8_t>(minRssi);
   session.active = true;
+  session.reverseSigned = false;
   lastUploadSucceeded = true;
   lastUploadAt = millis();
   startScanner();
@@ -958,6 +1384,8 @@ void retryCampusWifi() {
 void setup() {
   Serial.setRxBufferSize(4096);
   Serial.begin(115200);
+  WiFi.mode(WIFI_OFF);
+  Serial.println("[WiFi] Disabled; reverse attendance runs over BLE only.");
   const unsigned long serialWaitDeadline = millis() + 5000;
   while (!Serial && millis() < serialWaitDeadline) {
     delay(10);
@@ -973,7 +1401,6 @@ void setup() {
   if (!loadConfig()) {
     Serial.println("Could not read ESP32 NVS configuration.");
   }
-  Serial.printf("[Config] wifi_ssid=%s\n", config.wifiSsid.c_str());
   Serial.printf("[Config] api_base_url=%s\n", config.apiBaseUrl.c_str());
   Serial.printf("[Config] tenant_domain=%s\n", config.tenantDomain.c_str());
   Serial.printf("[Config] beacon_id=%s\n", config.beaconId.c_str());
@@ -984,35 +1411,13 @@ void setup() {
     return;
   }
 
-  WiFi.persistent(false);
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
-  WiFi.setSleep(false);
-  WiFi.setTxPower(WIFI_POWER_15dBm);
-  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t) {
-    wifiFailureStreak = 0;
-    nextWifiRetryDelayMs = kReconnectMinIntervalMs;
-    Serial.printf("[WiFi] Connected to %s; IP=%s RSSI=%d dBm.\n",
-        config.wifiSsid.c_str(), WiFi.localIP().toString().c_str(), static_cast<int>(WiFi.RSSI()));
-  }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
-  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
-    const uint8_t reason = info.wifi_sta_disconnected.reason;
-    Serial.printf("[WiFi] Disconnected, reason=%u", reason);
-    if (reason == 15 || reason == 202) {
-      Serial.print(" (wrong password or authentication failed)");
-    } else if (reason == 201) {
-      Serial.print(" (SSID not found; check the hotspot name and 2.4 GHz availability)");
-    }
-    Serial.println();
-  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-
   initWatchdog();
-  connectCampusWifi();
-
-  NimBLEDevice::init(config.nodeId.c_str());
+  NimBLEDevice::init(reverseBleDeviceName().c_str());
   scanner = NimBLEDevice::getScan();
   scanner->setScanCallbacks(&scanCallbacks, false);
+  startReverseBleServer();
   initialized = true;
+
 }
 
 void loop() {
@@ -1024,47 +1429,15 @@ void loop() {
   }
 
   const unsigned long now = millis();
-  if (WiFi.status() != WL_CONNECTED) {
-    if (now - lastReconnectAt >= nextWifiRetryDelayMs) {
-      lastReconnectAt = now;
-      retryCampusWifi();
-    }
-    delay(25);
-    return;
+  if (session.active && session.activeUntilMs
+      && static_cast<int32_t>(now - session.activeUntilMs) >= 0) {
+    stopScanner();
+    session.active = false;
+    Serial.println("The signed attendance session expired; stored detections remain available for sync.");
   }
 
-  const bool clockValid = time(nullptr) >= 1700000000;
-  const bool syncDue = clockValid
-      ? now - lastTimeSyncAt >= kNtpSyncIntervalMs
-      : lastTimeSyncAt == 0 || now - lastTimeSyncAt >= nextNtpRetryDelayMs;
-  if (syncDue) {
-    processSerialProvisioning();
-    syncClock();
-  }
-  if (time(nullptr) < 1700000000) {
-    resetSession();
-    delay(250);
-    return;
-  }
-  const uint32_t pollInterval = lastPollSucceeded
-      ? kSessionPollIntervalMs : kPollRetryIntervalMs;
-  if (now - lastPollAt >= pollInterval) {
-    processSerialProvisioning();
-    feedWatchdog();
-    lastPollSucceeded = refreshActiveSession();
-    feedWatchdog();
-    lastPollAt = millis();
-  }
   if (session.active && !scanning) startScanner();
-  const uint32_t uploadInterval = lastUploadSucceeded
-      ? kUploadIntervalMs : kUploadRetryIntervalMs;
-  if (session.active && now - lastUploadAt >= uploadInterval) {
-    processSerialProvisioning();
-    feedWatchdog();
-    lastUploadSucceeded = uploadBatch();
-    feedWatchdog();
-    lastUploadAt = millis();
-  }
+
   feedWatchdog();
   delay(10);
 }

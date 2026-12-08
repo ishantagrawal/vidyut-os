@@ -50,6 +50,13 @@ Configure these environment variables on the backend host:
   Billing view. Billing requests only read subscription and invoice status;
   they do not create or change payments. Subscription scans are bounded to
   2,000 records and explicitly report when that limit is reached.
+- Attendance report email: configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`,
+  `SMTP_PASS`, and `SMTP_FROM` for SMTP (including Gmail App Passwords), or set
+  `RESEND_API_KEY` and `SMTP_FROM` for Resend. Verified faculty and Warden
+  addresses receive the attendance PDF when a session closes. With no mail
+  provider configured, development/local/test environments return a development-only
+  verification code and skip outbound email; production requires a configured
+  provider.
 
 The Founder signs in with account ID `FOUNDER`; the seeded SVNIT Dean uses
 `DEAN`. Creating a college provisions its Dean, Student Onboarding Staff, and

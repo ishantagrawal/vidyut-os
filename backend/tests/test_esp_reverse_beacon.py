@@ -1,0 +1,451 @@
+import base64
+import hashlib
+import hmac
+import os
+import sqlite3
+import sys
+from datetime import timedelta
+from types import SimpleNamespace
+
+import pytest
+from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from fastapi import BackgroundTasks, FastAPI, HTTPException
+from starlette.requests import Request
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+import attendance_v2
+
+
+COLLEGE_ID = "TEST-COLLEGE"
+SESSION_ID = "SES-REVERSE-BEACON"
+STUDENT_ID = "STU-101"
+ROLL_NO = "101"
+FACULTY_ID = "FAC-1"
+ROOM_CODE = "Room-101"
+ROOM_SECRET = b"R" * 32
+
+
+class _Cursor:
+    def __init__(self, cursor):
+        self._cursor = cursor
+        self.rowcount = cursor.rowcount
+
+    def fetchone(self):
+        row = self._cursor.fetchone()
+        return dict(row) if row is not None else None
+
+    def fetchall(self):
+        return [dict(row) for row in self._cursor.fetchall()]
+
+
+class _Connection:
+    def __init__(self, connection):
+        self._connection = connection
+
+    def exec(self, query, params=()):
+        return _Cursor(self._connection.execute(query, params))
+
+    def commit(self):
+        self._connection.commit()
+
+    def rollback(self):
+        self._connection.rollback()
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def reverse_beacon():
+    raw_connection = sqlite3.connect(":memory:")
+    raw_connection.row_factory = sqlite3.Row
+    for ddl in attendance_v2.TABLES.values():
+        raw_connection.execute(ddl)
+    raw_connection.execute(
+        """
+        CREATE TABLE users (
+            college_id TEXT NOT NULL, user_id TEXT NOT NULL, role TEXT NOT NULL,
+            full_name TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+
+    now = attendance_v2._now()
+    created_at = (now - timedelta(minutes=1)).isoformat(timespec="seconds")
+    expires_at = (now + timedelta(minutes=10)).isoformat(timespec="seconds")
+    fernet = Fernet(Fernet.generate_key())
+    encrypted_secret = fernet.encrypt(ROOM_SECRET.hex().encode("ascii")).decode("ascii")
+    raw_connection.execute(
+        """
+        INSERT INTO attendance_v2_beacons
+            (college_id, tenant_id, id, name, scope, owner_id, uuid, major, minor,
+             min_rssi, beacon_code, signing_secret_enc, room_secret_enc, hostel_block,
+             wing_name, is_active, created_at)
+        VALUES (?, ?, 'BEACON-1', ?, 'CLASS', ?, 'uuid-1', 1, 1, -80,
+                'AABBCCDD', ?, ?, '', '', 1, ?)
+        """,
+        (
+            COLLEGE_ID, COLLEGE_ID, ROOM_CODE, FACULTY_ID,
+            encrypted_secret, encrypted_secret, created_at,
+        ),
+    )
+    raw_connection.execute(
+        """
+        INSERT INTO attendance_v2_courses
+            (college_id, tenant_id, id, code, title, faculty_id, default_beacon_id, created_at)
+        VALUES (?, ?, 'COURSE-1', 'CS101', 'Computer Science', ?, 'BEACON-1', ?)
+        """,
+        (COLLEGE_ID, COLLEGE_ID, FACULTY_ID, created_at),
+    )
+    raw_connection.execute(
+        "INSERT INTO users (college_id, user_id, role, full_name) VALUES (?, ?, 'Faculty', 'Faculty One')",
+        (COLLEGE_ID, FACULTY_ID),
+    )
+    raw_connection.execute(
+        "INSERT INTO users (college_id, user_id, role, full_name) VALUES (?, ?, 'Student', 'Student One')",
+        (COLLEGE_ID, STUDENT_ID),
+    )
+    raw_connection.execute(
+        """
+        INSERT INTO attendance_v2_course_enrollments
+            (college_id, tenant_id, id, course_id, student_id, roll_no, student_name, created_at)
+        VALUES (?, ?, 'ENROLLMENT-1', 'COURSE-1', ?, ?, 'Student One', ?)
+        """,
+        (COLLEGE_ID, COLLEGE_ID, STUDENT_ID, ROLL_NO, created_at),
+    )
+    raw_connection.execute(
+        """
+        INSERT INTO attendance_v2_sessions
+            (college_id, tenant_id, id, scope, course_id, department, year, division,
+             wing_name, hostel_block, beacon_id, beacon_ids_json, created_by, status,
+             expires_at, current_nonce, nonce_expires_at, ble_nonce, ble_nonce_expires_at,
+             session_nonce, created_at)
+        VALUES (?, ?, ?, 'CLASS', 'COURSE-1', '', '', '', '', '', 'BEACON-1',
+                '[\"BEACON-1\"]', ?, 'OPEN', ?, 'current', ?, 'deadbeef', ?,
+                'session-nonce-for-testing', ?)
+        """,
+        (
+            COLLEGE_ID, COLLEGE_ID, SESSION_ID, FACULTY_ID,
+            expires_at, expires_at, expires_at, created_at,
+        ),
+    )
+    raw_connection.commit()
+    connection = _Connection(raw_connection)
+    backend = {
+        "ACTIVE_COLLEGE_ID": SimpleNamespace(get=lambda: COLLEGE_ID),
+        "get_conn": lambda: connection,
+        "db_exec": lambda conn, query, params=(): conn.exec(query, params),
+        "_beacon_signing_cipher": lambda: fernet,
+        "expected_webauthn_origin": lambda _request: ("https://portal.example.edu", "portal.example.edu"),
+    }
+    app = FastAPI()
+    app.state.attendance_v2_backend = backend
+    request = Request({
+        "type": "http",
+        "method": "POST",
+        "path": "/api/attendance-v2/faculty/sync-esp-batch",
+        "headers": [],
+        "query_string": b"",
+        "app": app,
+    })
+    request.state.college_id = COLLEGE_ID
+    request.state.user = {"user_id": FACULTY_ID, "role": "Faculty"}
+    request.state.tenant = {"modules": {"class_attendance": True}}
+    yield raw_connection, request, created_at, now
+    raw_connection.close()
+
+
+def _signed_body(detections, *, session_id=SESSION_ID, started_at=None):
+    body = attendance_v2.SyncEspBatchInput(
+        session_id=session_id,
+        room_code=ROOM_CODE,
+        started_at=started_at,
+        session_nonce="session-nonce-for-testing",
+        esp_batch_sig="0" * 64,
+        detections=detections,
+    )
+    body.esp_batch_sig = attendance_v2._reverse_beacon_batch_signature(
+        ROOM_SECRET, body.room_code, body.session_nonce, body.detections
+    )
+    return body
+
+
+def _detection(now, *, rssi=-60):
+    return attendance_v2.EspReverseBeaconDetection(
+        student_id=STUDENT_ID,
+        roll_no=ROLL_NO,
+        rssi=rssi,
+        captured_at=now.isoformat(timespec="seconds"),
+    )
+
+
+def test_syncs_signed_enrolled_detection(reverse_beacon):
+    raw_connection, request, _created_at, now = reverse_beacon
+    result = attendance_v2.sync_esp_reverse_beacon_batch(
+        _signed_body([_detection(now)]), request
+    )
+
+    assert result == {
+        "synced_count": 1,
+        "skipped_count": 0,
+        "already_present_count": 0,
+        "session_id": SESSION_ID,
+    }
+    row = raw_connection.execute(
+        "SELECT status, method, measured_rssi FROM attendance_v2_records WHERE session_id = ?",
+        (SESSION_ID,),
+    ).fetchone()
+    assert tuple(row) == ("PRESENT", "ESP_REVERSE_BEACON", -60)
+
+
+def test_rejects_invalid_batch_signature(reverse_beacon):
+    _raw_connection, request, _created_at, now = reverse_beacon
+    body = _signed_body([_detection(now)])
+    body.esp_batch_sig = "0" * 64
+
+    with pytest.raises(HTTPException) as error:
+        attendance_v2.sync_esp_reverse_beacon_batch(body, request)
+
+    assert error.value.status_code == 403
+
+
+def test_skips_rssi_below_minus_80(reverse_beacon):
+    raw_connection, request, _created_at, now = reverse_beacon
+    result = attendance_v2.sync_esp_reverse_beacon_batch(
+        _signed_body([_detection(now, rssi=-81)]), request
+    )
+
+    assert result["skipped_count"] == 1
+    assert result["synced_count"] == 0
+    assert raw_connection.execute(
+        "SELECT COUNT(*) FROM attendance_v2_records WHERE session_id = ?",
+        (SESSION_ID,),
+    ).fetchone()[0] == 0
+
+
+def test_firmware_formatted_batch_matches_backend_signature(reverse_beacon):
+    raw_connection, request, _created_at, now = reverse_beacon
+    detection = attendance_v2.EspReverseBeaconDetection(
+        student_id="",
+        roll_no="",
+        ble_roll_id=101,
+        ble_nonce="a1b2c3d4",
+        ble_proof="0123456789abcdef",
+        rssi=-60,
+        device_sig="",
+        captured_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    firmware_json = (
+        '{"detections":[{"ble_nonce":"a1b2c3d4","ble_proof":"0123456789abcdef",'
+        '"ble_roll_id":101,"captured_at":"' + detection.captured_at + '",'
+        '"device_sig":"","roll_no":"","rssi":-60,"student_id":""}],'
+        '"room_code":"Room-101","session_nonce":"session-nonce-for-testing"}'
+    )
+    expected_signature = hmac.new(
+        ROOM_SECRET, firmware_json.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+    raw_connection.execute(
+        "UPDATE attendance_v2_beacons SET room_secret_enc = '' WHERE id = 'BEACON-1'"
+    )
+    backend = request.app.state.attendance_v2_backend
+    conn = backend["get_conn"]()
+    try:
+        beacon = attendance_v2._beacon(conn, backend, "BEACON-1")
+        secret = attendance_v2._ensure_room_secret(conn, backend, beacon)
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert secret == ROOM_SECRET
+    assert attendance_v2._reverse_beacon_batch_signature(
+        secret, ROOM_CODE, "session-nonce-for-testing", [detection]
+    ) == expected_signature
+
+
+def test_offline_resync_is_idempotent(reverse_beacon):
+    raw_connection, request, created_at, now = reverse_beacon
+    body = _signed_body(
+        [_detection(now)],
+        session_id=None,
+        started_at=created_at,
+    )
+
+    first = attendance_v2.sync_esp_reverse_beacon_batch(body, request)
+    second = attendance_v2.sync_esp_reverse_beacon_batch(body, request)
+
+    assert first["synced_count"] == 1
+    assert second["synced_count"] == 0
+    assert second["already_present_count"] == 1
+    assert raw_connection.execute(
+        "SELECT COUNT(*) FROM attendance_v2_records WHERE session_id = ?",
+        (SESSION_ID,),
+    ).fetchone()[0] == 1
+
+
+def test_faculty_session_start_returns_signed_activation(reverse_beacon):
+    raw_connection, request, _created_at, _now = reverse_beacon
+    raw_connection.execute(
+        "DELETE FROM attendance_v2_sessions WHERE college_id = ? AND id = ?",
+        (COLLEGE_ID, SESSION_ID),
+    )
+    raw_connection.commit()
+    session_input = attendance_v2.SessionInput(
+        scope="CLASS",
+        beacon_id="BEACON-1",
+        course_id="COURSE-1",
+    )
+
+    response = attendance_v2.start_session(
+        session_input,
+        request,
+    )
+
+    assert response["id"] == response["session_id"]
+    assert response["beacon_id"] == "BEACON-1"
+    assert response["room_code"] == ROOM_CODE
+    assert response["session_nonce"]
+    assert response["ble_nonce"]
+    assert response["started_at"]
+    assert response["room_sig"] == attendance_v2._reverse_beacon_activation_signature(
+        ROOM_SECRET,
+        response["session_id"],
+        ROOM_CODE,
+        response["session_nonce"],
+        response["expires_at"],
+        response["ble_nonce"],
+        response["started_at"],
+    )
+    assert response["activation_sig"] == response["room_sig"]
+    required_fields = {
+        "session_id",
+        "room_code",
+        "beacon_id",
+        "session_nonce",
+        "ble_nonce",
+        "expires_at",
+        "room_sig",
+        "activation_sig",
+    }
+    assert required_fields.issubset(response["activation"])
+    assert all(response[field] == response["activation"][field] for field in required_fields)
+
+    retry = attendance_v2.start_session(session_input, request)
+    assert retry["session_id"] == response["session_id"]
+    assert retry["room_sig"] == response["room_sig"]
+    assert retry["idempotent"] is True
+
+
+def test_student_open_sessions_includes_room_and_session_nonce(reverse_beacon):
+    _raw_connection, faculty_request, _created_at, _now = reverse_beacon
+    request = Request({
+        "type": "http",
+        "method": "GET",
+        "path": "/api/attendance-v2/student/open-sessions",
+        "headers": [],
+        "query_string": b"",
+        "app": faculty_request.app,
+    })
+    request.state.user = {"user_id": STUDENT_ID, "role": "Student", "full_name": "Student One"}
+    request.state.tenant = {
+        "modules": {"class_attendance": True},
+        "primary_domain": "portal.example.edu",
+    }
+
+    sessions = attendance_v2.student_open_sessions(request)
+
+    assert len(sessions) == 1
+    assert sessions[0]["room_code"] == ROOM_CODE
+    assert sessions[0]["session_nonce"] == "session-nonce-for-testing"
+
+
+def test_faculty_active_sessions_include_signed_activation_and_live_count(reverse_beacon):
+    raw_connection, request, created_at, _now = reverse_beacon
+    raw_connection.execute(
+        """
+        INSERT INTO attendance_v2_records
+            (college_id, id, session_id, student_id, roll_no, status, method, measured_rssi, marked_at)
+        VALUES (?, 'REC-PRESENT', ?, ?, ?, 'PRESENT', 'ESP_REVERSE_BEACON', -60, ?)
+        """,
+        (COLLEGE_ID, SESSION_ID, STUDENT_ID, ROLL_NO, created_at),
+    )
+    raw_connection.commit()
+
+    sessions = attendance_v2.faculty_active_sessions(request)
+
+    assert len(sessions) == 1
+    session = sessions[0]
+    assert session["session_id"] == SESSION_ID
+    assert session["course_id"] == "COURSE-1"
+    assert session["course_code"] == "CS101"
+    assert session["course_title"] == "Computer Science"
+    assert session["beacon_id"] == "BEACON-1"
+    assert session["room_code"] == ROOM_CODE
+    assert session["session_nonce"] == "session-nonce-for-testing"
+    assert session["created_at"] == created_at
+    assert session["expires_at"]
+    assert session["present_count"] == 1
+    assert session["room_sig"]
+    assert session["activation_sig"] == session["room_sig"]
+
+
+def test_close_session_returns_session_id_and_present_count(reverse_beacon, monkeypatch):
+    raw_connection, request, created_at, _now = reverse_beacon
+    raw_connection.execute(
+        """
+        INSERT INTO attendance_v2_records
+            (college_id, id, session_id, student_id, roll_no, status, method, measured_rssi, marked_at)
+        VALUES (?, 'REC-PRESENT', ?, ?, ?, 'PRESENT', 'ESP_REVERSE_BEACON', -60, ?)
+        """,
+        (COLLEGE_ID, SESSION_ID, STUDENT_ID, ROLL_NO, created_at),
+    )
+    raw_connection.commit()
+    monkeypatch.setattr(attendance_v2, "_report_data", lambda *_args: None)
+
+    result = attendance_v2.close_session(SESSION_ID, request, BackgroundTasks())
+
+    assert result["success"] is True
+    assert result["session_id"] == SESSION_ID
+    assert result["status"] == "CLOSED"
+    assert result["present_count"] == 1
+
+
+def test_verifies_optional_bound_student_device_signature(reverse_beacon):
+    raw_connection, request, _created_at, now = reverse_beacon
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    public_key = private_key.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    raw_connection.execute(
+        """
+        INSERT INTO attendance_v2_student_devices
+            (college_id, student_id, webauthn_credential_id, public_key_cbor,
+             reference_face_embedding_enc, ble_secret_enc, locked_at, approved_by)
+        VALUES (?, ?, 'KEY-1', ?, 'encrypted-reference', '', ?, 'FAC-1')
+        """,
+        (
+            COLLEGE_ID, STUDENT_ID, base64.b64encode(public_key).decode("ascii"),
+            now.isoformat(timespec="seconds"),
+        ),
+    )
+    detection = _detection(now)
+    message = "|".join((
+        SESSION_ID,
+        "session-nonce-for-testing",
+        STUDENT_ID,
+        ROLL_NO,
+        str(detection.rssi),
+        detection.captured_at,
+    ))
+    signature = private_key.sign(message.encode("utf-8"), ec.ECDSA(hashes.SHA256()))
+    detection.device_sig = base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii")
+
+    result = attendance_v2.sync_esp_reverse_beacon_batch(
+        _signed_body([detection]), request
+    )
+
+    assert result["synced_count"] == 1
+    assert result["skipped_count"] == 0

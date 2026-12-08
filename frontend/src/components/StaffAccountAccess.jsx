@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '../api';
 import { ListRowSkeleton } from './SkeletonLoader';
+import CredentialActions from './CredentialActions';
 
 export default function StaffAccountAccess({ apiUrl, user, collegeId }) {
   const [accounts, setAccounts] = useState([]);
@@ -47,7 +48,13 @@ export default function StaffAccountAccess({ apiUrl, user, collegeId }) {
       });
       const data = await response.json();
       if (!response.ok || !data.success) throw new Error(data.detail || 'Could not update password.');
-      setCredential({ user_id: account.user_id, full_name: account.full_name, password: data.temporary_password });
+      setCredential({
+        user_id: account.user_id,
+        full_name: data.full_name || account.full_name,
+        role: account.role,
+        phone: data.phone || account.phone,
+        password: data.temporary_password
+      });
       setMessage(data.message);
       await loadAccounts();
     } catch (saveError) {
@@ -72,6 +79,9 @@ export default function StaffAccountAccess({ apiUrl, user, collegeId }) {
       {credential && (
         <div className="ptm-alert-success" role="status">
           Temporary password for <strong>{credential.user_id}</strong>: <code>{credential.password}</code>. Share privately; it is shown only once.
+          {credential.role === 'Faculty' && (
+            <CredentialActions item={{ ...credential, temporary_password: credential.password }} />
+          )}
         </div>
       )}
       {loading ? (

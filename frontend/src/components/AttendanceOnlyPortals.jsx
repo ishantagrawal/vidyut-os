@@ -4,6 +4,7 @@ import { apiFetch } from '../api';
 import { getCached, setCached } from '../cache';
 import { Capacitor } from '@capacitor/core';
 import { extractErrorMessage } from '../utils/errorParser.ts';
+import { savePdfToDownloads } from '../utils/nativeDownloads.js';
 import {
   acquireFrontCameraStream,
   formatCameraError,
@@ -13,11 +14,16 @@ import {
 import {
   broadcastIosAttendanceForFiveSeconds,
   broadcastAttendanceForFiveSeconds,
+  ensureStudentAttendanceDeviceKey,
   getBleKeyAgreementPublicKey,
   installBleHmacKey,
   stopBleAdvertising
 } from '../utils/hardwareAuth.js';
-import { enrollDeviceKey, getActiveDeviceKey, signChallenge as signDeviceChallenge } from '../utils/deviceKey.js';
+import {
+  enrollDeviceKey,
+  getActiveDeviceKey,
+  signChallenge as signDeviceChallenge,
+} from '../utils/deviceKey.js';
 import { computeBleRollId } from '../utils/bleRollId.js';
 import DeanStaffManager from './DeanStaffManager';
 import StaffAccountAccess from './StaffAccountAccess';
@@ -188,12 +194,15 @@ async function downloadPdf(apiUrl, path, filename) {
     const data = await response.json().catch(() => ({}));
     throw new Error(extractErrorMessage(data, `Could not download PDF (${response.status}).`));
   }
-  const url = URL.createObjectURL(await response.blob());
+  const blob = await response.blob();
+  if (await savePdfToDownloads(filename, blob)) return true;
+  const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
   link.download = filename;
   link.click();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return false;
 }
 
 function bytesFromBase64Url(value) {
@@ -254,7 +263,16 @@ function useDismissSheet(onClose) {
   };
 }
 
-export function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
+export function AttendanceCheckIn({
+  apiUrl,
+  session,
+  user,
+  onDone,
+  onClose,
+  inline = false,
+  autoStart = false,
+  onBleStatusChange,
+}) {
   const videoRef = useRef(null);
   const streamRef = useRef(null);
   const checkInAbortRef = useRef(null);
@@ -262,6 +280,8 @@ export function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
   const currentSessionRef = useRef(null);
   const liveImageRef = useRef('');
   const rollIdRef = useRef(null);
+  const prepareCheckInRef = useRef(null);
+  const autoStartTriggeredRef = useRef(false);
   const isIos = Capacitor.getPlatform() === 'ios';
   const [cameraReady, setCameraReady] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -275,6 +295,11 @@ export function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
   const [showBleDiag, setShowBleDiag] = useState(false);
   const [error, setError] = useState('');
   const dismissProps = useDismissSheet(onClose);
+
+  const reportBleStatus = (next) => {
+    setBleStatus(next);
+    onBleStatusChange?.(next);
+  };
 
   useEffect(() => {
     if (isIos) return undefined;
@@ -358,6 +383,94 @@ export function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
     };
   }, []);
 
+  async function confirmDeviceSign(controller) {
+    const currentSession = currentSessionRef.current;
+    if (!currentSession || !liveImageRef.current) return;
+    try {
+      const nonceExpiry = Date.parse(currentSession.nonce_expires_at || '');
+      if (Number.isFinite(nonceExpiry) && nonceExpiry <= Date.now()) {
+        throw new Error('The attendance challenge expired. Run the face check again to get a fresh challenge.');
+      }
+      setFaceStatus("Signing attendance challenge with this device\u2019s key\u2026");
+      const activeKey = Capacitor.getPlatform() === 'android'
+        ? await ensureStudentAttendanceDeviceKey({
+          apiUrl,
+          studentId: user?.roll_number ?? user?.roll_no ?? user?.user_id,
+          referenceImageBase64: liveImageRef.current,
+        })
+        : getActiveDeviceKey();
+      const alias = activeKey.alias || `vidyut-checkin-${user?.user_id || 'student'}`;
+      const signature = await signDeviceChallenge(alias, currentSession.current_nonce);
+      setFaceStatus('Device key confirmed. Matching your face with the enrolled reference…');
+      reportBleStatus({
+        stage: 'token_request',
+        pollStatus: 'Requesting BLE token'
+      });
+      const token = await requestAttendanceApi(
+        apiUrl,
+        `/sessions/${encodeURIComponent(session.id)}/${isIos ? 'ios-ble-token' : 'android-ble-nonce'}`,
+        {
+          method: 'POST',
+          signal: controller.signal,
+          timeoutMs: 15000,
+          body: JSON.stringify({
+            session_nonce: currentSession.current_nonce,
+            credential: {
+              id: alias,
+              key_id: activeKey.keyId || undefined,
+              signature,
+              type: 'ecdsa-device-key'
+            },
+            live_image_base64: liveImageRef.current
+          })
+        }
+      );
+      setFaceStatus('Face matched. Broadcasting the attendance proof…');
+      const effectiveRollId = Number.isInteger(token.roll_id) ? token.roll_id : rollIdRef.current;
+      const updateBleStatus = (next) => {
+        const pollLabel = next.stage === 'advertising'
+          ? `Broadcasting (${next.remainingSeconds ?? 5}s)`
+          : next.stage === 'completed'
+            ? 'Broadcast complete'
+            : next.stage === 'error'
+              ? 'Advertising failed'
+              : 'Starting BLE advertiser';
+        reportBleStatus({
+          ...next,
+          rollId: effectiveRollId,
+          sessionNonce: token.session_nonce,
+          pollStatus: pollLabel,
+          error: next.error || ''
+        });
+      };
+      updateBleStatus({ stage: 'token_issued', started: false });
+      const broadcastOpts = { signal: controller.signal, onStatus: updateBleStatus };
+      if (isIos) {
+        await broadcastIosAttendanceForFiveSeconds(
+          token.session_nonce,
+          effectiveRollId,
+          token.attendance_token,
+          broadcastOpts
+        );
+      } else {
+        await broadcastAttendanceForFiveSeconds(token.session_nonce, effectiveRollId, broadcastOpts);
+      }
+      await impactSuccess().catch((hapticError) => console.error('Could not trigger check-in haptic feedback:', hapticError));
+      liveImageRef.current = '';
+      currentSessionRef.current = null;
+      onDone({ iosBleAdvertised: isIos });
+    } catch (checkInError) {
+      if (!controller.signal.aborted) {
+        if (String(checkInError?.message || '').includes('challenge expired')) {
+          liveImageRef.current = '';
+          currentSessionRef.current = null;
+          setPhase('face');
+        }
+        throw checkInError;
+      }
+    }
+  }
+
   const prepareCheckIn = async () => {
     if (!cameraReady || !videoRef.current) {
       setError('Wait for the camera preview before checking in.');
@@ -371,7 +484,7 @@ export function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
     checkInAbortRef.current = controller;
     setBusy(true);
     setError('');
-    setBleStatus(null);
+    reportBleStatus(null);
     let timedOut = false;
     try {
       liveImageRef.current = await captureAlignedFaceImage(videoRef.current, setFaceStatus, controller.signal);
@@ -406,7 +519,7 @@ export function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
       rollIdRef.current = rollId;
       setPhase('signing');
       setFaceStatus('Face check passed. Signing attendance challenge…');
-      setBleStatus({
+      reportBleStatus({
         stage: 'signing',
         rollId,
         sessionNonce: currentSession.ble_nonce || '',
@@ -419,14 +532,13 @@ export function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
         timedOut = true;
         controller.abort();
         void stopBleAdvertising().catch(() => {});
-        setBleStatus((prev) => ({
-          ...(prev || {}),
+        reportBleStatus({
           stage: 'timeout',
           started: false,
           timedOut: true,
           pollStatus: 'Timed out (30s)',
           error: 'Reverse-BLE check-in timed out after 30 seconds.'
-        }));
+        });
         setError('Reverse-BLE check-in timed out after 30 seconds. Check Bluetooth and tap Retry.');
         setPhase('face');
         setBusy(false);
@@ -439,7 +551,7 @@ export function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
       if (!timedOut && !controller.signal.aborted) {
         const msg = extractErrorMessage(checkInError, 'Could not verify this check-in.');
         setError(msg);
-        setBleStatus((prev) => (prev ? { ...prev, stage: 'error', started: false, pollStatus: 'Failed', error: msg } : null));
+        reportBleStatus({ stage: 'error', started: false, pollStatus: 'Failed', error: msg });
       }
       setPhase('face');
     } finally {
@@ -452,89 +564,16 @@ export function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
     }
   };
 
-  const confirmDeviceSign = async (controller) => {
-    const currentSession = currentSessionRef.current;
-    if (!currentSession || !liveImageRef.current) return;
-    try {
-      const nonceExpiry = Date.parse(currentSession.nonce_expires_at || '');
-      if (Number.isFinite(nonceExpiry) && nonceExpiry <= Date.now()) {
-        throw new Error('The attendance challenge expired. Run the face check again to get a fresh challenge.');
-      }
-      setFaceStatus("Signing attendance challenge with this device\u2019s key\u2026");
-      const activeKey = getActiveDeviceKey();
-      const alias = activeKey.alias || `vidyut-checkin-${user?.user_id || 'student'}`;
-      const signature = await signDeviceChallenge(alias, currentSession.current_nonce);
-      setFaceStatus('Device key confirmed. Matching your face with the enrolled reference…');
-      setBleStatus((prev) => ({
-        ...(prev || {}),
-        stage: 'token_request',
-        pollStatus: 'Requesting BLE token'
-      }));
-      const token = await requestAttendanceApi(
-        apiUrl,
-        `/sessions/${encodeURIComponent(session.id)}/${isIos ? 'ios-ble-token' : 'android-ble-nonce'}`,
-        {
-          method: 'POST',
-          signal: controller.signal,
-          timeoutMs: 15000,
-          body: JSON.stringify({
-            session_nonce: currentSession.current_nonce,
-            credential: {
-              id: alias,
-              key_id: activeKey.keyId || undefined,
-              signature,
-              type: 'ecdsa-device-key'
-            },
-            live_image_base64: liveImageRef.current
-          })
-        }
-      );
-      setFaceStatus('Face matched. Broadcasting the attendance proof…');
-      const effectiveRollId = Number.isInteger(token.roll_id) ? token.roll_id : rollIdRef.current;
-      const updateBleStatus = (next) => {
-        const pollLabel = next.stage === 'advertising'
-          ? 'Advertising 0x564F live'
-          : next.stage === 'completed'
-            ? 'Broadcast complete'
-            : next.stage === 'error'
-              ? 'Advertising failed'
-              : 'Starting BLE advertiser';
-        setBleStatus((prev) => ({
-          ...(prev || {}),
-          ...next,
-          rollId: effectiveRollId,
-          sessionNonce: token.session_nonce,
-          pollStatus: pollLabel,
-          error: next.error || ''
-        }));
-      };
-      updateBleStatus({ stage: 'token_issued', started: false });
-      const broadcastOpts = { signal: controller.signal, onStatus: updateBleStatus };
-      if (isIos) {
-        await broadcastIosAttendanceForFiveSeconds(
-          token.session_nonce,
-          effectiveRollId,
-          token.attendance_token,
-          broadcastOpts
-        );
-      } else {
-        await broadcastAttendanceForFiveSeconds(token.session_nonce, effectiveRollId, broadcastOpts);
-      }
-      await impactSuccess().catch((hapticError) => console.error('Could not trigger check-in haptic feedback:', hapticError));
-      liveImageRef.current = '';
-      currentSessionRef.current = null;
-      onDone({ iosBleAdvertised: isIos });
-    } catch (checkInError) {
-      if (!controller.signal.aborted) {
-        if (String(checkInError?.message || '').includes('challenge expired')) {
-          liveImageRef.current = '';
-          currentSessionRef.current = null;
-          setPhase('face');
-        }
-        throw checkInError;
-      }
-    }
-  };
+  useEffect(() => {
+    prepareCheckInRef.current = prepareCheckIn;
+  });
+
+  useEffect(() => {
+    if (!autoStart || !cameraReady || autoStartTriggeredRef.current) return;
+    autoStartTriggeredRef.current = true;
+    void prepareCheckInRef.current?.();
+  }, [autoStart, cameraReady]);
+
 
   /* ── derive a smooth ring progress per phase ── */
   const ringProgress = busy
@@ -548,6 +587,74 @@ export function AttendanceCheckIn({ apiUrl, session, user, onDone, onClose }) {
   /* SVG ring maths */
   const R = 108;                 // radius inside the 240 px viewfinder
   const C = 2 * Math.PI * R;    // circumference ≈ 678.6
+
+  if (inline) {
+    const roomName = session.room_code || session.beacon?.name || 'classroom';
+    const isBroadcasting = bleStatus?.stage === 'advertising';
+    const inlineStatus = isBroadcasting
+      ? `Broadcasting to ${roomName}… ${bleStatus.remainingSeconds ?? 5}s`
+      : busy
+        ? (faceStatus || 'Checking attendance…')
+        : error
+          ? 'Check-in needs another try.'
+          : 'Center your face and blink once to continue.';
+    return (
+      <div className="mt-5 border-t border-[var(--border-subtle)] pt-6">
+        <div className="mb-3 flex items-center justify-between gap-3">
+          <p className="text-sm font-semibold text-[var(--text-primary)]">Face check</p>
+          <button
+            type="button"
+            onClick={onClose}
+            className="shrink-0 rounded-full px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+          >
+            Cancel
+          </button>
+        </div>
+        <div className="flex items-center gap-4">
+          <div className="relative h-20 w-20 shrink-0 overflow-hidden rounded-xl bg-slate-900">
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              data-testid="av-camera-video"
+              className="h-full w-full object-cover"
+              style={{ transform: 'scaleX(-1)' }}
+            />
+            <span className="pointer-events-none absolute inset-x-5 inset-y-3 rounded-[50%] border border-dashed border-white/60" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-medium text-[var(--text-primary)]" role="status" aria-live="polite">
+              {inlineStatus}
+            </p>
+            <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
+              Keep your face centered in the preview.
+            </p>
+          </div>
+        </div>
+        {error && <p className="mt-3 text-xs text-rose-600 dark:text-rose-400" role="alert">{error}</p>}
+        <button
+          type="button"
+          onClick={prepareCheckIn}
+          disabled={busy || !cameraReady}
+          aria-live="polite"
+          className="mt-4 flex min-h-12 w-full items-center justify-center gap-2 rounded-full bg-[#0F172A] px-4 text-sm font-semibold text-white transition-all disabled:cursor-wait disabled:opacity-80 dark:bg-emerald-500 dark:text-slate-950"
+        >
+          {busy && (
+            <span
+              aria-hidden="true"
+              className={`h-5 w-5 shrink-0 rounded-full ${isBroadcasting ? '' : 'animate-spin border-2 border-current border-r-transparent'}`}
+              style={isBroadcasting ? {
+                background: `conic-gradient(#34d399 ${((5 - (bleStatus.remainingSeconds ?? 5)) / 5) * 100}%, transparent 0)`,
+                mask: 'radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1px))',
+              } : undefined}
+            />
+          )}
+          <span>{busy ? 'Please wait…' : !cameraReady ? 'Starting camera…' : error ? 'Try again' : 'Start face check'}</span>
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className="av-checkin-screen">
@@ -2665,10 +2772,15 @@ function ReportEmailSettings({ apiUrl }) {
     event.preventDefault();
     setBusy(true); setError(''); setMessage('');
     try {
-      await requestJson(apiUrl, '/report-email/verification', { method: 'POST', body: JSON.stringify({ email }) });
+      const result = await requestJson(apiUrl, '/report-email/verification', { method: 'POST', body: JSON.stringify({ email }) });
       setCodeSent(true);
       setVerified(false);
-      setMessage('Verification code sent. Check your inbox.');
+      if (result.development_notice && result.verification_code) {
+        setCode(result.verification_code);
+        setMessage(`${result.development_notice} Code: ${result.verification_code}`);
+      } else {
+        setMessage('Verification code sent. Check your inbox.');
+      }
     } catch (sendError) { setError(extractErrorMessage(sendError)); }
     finally { setBusy(false); }
   };
@@ -2718,6 +2830,7 @@ function DailyReportsPanel({ apiUrl, scope, showEmailSettings = true }) {
   const [auditSession, setAuditSession] = useState('');
   const [auditRows, setAuditRows] = useState([]);
   const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async (selectedDate) => {
@@ -2737,9 +2850,10 @@ function DailyReportsPanel({ apiUrl, scope, showEmailSettings = true }) {
   };
 
   const download = async (report) => {
-    setError('');
+    setError(''); setMessage('');
     try {
-      await downloadPdf(apiUrl, `/reports/session/${encodeURIComponent(report.session_id)}.pdf`, `${date}-${report.scope.toLowerCase()}-attendance.pdf`);
+      const saved = await downloadPdf(apiUrl, `/reports/session/${encodeURIComponent(report.session_id)}.pdf`, `${date}-${report.scope.toLowerCase()}-attendance.pdf`);
+      if (saved) setMessage('PDF saved to Downloads');
     } catch (downloadError) { setError(extractErrorMessage(downloadError)); }
   };
   const viewAudit = async (report) => {
@@ -2775,6 +2889,7 @@ function DailyReportsPanel({ apiUrl, scope, showEmailSettings = true }) {
           <button type="button" className="av-secondary" onClick={() => void load(date)}>Retry</button>
         </div>
       )}
+        {message && <p className="av-success" role="status">{message}</p>}
         <div className="av-list">
           {reports.map((report) => (
             <div key={report.session_id}>
@@ -2801,6 +2916,14 @@ function DailyReportsPanel({ apiUrl, scope, showEmailSettings = true }) {
         </div>
       </section>
     </>
+  );
+}
+
+export function FacultyAttendanceReports({ apiUrl }) {
+  return (
+    <div className="av-root w-full min-w-0">
+      <DailyReportsPanel apiUrl={apiUrl} scope="CLASS" />
+    </div>
   );
 }
 

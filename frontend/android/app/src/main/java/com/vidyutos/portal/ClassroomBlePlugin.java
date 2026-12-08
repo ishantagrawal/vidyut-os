@@ -12,6 +12,7 @@ import android.bluetooth.BluetoothProfile;
 import android.bluetooth.le.BluetoothLeScanner;
 import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanResult;
+import android.bluetooth.le.ScanSettings;
 import android.os.ParcelUuid;
 import android.content.Context;
 import android.content.pm.PackageManager;
@@ -63,6 +64,12 @@ import javax.crypto.SecretKey;
                 Manifest.permission.BLUETOOTH_SCAN,
                 Manifest.permission.BLUETOOTH_CONNECT
             }
+        ),
+        @Permission(
+            alias = "classroomBleLegacy",
+            strings = {
+                Manifest.permission.ACCESS_FINE_LOCATION
+            }
         )
     }
 )
@@ -75,7 +82,6 @@ public class ClassroomBlePlugin extends Plugin {
     private static final UUID TIME_SYNC_UUID = UUID.fromString("6e400005-b5a3-f393-e0a9-e50e24dcca9e");
     private static final ParcelUuid SERVICE_DATA_564F = ParcelUuid.fromString("0000564f-0000-1000-8000-00805f9b34fb");
     private static final UUID CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
-    private static final String DEVICE_KEY_ALIAS = "hms-attendance-signing-key-v1";
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     @PluginMethod
@@ -87,7 +93,7 @@ public class ClassroomBlePlugin extends Plugin {
     @PermissionCallback
     private void startScanAfterPermission(PluginCall call) {
         if (!hasPermissions()) {
-            call.reject("Bluetooth scan and connect permissions were not granted.");
+            rejectMissingPermissions(call);
             return;
         }
         scanClassroomBeaconsNow(call);
@@ -105,7 +111,9 @@ public class ClassroomBlePlugin extends Plugin {
                 byte[] ibeaconFrame = null;
                 byte[] svcData = null;
                 boolean hasServiceUuid = false;
+                String deviceName = null;
                 if (result.getScanRecord() != null) {
+                    deviceName = result.getScanRecord().getDeviceName();
                     List<ParcelUuid> uuids = result.getScanRecord().getServiceUuids();
                     if (uuids != null) {
                         for (ParcelUuid pu : uuids) {
@@ -137,7 +145,12 @@ public class ClassroomBlePlugin extends Plugin {
                         }
                     }
                 }
-                if (customFrame == null && ibeaconFrame == null && !hasServiceUuid && svcData == null) {
+                if (deviceName == null || deviceName.isEmpty()) {
+                    deviceName = result.getDevice().getName();
+                }
+                boolean isRoom101 = isRoom101DeviceName(deviceName);
+                if (customFrame == null && ibeaconFrame == null && !hasServiceUuid
+                        && svcData == null && !isRoom101) {
                     return;
                 }
                 String address = result.getDevice().getAddress();
@@ -176,8 +189,12 @@ public class ClassroomBlePlugin extends Plugin {
                         merged.put("checkedInCount", parsedCustom.optInt("checkedInCount", 0));
                     } else if (existing == null) {
                         merged.put("deviceAddress", address);
-                        String fallbackName = result.getDevice().getName();
-                        merged.put("room_id", !beaconCode.isEmpty() ? beaconCode : (fallbackName != null && !fallbackName.isEmpty() ? fallbackName : address));
+                        String roomName = normalizeRoomDeviceName(deviceName);
+                        merged.put("room_id", !beaconCode.isEmpty() ? beaconCode
+                            : (!roomName.isEmpty() ? roomName : address));
+                        if (deviceName != null && !deviceName.isEmpty()) {
+                            merged.put("deviceName", deviceName);
+                        }
                         merged.put("state", "IDLE");
                         merged.put("sessionId", "0000000000000000");
                         merged.put("rollingNonce", "00000000");
@@ -206,7 +223,10 @@ public class ClassroomBlePlugin extends Plugin {
             }
         };
         try {
-            scanner.startScan(callback);
+            ScanSettings settings = new ScanSettings.Builder()
+                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .build();
+            scanner.startScan(null, settings, callback);
             handler.postDelayed(() -> {
                 try {
                     scanner.stopScan(callback);
@@ -236,7 +256,7 @@ public class ClassroomBlePlugin extends Plugin {
     @PermissionCallback
     private void startSessionAfterPermission(PluginCall call) {
         if (!hasPermissions()) {
-            call.reject("Bluetooth scan and connect permissions were not granted.");
+            rejectMissingPermissions(call);
             return;
         }
         executeGatt(call, "start");
@@ -251,7 +271,7 @@ public class ClassroomBlePlugin extends Plugin {
     @PermissionCallback
     private void checkInAfterPermission(PluginCall call) {
         if (!hasPermissions()) {
-            call.reject("Bluetooth scan and connect permissions were not granted.");
+            rejectMissingPermissions(call);
             return;
         }
         executeGatt(call, "checkin");
@@ -261,6 +281,24 @@ public class ClassroomBlePlugin extends Plugin {
     public void endAndDumpClassroomSession(PluginCall call) {
         if (!ensurePermissions(call, "endSessionAfterPermission")) return;
         executeGatt(call, "end");
+    }
+
+    @PluginMethod
+    public void writeReverseBeaconActivation(PluginCall call) {
+        if (!ensurePermissions(call, "reverseActivationAfterPermission")) return;
+        executeGatt(call, "reverse_activate");
+    }
+
+    @PluginMethod
+    public void readReverseBeaconBatch(PluginCall call) {
+        if (!ensurePermissions(call, "reverseBatchAfterPermission")) return;
+        executeGatt(call, "reverse_dump");
+    }
+
+    @PluginMethod
+    public void acknowledgeReverseBeaconBatch(PluginCall call) {
+        if (!ensurePermissions(call, "reverseAckAfterPermission")) return;
+        executeGatt(call, "reverse_ack");
     }
 
     @PluginMethod
@@ -278,7 +316,7 @@ public class ClassroomBlePlugin extends Plugin {
     @PermissionCallback
     private void syncClockAfterPermission(PluginCall call) {
         if (!hasPermissions()) {
-            call.reject("Bluetooth scan and connect permissions were not granted.");
+            rejectMissingPermissions(call);
             return;
         }
         executeGatt(call, "timesync");
@@ -287,46 +325,106 @@ public class ClassroomBlePlugin extends Plugin {
     @PermissionCallback
     private void endSessionAfterPermission(PluginCall call) {
         if (!hasPermissions()) {
-            call.reject("Bluetooth scan and connect permissions were not granted.");
+            rejectMissingPermissions(call);
             return;
         }
         executeGatt(call, "end");
     }
 
     @PermissionCallback
+    private void reverseActivationAfterPermission(PluginCall call) {
+        if (!hasPermissions()) {
+            rejectMissingPermissions(call);
+            return;
+        }
+        executeGatt(call, "reverse_activate");
+    }
+
+    @PermissionCallback
+    private void reverseBatchAfterPermission(PluginCall call) {
+        if (!hasPermissions()) {
+            rejectMissingPermissions(call);
+            return;
+        }
+        executeGatt(call, "reverse_dump");
+    }
+
+    @PermissionCallback
+    private void reverseAckAfterPermission(PluginCall call) {
+        if (!hasPermissions()) {
+            rejectMissingPermissions(call);
+            return;
+        }
+        executeGatt(call, "reverse_ack");
+    }
+
+    @PermissionCallback
     private void adminCommandAfterPermission(PluginCall call) {
         if (!hasPermissions()) {
-            call.reject("Bluetooth scan and connect permissions were not granted.");
+            rejectMissingPermissions(call);
             return;
         }
         executeGatt(call, "admin");
     }
 
     private boolean ensurePermissions(PluginCall call, String callback) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || hasPermissions()) return true;
-        requestPermissionForAlias("classroomBle", call, callback);
+        if (hasPermissions()) return true;
+        String alias = Build.VERSION.SDK_INT <= Build.VERSION_CODES.R
+            ? "classroomBleLegacy"
+            : "classroomBle";
+        requestPermissionForAlias(alias, call, callback);
         return false;
     }
 
     private boolean hasPermissions() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true;
         Context context = getContext();
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.R) {
+            return Build.VERSION.SDK_INT < Build.VERSION_CODES.M
+                || ContextCompat.checkSelfPermission(
+                    context, Manifest.permission.ACCESS_FINE_LOCATION
+                ) == PackageManager.PERMISSION_GRANTED;
+        }
         return ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN)
                 == PackageManager.PERMISSION_GRANTED
             && ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT)
                 == PackageManager.PERMISSION_GRANTED;
     }
 
+    private void rejectMissingPermissions(PluginCall call) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            call.reject("Nearby devices permission was denied. Allow Nearby devices access to scan and connect to room beacons.");
+        } else {
+            call.reject("Location permission was denied. Android 11 and older require it for BLE scanning.");
+        }
+    }
+
     private BluetoothLeScanner getScanner(PluginCall call) {
         BluetoothManager manager = (BluetoothManager) getContext().getSystemService(Context.BLUETOOTH_SERVICE);
         BluetoothAdapter adapter = manager == null ? null : manager.getAdapter();
-        if (adapter == null || !adapter.isEnabled()) {
-            call.reject("Bluetooth is unavailable or turned off.");
+        if (adapter == null) {
+            call.reject("Bluetooth is unavailable on this device.");
+            return null;
+        }
+        if (!adapter.isEnabled()) {
+            call.reject("Bluetooth is turned off. Turn on Bluetooth in Android Quick Settings and try again.");
             return null;
         }
         BluetoothLeScanner scanner = adapter.getBluetoothLeScanner();
         if (scanner == null) call.reject("BLE scanning is unavailable on this device.");
         return scanner;
+    }
+
+    private static boolean isRoom101DeviceName(String deviceName) {
+        return "Room-101".equalsIgnoreCase(normalizeRoomDeviceName(deviceName));
+    }
+
+    private static String normalizeRoomDeviceName(String deviceName) {
+        if (deviceName == null) return "";
+        String normalized = deviceName.trim();
+        if (normalized.regionMatches(true, 0, "Vidyut-", 0, 7)) {
+            normalized = normalized.substring(7).trim();
+        }
+        return normalized;
     }
 
     private static boolean isValidVidyutFrame(byte[] frame) {
@@ -378,8 +476,12 @@ public class ClassroomBlePlugin extends Plugin {
                 if (scanner == null) return;
                 String address = call.getString("deviceAddress", "");
                 if (address.isEmpty()) throw new IllegalArgumentException("deviceAddress is required.");
-                int minimumRssi = call.getInt("minRssi", "checkin".equals(operation) ? -80 : -68);
-                Integer scannedRssi = "timesync".equals(operation) ? null : scanForAddress(scanner, address, 3500);
+                int minimumRssi = call.getInt(
+                    "minRssi",
+                    ("checkin".equals(operation) || operation.startsWith("reverse_")) ? -80 : -68
+                );
+                Integer scannedRssi = "timesync".equals(operation) || operation.startsWith("reverse_")
+                    ? null : scanForAddress(scanner, address, 3500);
                 if (scannedRssi != null && scannedRssi < minimumRssi) {
                     throw new IllegalStateException("Beacon signal is too weak (" + scannedRssi + " dBm). Move closer.");
                 }
@@ -397,7 +499,10 @@ public class ClassroomBlePlugin extends Plugin {
                     throw new IllegalStateException("Classroom BLE service discovery failed.");
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    gatt.requestMtu("admin".equals(operation) || "start".equals(operation) ? 517 : 247);
+                    gatt.requestMtu(
+                        "admin".equals(operation) || "start".equals(operation)
+                            || operation.startsWith("reverse_") ? 517 : 247
+                    );
                     state.mtuReady.await(4, TimeUnit.SECONDS);
                 }
                 int effectiveRssi = scannedRssi != null ? scannedRssi : -127;
@@ -416,6 +521,12 @@ public class ClassroomBlePlugin extends Plugin {
                     performCheckIn(call, gatt, state, effectiveRssi);
                 } else if ("admin".equals(operation)) {
                     performAdminCommand(call, gatt, state, effectiveRssi);
+                } else if ("reverse_activate".equals(operation)) {
+                    performReverseActivation(call, gatt, state, effectiveRssi);
+                } else if ("reverse_dump".equals(operation)) {
+                    performReverseBatchDump(call, gatt, state, effectiveRssi);
+                } else if ("reverse_ack".equals(operation)) {
+                    performReverseBatchAck(call, gatt, state);
                 } else {
                     performFacultyCommand(call, gatt, state, operation, effectiveRssi);
                 }
@@ -437,11 +548,12 @@ public class ClassroomBlePlugin extends Plugin {
     private void performCheckIn(PluginCall call, BluetoothGatt gatt, GattState state, int rssi) throws Exception {
         BluetoothGattCharacteristic characteristic = requiredCharacteristic(gatt, CHECKIN_UUID);
         enableIndications(gatt, characteristic, state);
-        byte[] deviceHash = getHardwareKeyHash();
         byte[] session = decodeHexRequired(call.getString("sessionId", ""), 8, "sessionId");
         byte[] nonce = decodeHexRequired(call.getString("rollingNonce", ""), 4, "rollingNonce");
-        byte[] roll = call.getString("rollNo", "").trim().getBytes(StandardCharsets.US_ASCII);
+        String rollNo = call.getString("rollNo", "").trim();
+        byte[] roll = rollNo.getBytes(StandardCharsets.US_ASCII);
         if (roll.length == 0 || roll.length > 16) throw new IllegalArgumentException("rollNo must be 1 to 16 ASCII bytes.");
+        byte[] deviceHash = getHardwareKeyHash(rollNo);
         ByteBuffer packet = ByteBuffer.allocate(44).order(ByteOrder.BIG_ENDIAN);
         packet.put(Arrays.copyOf(roll, 16));
         packet.put(deviceHash);
@@ -515,6 +627,161 @@ public class ClassroomBlePlugin extends Plugin {
         result.put("state", acknowledgement.optString("state"));
         result.put("deviceAddress", call.getString("deviceAddress", ""));
         result.put("rssi", rssi);
+        call.resolve(result);
+    }
+
+    private void performReverseActivation(PluginCall call, BluetoothGatt gatt, GattState state, int rssi) throws Exception {
+        String activationPayload = call.getString("activationPayload", "");
+        if (activationPayload.isEmpty() || activationPayload.getBytes(StandardCharsets.UTF_8).length > 2048) {
+            throw new IllegalArgumentException("A signed reverse-beacon activation payload is required.");
+        }
+        JSONObject command = new JSONObject(activationPayload);
+        if (command.optString("session_id").isEmpty()
+                || command.optString("room_code").isEmpty()
+                || command.optString("session_nonce").isEmpty()
+                || command.optString("ble_nonce").isEmpty()
+                || command.optString("room_sig").isEmpty()) {
+            throw new IllegalArgumentException("The signed room activation is incomplete.");
+        }
+        command.put("cmd", "ACTIVATE_SESSION");
+        BluetoothGattCharacteristic control = requiredCharacteristic(gatt, CTRL_UUID);
+        enableIndications(gatt, control, state);
+        state.indication = new CountDownLatch(1);
+        state.indicationValue = null;
+        writePayloadChunked(
+            gatt, control,
+            (command.toString() + "\n").getBytes(StandardCharsets.UTF_8),
+            state
+        );
+        if (!state.indication.await(10, TimeUnit.SECONDS) || state.indicationValue == null) {
+            throw new IllegalStateException("The room ESP32 did not confirm the signed activation.");
+        }
+        JSONObject acknowledgement = new JSONObject(
+            new String(state.indicationValue, StandardCharsets.UTF_8)
+        );
+        String sessionId = command.optString("session_id");
+        if (!"OK".equals(acknowledgement.optString("status"))
+                || !sessionId.equals(acknowledgement.optString("session_id"))) {
+            throw new IllegalStateException(acknowledgement.optString(
+                "error", "The room ESP32 rejected the signed activation."
+            ));
+        }
+        JSObject result = new JSObject();
+        result.put("confirmed", true);
+        result.put("session_id", sessionId);
+        result.put("room_code", command.optString("room_code"));
+        result.put("rssi", rssi);
+        call.resolve(result);
+    }
+
+    private void performReverseBatchDump(PluginCall call, BluetoothGatt gatt, GattState state, int rssi) throws Exception {
+        String sessionId = call.getString("sessionId", "");
+        String sessionNonce = call.getString("sessionNonce", "");
+        if (sessionId.isEmpty() || sessionNonce.isEmpty()) {
+            throw new IllegalArgumentException("The active session ID and nonce are required.");
+        }
+        BluetoothGattCharacteristic control = requiredCharacteristic(gatt, CTRL_UUID);
+        BluetoothGattCharacteristic dump = requiredCharacteristic(gatt, DUMP_UUID);
+        enableIndications(gatt, control, state);
+        enableIndications(gatt, dump, state);
+        state.dumpEnabled = true;
+        state.dump.reset();
+        state.dumpExpectedBytes = -1;
+        state.indication = new CountDownLatch(1);
+        state.indicationValue = null;
+
+        JSONObject command = new JSONObject();
+        command.put("cmd", "DUMP_BATCH");
+        command.put("session_id", sessionId);
+        command.put("session_nonce", sessionNonce);
+        writePayloadChunked(
+            gatt, control,
+            (command.toString() + "\n").getBytes(StandardCharsets.UTF_8),
+            state
+        );
+        if (!state.indication.await(10, TimeUnit.SECONDS) || state.indicationValue == null) {
+            throw new IllegalStateException("The room ESP32 did not begin the attendance batch transfer.");
+        }
+        JSONObject header = new JSONObject(new String(state.indicationValue, StandardCharsets.UTF_8));
+        if (!"STREAM".equals(header.optString("status"))) {
+            throw new IllegalStateException(header.optString("error", "The room ESP32 rejected the batch request."));
+        }
+        int expectedBytes = header.optInt("byte_length", -1);
+        if (expectedBytes < 2 || expectedBytes > 256000) {
+            throw new IllegalStateException("The room ESP32 returned an invalid batch length.");
+        }
+        state.dumpExpectedBytes = expectedBytes;
+        state.indication = new CountDownLatch(1);
+        state.indicationValue = null;
+        JSONObject continueCommand = new JSONObject();
+        continueCommand.put("cmd", "CONTINUE_BATCH");
+        writePayloadChunked(
+            gatt, control,
+            (continueCommand.toString() + "\n").getBytes(StandardCharsets.UTF_8),
+            state
+        );
+        if (!state.indication.await(120, TimeUnit.SECONDS) || state.indicationValue == null) {
+            throw new IllegalStateException("The room ESP32 batch transfer was incomplete.");
+        }
+        JSONObject trailer = new JSONObject(new String(state.indicationValue, StandardCharsets.UTF_8));
+        if (!"DONE".equals(trailer.optString("status"))
+                || trailer.optInt("byte_length", -1) != expectedBytes) {
+            throw new IllegalStateException("The room ESP32 did not finish the complete batch transfer.");
+        }
+        byte[] raw;
+        synchronized (state.dump) {
+            raw = state.dump.toByteArray();
+        }
+        if (raw.length != expectedBytes) {
+            throw new IllegalStateException("The received ESP32 batch length did not match its signed header.");
+        }
+        String batchJson = new String(raw, StandardCharsets.UTF_8);
+        JSONObject batch = new JSONObject(batchJson);
+        if (!header.optString("esp_batch_sig").equalsIgnoreCase(batch.optString("esp_batch_sig"))
+                || !sessionNonce.equals(batch.optString("session_nonce"))) {
+            throw new IllegalStateException("The received ESP32 batch did not match its signed transfer header.");
+        }
+        JSObject result = new JSObject();
+        result.put("batchJson", batchJson);
+        result.put("rssi", rssi);
+        call.resolve(result);
+    }
+
+    private void performReverseBatchAck(PluginCall call, BluetoothGatt gatt, GattState state) throws Exception {
+        String sessionId = call.getString("sessionId", "");
+        String sessionNonce = call.getString("sessionNonce", "");
+        String batchAckSig = call.getString("batchAckSig", "");
+        if (sessionId.isEmpty() || sessionNonce.isEmpty()
+                || !batchAckSig.matches("(?i)[0-9a-f]{64}")) {
+            throw new IllegalArgumentException("The room batch acknowledgement is incomplete.");
+        }
+        BluetoothGattCharacteristic control = requiredCharacteristic(gatt, CTRL_UUID);
+        enableIndications(gatt, control, state);
+        state.indication = new CountDownLatch(1);
+        state.indicationValue = null;
+        JSONObject command = new JSONObject();
+        command.put("cmd", "ACK_BATCH");
+        command.put("session_id", sessionId);
+        command.put("session_nonce", sessionNonce);
+        command.put("esp_batch_sig", batchAckSig);
+        writePayloadChunked(
+            gatt, control,
+            (command.toString() + "\n").getBytes(StandardCharsets.UTF_8),
+            state
+        );
+        if (!state.indication.await(10, TimeUnit.SECONDS) || state.indicationValue == null) {
+            throw new IllegalStateException("The room ESP32 did not acknowledge the batch receipt.");
+        }
+        JSONObject acknowledgement = new JSONObject(
+            new String(state.indicationValue, StandardCharsets.UTF_8)
+        );
+        if (!"OK".equals(acknowledgement.optString("status"))) {
+            throw new IllegalStateException(acknowledgement.optString(
+                "error", "The room ESP32 rejected the batch acknowledgement."
+            ));
+        }
+        JSObject result = new JSObject();
+        result.put("cleared_count", acknowledgement.optInt("cleared_count", 0));
         call.resolve(result);
     }
 
@@ -695,13 +962,18 @@ public class ClassroomBlePlugin extends Plugin {
         if (!state.writeReady.await(8, TimeUnit.SECONDS)) throw new IllegalStateException("Timed out writing classroom BLE data.");
     }
 
-    private byte[] getHardwareKeyHash() throws Exception {
+    private byte[] getHardwareKeyHash(String rollNo) throws Exception {
+        String normalizedRoll = rollNo.trim().toUpperCase(Locale.ROOT);
+        if (!normalizedRoll.matches("[A-Z0-9_-]{1,16}")) {
+            throw new IllegalArgumentException("rollNo must contain only ASCII letters, digits, underscores, or hyphens.");
+        }
+        String alias = "vidyut-checkin-" + normalizedRoll;
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
-        if (!store.containsAlias(DEVICE_KEY_ALIAS)) {
+        if (!store.containsAlias(alias)) {
             KeyPairGenerator generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore");
             generator.initialize(new KeyGenParameterSpec.Builder(
-                DEVICE_KEY_ALIAS, KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY)
+                alias, KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY)
                 .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
                 .setDigests(KeyProperties.DIGEST_SHA256)
                 .setUserAuthenticationRequired(false)
@@ -709,7 +981,7 @@ public class ClassroomBlePlugin extends Plugin {
             generator.generateKeyPair();
             store.load(null);
         }
-        byte[] publicKey = store.getCertificate(DEVICE_KEY_ALIAS).getPublicKey().getEncoded();
+        byte[] publicKey = store.getCertificate(alias).getPublicKey().getEncoded();
         return Arrays.copyOf(MessageDigest.getInstance("SHA-256").digest(publicKey), 16);
     }
 
@@ -742,6 +1014,7 @@ public class ClassroomBlePlugin extends Plugin {
         volatile boolean servicesDiscovered;
         volatile boolean dumpEnabled;
         volatile int dumpExpected = -1;
+        volatile int dumpExpectedBytes = -1;
         volatile int remoteRssi = -127;
         volatile byte[] indicationValue;
         volatile BluetoothGatt gatt;
@@ -812,11 +1085,14 @@ public class ClassroomBlePlugin extends Plugin {
             } else if (CHECKIN_UUID.equals(uuid)) {
                 indicationValue = value.clone();
                 indication.countDown();
-            } else if (DUMP_UUID.equals(uuid) && dumpEnabled && value.length == 64) {
+            } else if (DUMP_UUID.equals(uuid) && dumpEnabled
+                    && ("reverse_dump".equals(operation) || value.length == 64)) {
                 synchronized (dump) {
                     dump.write(value, 0, value.length);
                 }
-                if (dumpExpected >= 0 && dump.size() / 64 >= dumpExpected) dumpComplete.countDown();
+                if ("end".equals(operation) && dumpExpected >= 0 && dump.size() / 64 >= dumpExpected) {
+                    dumpComplete.countDown();
+                }
             }
         }
     }

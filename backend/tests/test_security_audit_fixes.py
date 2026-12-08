@@ -88,6 +88,18 @@ class SecurityAuditFixesTests(unittest.TestCase):
         main.clear_password_login_failures(key)
         self.assertEqual(main.password_login_retry_after(key), 0)
 
+    def test_short_login_alias_is_registered_and_rate_limited(self):
+        from fastapi.routing import APIRoute
+
+        registered_paths = {
+            route.path for route in main.app.routes if isinstance(route, APIRoute)
+        }
+        self.assertIn("/api/login", registered_paths)
+        self.assertEqual(
+            main._rate_limit_rule_for_path("/api/login"),
+            ("/api/login", (10, 60)),
+        )
+
     def test_sanitize_user_dict_strips_secrets_and_adds_safe_booleans(self):
         raw = {
             "user_id": "U24CS001",

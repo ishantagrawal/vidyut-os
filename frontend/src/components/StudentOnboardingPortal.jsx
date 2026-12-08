@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '../api';
 import { extractErrorMessage } from '../utils/errorParser.ts';
 import { Button, Icon, Sidebar, StatTile, StatusPill, TabBar } from './ui/DesignSystem';
+import CredentialActions from './CredentialActions';
 
 const emptyForm = {
   roll_no: '',
@@ -239,6 +240,7 @@ export default function StudentOnboardingPortal({ apiUrl, user, modules = {}, co
       setCredentials([{
         user_id: data.user_id,
         full_name: student.full_name,
+        phone: data.phone || student.phone,
         temporary_password: data.temporary_password
       }]);
       setMessage('One-time password generated. Share it securely; the student must change it at first sign-in.');
@@ -260,7 +262,8 @@ export default function StudentOnboardingPortal({ apiUrl, user, modules = {}, co
       const data = await readJson(response, 'Could not issue a temporary password.');
       setCredentials([{
         user_id: data.user_id,
-        full_name: resetRequest.full_name,
+        full_name: data.full_name || resetRequest.full_name,
+        phone: data.phone || resetRequest.phone,
         temporary_password: data.temporary_password
       }]);
       setMessage('One-time password issued. Share it privately; it is shown only once and must be changed at sign-in.');
@@ -545,6 +548,7 @@ export default function StudentOnboardingPortal({ apiUrl, user, modules = {}, co
                   <strong className="av-tabular">{item.user_id}</strong>
                   <span>{item.full_name}</span>
                   <code>{item.temporary_password}</code>
+                  <CredentialActions item={item} />
                 </div>
               ))}
             </div>
@@ -765,6 +769,7 @@ export default function StudentOnboardingPortal({ apiUrl, user, modules = {}, co
                     <strong className="av-tabular">{item.user_id}</strong>
                     <span>{item.full_name}</span>
                     <code>{item.temporary_password}</code>
+                    <CredentialActions item={item} />
                   </div>
                 ))}
               </div>
