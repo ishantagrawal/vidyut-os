@@ -401,7 +401,7 @@ String isoEpoch(time_t epoch) {
 bool signingKey(uint8_t key[32]);
 
 bool validRoomActivation(const JsonDocument &activation, time_t &startedEpoch,
-                         time_t &expiresEpoch) {
+                         time_t &expiresEpoch, String &errorOut) {
   const String sessionId = activation["session_id"] | "";
   const String roomCode = activation["room_code"] | "";
   const String sessionNonce = activation["session_nonce"] | "";
@@ -415,6 +415,7 @@ bool validRoomActivation(const JsonDocument &activation, time_t &startedEpoch,
       || startedAt.isEmpty() || expiresAt.isEmpty() || roomSignature.length() != 64
       || !parseIsoEpoch(startedAt, startedEpoch) || !parseIsoEpoch(expiresAt, expiresEpoch)
       || expiresEpoch <= startedEpoch || expiresEpoch - startedEpoch > 86400) {
+    errorOut = "ERR:BAD_FIELDS: The room activation fields or timestamps are missing or malformed.";
     return false;
   }
 
@@ -429,10 +430,16 @@ bool validRoomActivation(const JsonDocument &activation, time_t &startedEpoch,
   serializeJson(canonical, message);
 
   uint8_t key[32], expected[32], supplied[32];
-  if (!signingKey(key) || !decodeHex(roomSignature, supplied, sizeof(supplied))
+  if (!signingKey(key)) {
+    memset(key, 0, sizeof(key));
+    errorOut = "ERR:NOT_PROVISIONED: ESP32 device secret is not provisioned or invalid.";
+    return false;
+  }
+  if (!decodeHex(roomSignature, supplied, sizeof(supplied))
       || !hmacSha256(key, sizeof(key),
           reinterpret_cast<const uint8_t *>(message.c_str()), message.length(), expected)) {
     memset(key, 0, sizeof(key));
+    errorOut = "ERR:BAD_SIG: The room activation signature could not be decoded.";
     return false;
   }
   memset(key, 0, sizeof(key));
@@ -440,7 +447,11 @@ bool validRoomActivation(const JsonDocument &activation, time_t &startedEpoch,
   for (size_t i = 0; i < sizeof(expected); ++i) difference |= expected[i] ^ supplied[i];
   memset(expected, 0, sizeof(expected));
   memset(supplied, 0, sizeof(supplied));
-  return difference == 0;
+  if (difference != 0) {
+    errorOut = "ERR:BAD_SIG: Room activation signature mismatch (check board provisioning secret).";
+    return false;
+  }
+  return true;
 }
 
 bool signingKey(uint8_t key[32]) {
@@ -910,13 +921,14 @@ void sendReverseControl(const char *status, const char *error = nullptr,
 
 void activateReverseSession(const JsonDocument &command) {
   time_t startedEpoch, expiresEpoch;
-  if (!validRoomActivation(command, startedEpoch, expiresEpoch)) {
-    sendReverseControl("ERROR", "The room activation signature or fields are invalid.");
+  String validationError;
+  if (!validRoomActivation(command, startedEpoch, expiresEpoch, validationError)) {
+    sendReverseControl("ERROR", validationError.c_str());
     return;
   }
   const time_t deviceEpoch = time(nullptr);
   if (deviceEpoch >= 1700000000 && (deviceEpoch >= expiresEpoch || startedEpoch > deviceEpoch + 300)) {
-    sendReverseControl("ERROR", "The signed attendance session has expired or is not yet active.");
+    sendReverseControl("ERROR", "ERR:EXPIRED: The signed attendance session has expired or is not yet active.");
     return;
   }
   stopScanner();
@@ -1035,7 +1047,7 @@ void acknowledgeReverseBatch(const JsonDocument &command) {
 void processReverseControlMessage(const String &message) {
   JsonDocument command;
   if (deserializeJson(command, message)) {
-    sendReverseControl("ERROR", "Invalid control JSON.");
+    sendReverseControl("ERROR", "ERR:BAD_JSON: Invalid control JSON.");
     return;
   }
   const String action = command["cmd"] | "";
@@ -1048,7 +1060,7 @@ void processReverseControlMessage(const String &message) {
   } else if (action == "ACK_BATCH") {
     acknowledgeReverseBatch(command);
   } else {
-    sendReverseControl("ERROR", "Unsupported room control command.");
+    sendReverseControl("ERROR", "ERR:BAD_CMD: Unsupported room control command.");
   }
 }
 
@@ -1056,6 +1068,9 @@ class ReverseControlCallbacks final : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic *characteristic, NimBLEConnInfo &) override {
     const std::string incoming = characteristic->getValue();
     for (const char value : incoming) {
+      if (value == '\0' || value == '\r') {
+        continue;
+      }
       if (value == '\n') {
         controlInput.trim();
         if (!controlInput.isEmpty()) processReverseControlMessage(controlInput);
@@ -1064,7 +1079,7 @@ class ReverseControlCallbacks final : public NimBLECharacteristicCallbacks {
         controlInput += value;
       } else {
         controlInput = "";
-        sendReverseControl("ERROR", "Control payload exceeds the size limit.");
+        sendReverseControl("ERROR", "ERR:PAYLOAD_TOO_LARGE: Control payload exceeds the size limit.");
       }
     }
   }
@@ -1413,6 +1428,7 @@ void setup() {
 
   initWatchdog();
   NimBLEDevice::init(reverseBleDeviceName().c_str());
+  NimBLEDevice::setMTU(517);
   scanner = NimBLEDevice::getScan();
   scanner->setScanCallbacks(&scanCallbacks, false);
   startReverseBleServer();

@@ -15,6 +15,22 @@ import { FacultyAttendanceReports } from './AttendanceOnlyPortals';
 
 const FACULTY_QUERY_INTERVAL_MS = 4000;
 const SYNC_BATCH_PATH = '/api/attendance-v2/faculty/sync-esp-batch';
+
+function buildRoomActivationPayload(source) {
+  if (!source || typeof source !== 'object') return null;
+  const sessionId = source.session_id || source.id || source.sessionId;
+  const roomCode = source.room_code || source.roomId;
+  return {
+    session_id: sessionId,
+    ...(source.beacon_id ? { beacon_id: source.beacon_id } : {}),
+    room_code: roomCode,
+    session_nonce: source.session_nonce,
+    ble_nonce: source.ble_nonce,
+    started_at: source.started_at,
+    expires_at: source.expires_at,
+    room_sig: source.room_sig,
+  };
+}
 const FACULTY_BOOTSTRAP_ENDPOINTS = [
   { key: 'courses', label: 'courses', path: '/api/attendance-v2/courses' },
   { key: 'beacons', label: 'classrooms', path: '/api/attendance-v2/beacons?scope=CLASS' },
@@ -273,12 +289,14 @@ export default function FacultyAttendancePortal({
         room_sig: activation.room_sig,
         activation_sig: activation.activation_sig || activation.room_sig,
       };
+      const bleActivationPayload = buildRoomActivationPayload(signedActivation);
       if (
         !sessionId
         || !signedActivation.beacon_id
         || !signedActivation.room_code
         || !signedActivation.session_nonce
         || !signedActivation.ble_nonce
+        || !signedActivation.started_at
         || !signedActivation.expires_at
         || !signedActivation.room_sig
         || !signedActivation.activation_sig
@@ -288,7 +306,7 @@ export default function FacultyAttendancePortal({
       startedSession = signedActivation;
       await writeReverseBeaconActivation({
         deviceAddress: selectedNode.deviceAddress,
-        activationPayload: signedActivation,
+        activationPayload: bleActivationPayload,
         minRssi: -80,
       });
       setActiveSession({
@@ -428,27 +446,17 @@ export default function FacultyAttendancePortal({
   const resendRoomActivation = async () => {
     const sessionId = effectiveSession?.sessionId || effectiveSession?.session_id || effectiveSession?.id;
     const roomCode = effectiveSession?.room_code || effectiveSession?.roomId;
-    const activationPayload = {
-      ...effectiveSession,
-      id: sessionId,
-      session_id: sessionId,
-      room_code: roomCode,
-      session_nonce: effectiveSession?.session_nonce,
-      beacon_id: effectiveSession?.beacon_id,
-      ble_nonce: effectiveSession?.ble_nonce,
-      expires_at: effectiveSession?.expires_at,
-      room_sig: effectiveSession?.room_sig,
-      activation_sig: effectiveSession?.activation_sig,
-    };
+    const activationPayload = buildRoomActivationPayload(effectiveSession);
     if (
       !sessionId
       || !roomCode
-      || !activationPayload.session_nonce
-      || !activationPayload.beacon_id
-      || !activationPayload.ble_nonce
-      || !activationPayload.expires_at
-      || !activationPayload.room_sig
-      || !activationPayload.activation_sig
+      || !activationPayload?.session_nonce
+      || !effectiveSession?.beacon_id
+      || !activationPayload?.ble_nonce
+      || !activationPayload?.started_at
+      || !activationPayload?.expires_at
+      || !activationPayload?.room_sig
+      || !(effectiveSession?.activation_sig || activationPayload?.room_sig)
     ) {
       setError('The active session does not include a complete signed room activation.');
       return;

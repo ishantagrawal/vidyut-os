@@ -69,6 +69,12 @@ function getPassNavigationIntent() {
   };
 }
 
+function formatWingLabel(wing, fallback = '') {
+  const value = String(wing || '').trim();
+  if (!value) return fallback;
+  return /^wing\b/i.test(value) ? value : `Wing ${value}`;
+}
+
 function StudentOverflowMenu({ open, onToggle, onNavigate }) {
   const items = [
     { id: 'clubs', label: 'Campus & Clubs', Icon: Compass },
@@ -1152,7 +1158,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                         </span>
                         <span className="text-[10px] text-[var(--text-secondary)]">·</span>
                         <span className="text-[10px] font-medium text-[var(--text-primary)]">
-                          {safeUser.wing ? `Wing ${safeUser.wing}` : (collegeName || 'Campus')}
+                          {formatWingLabel(safeUser.wing, collegeName || 'Campus')}
                         </span>
                       </div>
                     </div>
@@ -1275,7 +1281,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                       {latestHostelStatus === 'PRESENT' ? 'In' : '—'}
                     </span>
                     <span className="inline-flex items-center self-start px-1.5 py-0.5 rounded-md bg-indigo-500/10 text-indigo-700 dark:text-indigo-400 text-[10px] font-semibold truncate max-w-full">
-                      {homeHostelHistory?.wing_name || (safeUser.wing ? `Wing ${safeUser.wing}` : 'Not assigned')}
+                      {homeHostelHistory?.wing_name || formatWingLabel(safeUser.wing, 'Not assigned')}
                     </span>
                   </div>
 
@@ -2294,7 +2300,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                         <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400 mt-1 truncate">
                           {isDayScholar
                             ? 'Day Scholar (Non-Hosteller)'
-                            : `${safeUser.hostel_block || 'Hostel'} · ${safeUser.wing || 'Wing'} · Room ${safeUser.room || '-'}`}
+                            : `${safeUser.hostel_block || 'Hostel'} · ${formatWingLabel(safeUser.wing, 'Wing')} · Room ${safeUser.room || '-'}`}
                         </p>
                       </div>
                     </div>
@@ -2535,7 +2541,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
               <div className="flex justify-between gap-2">
                 <span className="text-[var(--text-secondary)]">Hostel / Wing</span>
                 <span className="font-mono font-semibold text-[var(--text-primary)]">
-                  {safeUser.hostel_block || 'Campus'}{safeUser.wing ? ` · Wing ${safeUser.wing}` : ''}
+                  {safeUser.hostel_block || 'Campus'}{safeUser.wing ? ` · ${formatWingLabel(safeUser.wing)}` : ''}
                 </span>
               </div>
               <div className="flex justify-between gap-2">

@@ -30,6 +30,12 @@ function errorText(error, fallback) {
   return error?.message || fallback;
 }
 
+function formatWingLabel(wing) {
+  const value = String(wing || '').trim();
+  if (!value) return '';
+  return /^wing\b/i.test(value) ? value : `Wing ${value}`;
+}
+
 function getLocalDateInputValue(date = new Date()) {
   const localDate = new Date(date.getTime() - date.getTimezoneOffset() * 60000);
   return localDate.toISOString().slice(0, 10);
@@ -456,7 +462,7 @@ export function StudentLeavePassPanel({
   const isDayOut = (form.leave_type || '').toLowerCase() === 'day outpass';
   const hostelDetails = [
     user?.hostel_block || 'Hostel',
-    user?.wing ? `Wing ${user.wing}` : null,
+    user?.wing ? formatWingLabel(user.wing) : null,
     user?.room ? `Room ${user.room}` : null
   ].filter(Boolean).join(' · ');
   return (
@@ -667,7 +673,7 @@ export function StudentLeavePassPanel({
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[#64748B] dark:text-[#94A3B8] tabular-nums">
                     <span>{dateRange} · Back {formatTicketTime(pass.expected_return_time, '10:00 PM')}</span>
                     {(wing || room) && (
-                      <span>{wing ? `Wing ${wing}` : null}{wing && room ? ' · ' : ''}{room || ''}</span>
+                      <span>{wing ? formatWingLabel(wing) : null}{wing && room ? ' · ' : ''}{room || ''}</span>
                     )}
                     {passCode && <span>{passCode}</span>}
                     <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />

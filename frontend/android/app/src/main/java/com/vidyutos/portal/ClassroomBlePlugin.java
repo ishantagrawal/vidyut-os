@@ -24,6 +24,7 @@ import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import android.util.SparseArray;
 
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import androidx.core.content.ContextCompat;
@@ -610,8 +611,10 @@ public class ClassroomBlePlugin extends Plugin {
         if (!state.indication.await(12, TimeUnit.SECONDS) || state.indicationValue == null) {
             throw new IllegalStateException("The beacon did not confirm the admin command.");
         }
-        JSONObject acknowledgement = new JSONObject(
-            new String(state.indicationValue, StandardCharsets.UTF_8)
+        JSONObject acknowledgement = parseEspJsonResponse(
+            state.indicationValue,
+            "admin command",
+            "verify the board is in proximity and provisioned with a valid device secret"
         );
         if (!"OK".equals(acknowledgement.optString("status"))
                 || !operation.equals(acknowledgement.optString("op"))
@@ -635,15 +638,41 @@ public class ClassroomBlePlugin extends Plugin {
         if (activationPayload.isEmpty() || activationPayload.getBytes(StandardCharsets.UTF_8).length > 2048) {
             throw new IllegalArgumentException("A signed reverse-beacon activation payload is required.");
         }
-        JSONObject command = new JSONObject(activationPayload);
-        if (command.optString("session_id").isEmpty()
-                || command.optString("room_code").isEmpty()
-                || command.optString("session_nonce").isEmpty()
-                || command.optString("ble_nonce").isEmpty()
-                || command.optString("room_sig").isEmpty()) {
+        JSONObject rawCommand;
+        try {
+            rawCommand = new JSONObject(activationPayload);
+        } catch (JSONException ex) {
+            throw new IllegalArgumentException("The signed room activation JSON is invalid.", ex);
+        }
+        String sessionId = rawCommand.optString("session_id").trim();
+        String beaconId = rawCommand.optString("beacon_id").trim();
+        String roomCode = rawCommand.optString("room_code").trim();
+        String sessionNonce = rawCommand.optString("session_nonce").trim();
+        String bleNonce = rawCommand.optString("ble_nonce").trim();
+        String startedAt = rawCommand.optString("started_at").trim();
+        String expiresAt = rawCommand.optString("expires_at").trim();
+        String roomSig = rawCommand.optString("room_sig").trim();
+        if (sessionId.isEmpty()
+                || roomCode.isEmpty()
+                || sessionNonce.isEmpty()
+                || bleNonce.isEmpty()
+                || startedAt.isEmpty()
+                || expiresAt.isEmpty()
+                || roomSig.isEmpty()) {
             throw new IllegalArgumentException("The signed room activation is incomplete.");
         }
+        JSONObject command = new JSONObject();
         command.put("cmd", "ACTIVATE_SESSION");
+        command.put("session_id", sessionId);
+        if (!beaconId.isEmpty()) {
+            command.put("beacon_id", beaconId);
+        }
+        command.put("room_code", roomCode);
+        command.put("session_nonce", sessionNonce);
+        command.put("ble_nonce", bleNonce);
+        command.put("started_at", startedAt);
+        command.put("expires_at", expiresAt);
+        command.put("room_sig", roomSig);
         BluetoothGattCharacteristic control = requiredCharacteristic(gatt, CTRL_UUID);
         enableIndications(gatt, control, state);
         state.indication = new CountDownLatch(1);
@@ -656,10 +685,11 @@ public class ClassroomBlePlugin extends Plugin {
         if (!state.indication.await(10, TimeUnit.SECONDS) || state.indicationValue == null) {
             throw new IllegalStateException("The room ESP32 did not confirm the signed activation.");
         }
-        JSONObject acknowledgement = new JSONObject(
-            new String(state.indicationValue, StandardCharsets.UTF_8)
+        JSONObject acknowledgement = parseEspJsonResponse(
+            state.indicationValue,
+            "activation",
+            "verify the board is provisioned with this room's live secret"
         );
-        String sessionId = command.optString("session_id");
         if (!"OK".equals(acknowledgement.optString("status"))
                 || !sessionId.equals(acknowledgement.optString("session_id"))) {
             throw new IllegalStateException(acknowledgement.optString(
@@ -702,7 +732,11 @@ public class ClassroomBlePlugin extends Plugin {
         if (!state.indication.await(10, TimeUnit.SECONDS) || state.indicationValue == null) {
             throw new IllegalStateException("The room ESP32 did not begin the attendance batch transfer.");
         }
-        JSONObject header = new JSONObject(new String(state.indicationValue, StandardCharsets.UTF_8));
+        JSONObject header = parseEspJsonResponse(
+            state.indicationValue,
+            "batch offload start",
+            "verify the classroom ESP32 has completed an active session"
+        );
         if (!"STREAM".equals(header.optString("status"))) {
             throw new IllegalStateException(header.optString("error", "The room ESP32 rejected the batch request."));
         }
@@ -723,7 +757,11 @@ public class ClassroomBlePlugin extends Plugin {
         if (!state.indication.await(120, TimeUnit.SECONDS) || state.indicationValue == null) {
             throw new IllegalStateException("The room ESP32 batch transfer was incomplete.");
         }
-        JSONObject trailer = new JSONObject(new String(state.indicationValue, StandardCharsets.UTF_8));
+        JSONObject trailer = parseEspJsonResponse(
+            state.indicationValue,
+            "batch offload trailer",
+            "reconnect and retry syncing the classroom batch"
+        );
         if (!"DONE".equals(trailer.optString("status"))
                 || trailer.optInt("byte_length", -1) != expectedBytes) {
             throw new IllegalStateException("The room ESP32 did not finish the complete batch transfer.");
@@ -735,8 +773,12 @@ public class ClassroomBlePlugin extends Plugin {
         if (raw.length != expectedBytes) {
             throw new IllegalStateException("The received ESP32 batch length did not match its signed header.");
         }
-        String batchJson = new String(raw, StandardCharsets.UTF_8);
-        JSONObject batch = new JSONObject(batchJson);
+        String batchJson = decodeUtf8Trimmed(raw);
+        JSONObject batch = parseEspJsonResponse(
+            raw,
+            "attendance batch payload",
+            "reconnect and retry syncing the classroom batch"
+        );
         if (!header.optString("esp_batch_sig").equalsIgnoreCase(batch.optString("esp_batch_sig"))
                 || !sessionNonce.equals(batch.optString("session_nonce"))) {
             throw new IllegalStateException("The received ESP32 batch did not match its signed transfer header.");
@@ -772,8 +814,10 @@ public class ClassroomBlePlugin extends Plugin {
         if (!state.indication.await(10, TimeUnit.SECONDS) || state.indicationValue == null) {
             throw new IllegalStateException("The room ESP32 did not acknowledge the batch receipt.");
         }
-        JSONObject acknowledgement = new JSONObject(
-            new String(state.indicationValue, StandardCharsets.UTF_8)
+        JSONObject acknowledgement = parseEspJsonResponse(
+            state.indicationValue,
+            "batch acknowledgement",
+            "reconnect and retry syncing the classroom batch"
         );
         if (!"OK".equals(acknowledgement.optString("status"))) {
             throw new IllegalStateException(acknowledgement.optString(
@@ -905,8 +949,35 @@ public class ClassroomBlePlugin extends Plugin {
         return seen[0] ? resultRssi[0] : null;
     }
 
+    private String decodeUtf8Trimmed(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) {
+            return "";
+        }
+        return new String(bytes, StandardCharsets.UTF_8).replace("\u0000", "").trim();
+    }
+
+    private JSONObject parseEspJsonResponse(byte[] bytes, String contextLabel, String hint) {
+        String cleaned = decodeUtf8Trimmed(bytes);
+        if (cleaned.isEmpty()) {
+            throw new IllegalStateException("ESP32 returned an empty " + contextLabel + " response: " + hint);
+        }
+        if (cleaned.toUpperCase(Locale.US).startsWith("ERR") || !cleaned.startsWith("{")) {
+            throw new IllegalStateException("ESP32 rejected " + contextLabel + " (" + cleaned + "): " + hint);
+        }
+        try {
+            return new JSONObject(cleaned);
+        } catch (JSONException ex) {
+            String preview = cleaned.length() > 160 ? cleaned.substring(0, 160) + "..." : cleaned;
+            throw new IllegalStateException(
+                "ESP32 returned malformed JSON during " + contextLabel + " (" + preview + "): " + ex.getMessage(),
+                ex
+            );
+        }
+    }
+
     private void writePayloadChunked(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, byte[] payload, GattState state) throws Exception {
-        final int chunkSize = 180;
+        int mtu = state != null ? state.negotiatedMtu : 23;
+        final int chunkSize = Math.max(20, Math.min(180, mtu - 3));
         if (payload.length <= chunkSize) {
             writeCharacteristic(gatt, characteristic, payload, state);
             return;
@@ -1018,6 +1089,7 @@ public class ClassroomBlePlugin extends Plugin {
         volatile int remoteRssi = -127;
         volatile byte[] indicationValue;
         volatile BluetoothGatt gatt;
+        volatile int negotiatedMtu = 23;
 
         GattState(String operation) { this.operation = operation; }
 
@@ -1041,7 +1113,12 @@ public class ClassroomBlePlugin extends Plugin {
         }
 
         @Override
-        public void onMtuChanged(BluetoothGatt callbackGatt, int mtu, int status) { mtuReady.countDown(); }
+        public void onMtuChanged(BluetoothGatt callbackGatt, int mtu, int status) {
+            if (status == BluetoothGatt.GATT_SUCCESS && mtu >= 23) {
+                negotiatedMtu = mtu;
+            }
+            mtuReady.countDown();
+        }
 
         @Override
         public void onReadRemoteRssi(BluetoothGatt callbackGatt, int rssi, int status) {
