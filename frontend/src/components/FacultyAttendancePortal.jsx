@@ -15,10 +15,17 @@ import { FacultyAttendanceReports } from './AttendanceOnlyPortals';
 
 const FACULTY_QUERY_INTERVAL_MS = 4000;
 const SYNC_BATCH_PATH = '/api/attendance-v2/faculty/sync-esp-batch';
+const FACULTY_BOOTSTRAP_ENDPOINTS = [
+  { key: 'courses', label: 'courses', path: '/api/attendance-v2/courses' },
+  { key: 'beacons', label: 'classrooms', path: '/api/attendance-v2/beacons?scope=CLASS' },
+  { key: 'groups', label: 'class sections', path: '/api/attendance-v2/directory/class-groups' },
+  { key: 'sessions', label: 'active sessions', path: '/api/attendance-v2/faculty/active-sessions' },
+];
 
-async function getJson(apiUrl, path) {
+async function getJson(apiUrl, path, { signal } = {}) {
   const response = await apiFetch(`${apiUrl}${path}`, {
     method: 'GET',
+    signal,
     suppressNetworkErrorBanner: true,
   });
   const data = await response.json().catch(() => ({}));
@@ -26,6 +33,42 @@ async function getJson(apiUrl, path) {
     throw new Error(data.detail || `Request failed (${response.status}).`);
   }
   return data;
+}
+
+async function fetchFacultySetup({ apiUrl, signal }) {
+  const settled = await Promise.allSettled(
+    FACULTY_BOOTSTRAP_ENDPOINTS.map((endpoint) => getJson(apiUrl, endpoint.path, { signal })),
+  );
+  if (signal?.aborted) {
+    throw signal.reason || new DOMException('Request aborted.', 'AbortError');
+  }
+  const result = {
+    courses: [],
+    beacons: [],
+    groups: [],
+    sessions: [],
+    endpointErrors: {},
+  };
+  let succeededCount = 0;
+  let firstError = null;
+  settled.forEach((outcome, index) => {
+    const endpoint = FACULTY_BOOTSTRAP_ENDPOINTS[index];
+    if (outcome.status === 'fulfilled') {
+      succeededCount += 1;
+      result[endpoint.key] = Array.isArray(outcome.value) ? outcome.value : [];
+    } else {
+      const reason = outcome.reason;
+      if (reason?.name === 'AbortError' && signal?.aborted) {
+        throw reason;
+      }
+      if (!firstError) firstError = reason;
+      result.endpointErrors[endpoint.key] = `${endpoint.label}: ${reason?.message || 'Request failed.'}`;
+    }
+  });
+  if (succeededCount === 0 && firstError) {
+    throw firstError;
+  }
+  return result;
 }
 
 function normalizeRoomName(value) {
@@ -49,6 +92,7 @@ export default function FacultyAttendancePortal({
   const [discoveredNodes, setDiscoveredNodes] = useState([]);
   const [activeSession, setActiveSession] = useState(null);
   const [loading, setLoading] = useState('');
+  const [retryingSetup, setRetryingSetup] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [offlineQueueCount, setOfflineQueueCount] = useState(0);
@@ -59,6 +103,7 @@ export default function FacultyAttendancePortal({
   );
   const {
     data: portalData,
+    isPending,
     isFetching,
     refetch,
     error: queryError,
@@ -66,16 +111,25 @@ export default function FacultyAttendancePortal({
     queryKey,
     enabled: Boolean(apiUrl && facultyId),
     refetchInterval: FACULTY_QUERY_INTERVAL_MS,
-    queryFn: async () => {
-      const [courses, beacons, groups, sessions] = await Promise.all([
-        getJson(apiUrl, '/api/attendance-v2/courses'),
-        getJson(apiUrl, '/api/attendance-v2/beacons?scope=CLASS'),
-        getJson(apiUrl, '/api/attendance-v2/directory/class-groups'),
-        getJson(apiUrl, '/api/attendance-v2/faculty/active-sessions'),
-      ]);
-      return { courses, beacons, groups, sessions };
-    },
+    queryFn: ({ signal }) => fetchFacultySetup({ apiUrl, signal }),
   });
+
+  const retrySetup = useCallback(async () => {
+    setRetryingSetup(true);
+    try {
+      await refetch();
+    } finally {
+      setRetryingSetup(false);
+    }
+  }, [refetch]);
+
+  const initialLoading = Boolean(apiUrl && facultyId) && isPending && isFetching && !portalData && !queryError;
+  const setupDone = !initialLoading && !queryError && Boolean(portalData);
+  const partialErrorSummary = useMemo(() => {
+    const messages = Object.values(portalData?.endpointErrors || {}).filter(Boolean);
+    return messages.join(' · ');
+  }, [portalData?.endpointErrors]);
+  const setupErrorMessage = (!portalData && queryError?.message) || partialErrorSummary;
 
   const courses = Array.isArray(portalData?.courses) ? portalData.courses : [];
   const beacons = Array.isArray(portalData?.beacons) ? portalData.beacons : [];
@@ -508,14 +562,31 @@ export default function FacultyAttendancePortal({
         </div>
         {error && <div className="ptm-alert-error mt-3" role="alert">{error}</div>}
         {notice && <div className="ptm-alert-success mt-3" role="status">{notice}</div>}
-        {queryError && !portalData && (
-          <div className="ptm-alert-error mt-3" role="alert">
-            Attendance setup could not be loaded: {queryError.message}
+        {setupErrorMessage && (
+          <div className="ptm-alert-error mt-3 flex flex-wrap items-center justify-between gap-2" role="alert">
+            <span>
+              {portalData
+                ? `Some attendance details could not be loaded: ${setupErrorMessage}`
+                : `Attendance setup could not be loaded: ${setupErrorMessage}`}
+            </span>
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={retrySetup}
+              disabled={retryingSetup}
+            >
+              {retryingSetup ? 'Retrying…' : 'Retry'}
+            </Button>
           </div>
         )}
 
         {!effectiveSession ? (
           <>
+            {setupDone && !assignedCourses.length && !portalData?.endpointErrors?.courses && (
+              <p className="mt-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 text-sm text-[var(--text-secondary)]" role="status">
+                No courses assigned to your faculty account yet. Ask Dean/Admin to assign a course and room.
+              </p>
+            )}
             <div className="mt-4 grid gap-3">
               <label className="grid gap-1.5 text-sm font-semibold text-[var(--text-primary)]">
                 Course
@@ -679,15 +750,34 @@ export default function FacultyAttendancePortal({
                 <span className="min-w-0 break-words text-sm text-[var(--text-secondary)]">{course.title}</span>
               </div>
             ))}
-            {!assignedCourses.length && (
-              <p className="text-sm text-[var(--text-secondary)]">No courses are assigned to this faculty account yet.</p>
+            {!assignedCourses.length && !initialLoading && (
+              <p className="text-sm text-[var(--text-secondary)]">
+                No courses assigned to your faculty account yet. Ask Dean/Admin to assign a course and room.
+              </p>
             )}
           </div>
+          {setupErrorMessage && (
+            <div className="ptm-alert-error mt-3 flex flex-wrap items-center justify-between gap-2" role="alert">
+              <span>Attendance setup could not be loaded: {setupErrorMessage}</span>
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={retrySetup}
+                disabled={retryingSetup}
+              >
+                {retryingSetup ? 'Retrying…' : 'Retry'}
+              </Button>
+            </div>
+          )}
         </Card>
       )}
 
-      {activeTab === 'reports' && <FacultyAttendanceReports apiUrl={apiUrl} />}
-      {isFetching && !portalData && <p className="text-xs text-[var(--text-secondary)]">Loading attendance setup…</p>}
+      {activeTab === 'reports' && <FacultyAttendanceReports apiUrl={apiUrl} showEmailSettings={!adminView} />}
+      {(initialLoading || retryingSetup) && (
+        <p className="text-xs text-[var(--text-secondary)]" role="status">
+          Loading attendance setup…
+        </p>
+      )}
     </motion.div>
   );
 }

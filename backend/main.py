@@ -84,19 +84,21 @@ _DB_INITIALIZED = False
 
 
 async def _background_startup_init():
-    for attempt in range(3):
+    retry_delays = (5, 10, 15, 20, 30, 30, 30, 60, 60)
+    for attempt in range(len(retry_delays) + 1):
         try:
             await asyncio.to_thread(ensure_db_initialized)
             logger.info("Background startup database initialization completed.")
             return
         except Exception as exc:
             logger.warning(
-                "Background startup database initialization attempt %s deferred: %s",
+                "Background startup database initialization attempt %s deferred (%s): %s",
                 attempt + 1,
+                type(exc).__name__,
                 exc,
             )
-            if attempt < 2:
-                await asyncio.sleep(5)
+            if attempt < len(retry_delays):
+                await asyncio.sleep(retry_delays[attempt])
 
 
 @asynccontextmanager
@@ -2251,6 +2253,7 @@ def _run_init_db(conn):
     )
 
     user_columns = _table_columns(conn, pg_columns, has_pg_snapshot, "users")
+    added_user_columns = set()
     for column_name, column_definition in (
         ("division", "TEXT NOT NULL DEFAULT ''"),
         ("wing", "TEXT"),
@@ -2270,51 +2273,65 @@ def _run_init_db(conn):
         ("ble_roll_id", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if column_name not in user_columns:
-            _exec_non_critical_ddl(conn, f"ALTER TABLE users ADD COLUMN {column_name} {column_definition}", f"users.{column_name}")
-    missing_roll_students = db_exec(
-        conn,
-        "SELECT college_id, user_id FROM users WHERE role = 'Student' AND (ble_roll_id IS NULL OR ble_roll_id = 0)",
-    ).fetchall()
-    for row in missing_roll_students:
-        computed_roll = compute_ble_roll_id(row["user_id"])
-        if computed_roll:
-            db_exec(
+            if _exec_non_critical_ddl(conn, f"ALTER TABLE users ADD COLUMN {column_name} {column_definition}", f"users.{column_name}"):
+                added_user_columns.add(column_name)
+    if "ble_roll_id" in user_columns or "ble_roll_id" in added_user_columns:
+        def _backfill_missing_ble_roll_ids():
+            missing_roll_students = db_exec(
                 conn,
-                "UPDATE users SET ble_roll_id = ? WHERE college_id = ? AND UPPER(user_id) = ?",
-                (computed_roll, row["college_id"], str(row["user_id"]).upper()),
-            )
-    if "managed_by" not in user_columns:
-        _exec_non_critical_ddl(conn, "ALTER TABLE users ADD COLUMN managed_by TEXT NOT NULL DEFAULT ''", "users.managed_by")
+                "SELECT college_id, user_id FROM users WHERE role = 'Student' AND (ble_roll_id IS NULL OR ble_roll_id = 0)",
+            ).fetchall()
+            for row in missing_roll_students:
+                computed_roll = compute_ble_roll_id(row["user_id"])
+                if computed_roll:
+                    db_exec(
+                        conn,
+                        "UPDATE users SET ble_roll_id = ? WHERE college_id = ? AND UPPER(user_id) = ?",
+                        (computed_roll, row["college_id"], str(row["user_id"]).upper()),
+                    )
+
+        _exec_non_critical_callable(conn, _backfill_missing_ble_roll_ids, "users.ble_roll_id_backfill")
+    has_managed_by = "managed_by" in user_columns
+    if not has_managed_by:
+        has_managed_by = _exec_non_critical_ddl(conn, "ALTER TABLE users ADD COLUMN managed_by TEXT NOT NULL DEFAULT ''", "users.managed_by")
     if "password_reset_required" not in user_columns:
         if _exec_non_critical_ddl(conn, "ALTER TABLE users ADD COLUMN password_reset_required INTEGER NOT NULL DEFAULT 0", "users.password_reset_required"):
-            db_exec(conn, "UPDATE users SET password_reset_required = 1 WHERE role = 'Student'")
+            _exec_non_critical_callable(
+                conn,
+                lambda: db_exec(conn, "UPDATE users SET password_reset_required = 1 WHERE role = 'Student'"),
+                "users.password_reset_required_backfill",
+            )
     if "attendance_report_email" not in user_columns:
         _exec_non_critical_ddl(conn, "ALTER TABLE users ADD COLUMN attendance_report_email TEXT NOT NULL DEFAULT ''", "users.attendance_report_email")
     if "attendance_report_email_verified" not in user_columns:
         _exec_non_critical_ddl(conn, "ALTER TABLE users ADD COLUMN attendance_report_email_verified INTEGER NOT NULL DEFAULT 0", "users.attendance_report_email_verified")
-    warden_rows = db_exec(
-        conn,
-        "SELECT user_id, hostel_block FROM users WHERE role = 'Warden' AND college_id = ?",
-        (ACTIVE_COLLEGE_ID.get(),),
-    ).fetchall()
-    unowned_staff = db_exec(
-        conn,
-        "SELECT user_id, hostel_block FROM users WHERE role = 'Staff' AND college_id = ? AND (managed_by IS NULL OR managed_by = '')",
-        (ACTIVE_COLLEGE_ID.get(),),
-    ).fetchall()
-    for warden in warden_rows:
-        prefix = re.sub(r"[^A-Z0-9]+", "_", warden["user_id"].upper()).strip("_") + "_"
-        for staff in unowned_staff:
-            if (
-                str(staff["hostel_block"] or "").casefold()
-                == str(warden["hostel_block"] or "").casefold()
-                and staff["user_id"].upper().startswith(prefix)
-            ):
-                db_exec(
-                    conn,
-                    "UPDATE users SET managed_by = ? WHERE UPPER(user_id) = ? AND (managed_by IS NULL OR managed_by = '')",
-                    (warden["user_id"], staff["user_id"].upper()),
-                )
+    if has_managed_by:
+        def _backfill_staff_owners():
+            warden_rows = db_exec(
+                conn,
+                "SELECT user_id, hostel_block FROM users WHERE role = 'Warden' AND college_id = ?",
+                (ACTIVE_COLLEGE_ID.get(),),
+            ).fetchall()
+            unowned_staff = db_exec(
+                conn,
+                "SELECT user_id, hostel_block FROM users WHERE role = 'Staff' AND college_id = ? AND (managed_by IS NULL OR managed_by = '')",
+                (ACTIVE_COLLEGE_ID.get(),),
+            ).fetchall()
+            for warden in warden_rows:
+                prefix = re.sub(r"[^A-Z0-9]+", "_", warden["user_id"].upper()).strip("_") + "_"
+                for staff in unowned_staff:
+                    if (
+                        str(staff["hostel_block"] or "").casefold()
+                        == str(warden["hostel_block"] or "").casefold()
+                        and staff["user_id"].upper().startswith(prefix)
+                    ):
+                        db_exec(
+                            conn,
+                            "UPDATE users SET managed_by = ? WHERE UPPER(user_id) = ? AND (managed_by IS NULL OR managed_by = '')",
+                            (warden["user_id"], staff["user_id"].upper()),
+                        )
+
+        _exec_non_critical_callable(conn, _backfill_staff_owners, "users.managed_by_backfill")
     hostel_columns = _table_columns(conn, pg_columns, has_pg_snapshot, "hostels")
     for column_name, column_definition in (
         ("attendance_start_time", "TEXT NOT NULL DEFAULT '21:00'"),

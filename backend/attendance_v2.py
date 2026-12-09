@@ -736,20 +736,17 @@ def _validate_scope(scope):
     return normalized
 
 
-def _exec_v2_non_critical(conn, backend, query, description=""):
+def _exec_v2_non_critical_callable(conn, backend, fn, description=""):
     db_exec = backend["db_exec"]
+    label = description or "attendance-v2 ddl"
     if backend["USE_POSTGRES"]:
         try:
             db_exec(conn, "SAVEPOINT vidyut_v2_non_critical_ddl")
-            db_exec(conn, query)
+            result = fn()
             db_exec(conn, "RELEASE SAVEPOINT vidyut_v2_non_critical_ddl")
-            return True
+            return True, result
         except Exception as exc:
-            logger.warning(
-                "Non-critical attendance-v2 DDL skipped (%s): %s",
-                description or query.strip().splitlines()[0][:80],
-                exc,
-            )
+            logger.warning("Non-critical attendance-v2 DDL skipped (%s): %s", label, exc)
             try:
                 db_exec(conn, "ROLLBACK TO SAVEPOINT vidyut_v2_non_critical_ddl")
                 db_exec(conn, "RELEASE SAVEPOINT vidyut_v2_non_critical_ddl")
@@ -765,17 +762,23 @@ def _exec_v2_non_critical(conn, backend, query, description=""):
                     )
                 except Exception:
                     pass
-            return False
+            return False, None
     try:
-        db_exec(conn, query)
-        return True
+        return True, fn()
     except Exception as exc:
-        logger.warning(
-            "Non-critical attendance-v2 DDL skipped (%s): %s",
-            description or query.strip().splitlines()[0][:80],
-            exc,
-        )
-        return False
+        logger.warning("Non-critical attendance-v2 DDL skipped (%s): %s", label, exc)
+        return False, None
+
+
+def _exec_v2_non_critical(conn, backend, query, description=""):
+    label = description or query.strip().splitlines()[0][:80]
+    succeeded, _ = _exec_v2_non_critical_callable(
+        conn,
+        backend,
+        lambda: backend["db_exec"](conn, query),
+        label,
+    )
+    return succeeded
 
 
 def _v2_row_value(row, key, index=0):
@@ -897,7 +900,7 @@ def _sync_v2_rls(conn, backend):
         nonlocal ddl_changed
         if has_pg_snapshot and table_name in pg_columns:
             if column_name in pg_columns[table_name]:
-                return
+                return True
             if _exec_v2_non_critical(
                 conn,
                 backend,
@@ -906,8 +909,9 @@ def _sync_v2_rls(conn, backend):
             ):
                 pg_columns[table_name].add(column_name)
                 ddl_changed = True
-            return
-        _ensure_column(conn, backend, table_name, column_name, definition)
+                return True
+            return False
+        return _ensure_column(conn, backend, table_name, column_name, definition)
 
     for table_name, statement in TABLES.items():
         if not has_pg_snapshot or table_name not in pg_tables:
@@ -917,36 +921,44 @@ def _sync_v2_rls(conn, backend):
         if table_name == "attendance_v2_beacons":
             ensure_col(table_name, "beacon_code", "TEXT NOT NULL DEFAULT ''")
             ensure_col(table_name, "signing_secret_enc", "TEXT NOT NULL DEFAULT ''")
-            ensure_col(table_name, "room_secret_enc", "TEXT NOT NULL DEFAULT ''")
+            has_room_secret = ensure_col(table_name, "room_secret_enc", "TEXT NOT NULL DEFAULT ''")
             ensure_col(table_name, "hostel_block", "TEXT NOT NULL DEFAULT ''")
             ensure_col(table_name, "wing_name", "TEXT NOT NULL DEFAULT ''")
-            if use_postgres:
-                db_exec(conn, "SELECT set_config('app.college_id', '*', true)")
-            needs_backfill = db_exec(
-                conn,
-                """
-                SELECT 1 FROM attendance_v2_beacons
-                WHERE COALESCE(room_secret_enc, '') = ''
-                  AND COALESCE(signing_secret_enc, '') != ''
-                LIMIT 1
-                """,
-            ).fetchone()
-            if needs_backfill:
-                _exec_v2_non_critical(
-                    conn, backend,
-                    """
-                    UPDATE attendance_v2_beacons
-                    SET room_secret_enc = signing_secret_enc
-                    WHERE COALESCE(room_secret_enc, '') = ''
-                      AND COALESCE(signing_secret_enc, '') != ''
-                    """,
-                    "attendance_v2_beacons.room_secret_enc_backfill",
-                )
-            if use_postgres:
-                db_exec(
+            if has_room_secret:
+                def _backfill_room_secrets():
+                    if use_postgres:
+                        db_exec(conn, "SELECT set_config('app.college_id', '*', true)")
+                    needs_backfill = db_exec(
+                        conn,
+                        """
+                        SELECT 1 FROM attendance_v2_beacons
+                        WHERE COALESCE(room_secret_enc, '') = ''
+                          AND COALESCE(signing_secret_enc, '') != ''
+                        LIMIT 1
+                        """,
+                    ).fetchone()
+                    if needs_backfill:
+                        db_exec(
+                            conn,
+                            """
+                            UPDATE attendance_v2_beacons
+                            SET room_secret_enc = signing_secret_enc
+                            WHERE COALESCE(room_secret_enc, '') = ''
+                              AND COALESCE(signing_secret_enc, '') != ''
+                            """,
+                        )
+                    if use_postgres:
+                        db_exec(
+                            conn,
+                            "SELECT set_config('app.college_id', ?, true)",
+                            (backend["ACTIVE_COLLEGE_ID"].get(),),
+                        )
+
+                _exec_v2_non_critical_callable(
                     conn,
-                    "SELECT set_config('app.college_id', ?, true)",
-                    (backend["ACTIVE_COLLEGE_ID"].get(),),
+                    backend,
+                    _backfill_room_secrets,
+                    "attendance_v2_beacons.room_secret_enc_backfill",
                 )
         elif table_name == "attendance_v2_hostel_wing_members":
             ensure_col(table_name, "hostel_block", "TEXT NOT NULL DEFAULT ''")
@@ -1029,13 +1041,14 @@ def _ensure_column(conn, backend, table_name, column_name, definition):
     else:
         columns = backend["db_exec"](conn, f"PRAGMA table_info({table_name})").fetchall()
         exists = next((column for column in columns if column["name"] == column_name), None)
-    if not exists:
-        _exec_v2_non_critical(
-            conn,
-            backend,
-            f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}",
-            f"{table_name}.{column_name}",
-        )
+    if exists:
+        return True
+    return _exec_v2_non_critical(
+        conn,
+        backend,
+        f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}",
+        f"{table_name}.{column_name}",
+    )
 
 
 def _course_for_user(conn, backend, course_id, actor, allow_admin=False):
@@ -1346,10 +1359,22 @@ def _email_report_safely(report):
 
 def _report_data(conn, backend, session):
     db_exec = backend["db_exec"]
+    college_id = backend["ACTIVE_COLLEGE_ID"].get()
     beacon_ids = json.loads(session.get("beacon_ids_json") or "[]") or [session["beacon_id"]]
+    clean_beacon_ids = list(dict.fromkeys(bid for bid in beacon_ids if bid))
+    beacon_names_by_id = {}
+    if clean_beacon_ids:
+        b_placeholders = ", ".join("?" for _ in clean_beacon_ids)
+        b_rows = db_exec(
+            conn,
+            f"SELECT id, name FROM attendance_v2_beacons WHERE college_id = ? AND id IN ({b_placeholders})",
+            (college_id, *clean_beacon_ids),
+        ).fetchall()
+        beacon_names_by_id = {row["id"]: row["name"] for row in b_rows}
     beacon_names = [
-        _beacon(conn, backend, beacon_id)["name"]
+        beacon_names_by_id.get(beacon_id) or beacon_id
         for beacon_id in beacon_ids
+        if beacon_id
     ]
     students = _session_roster(conn, backend, session)
     audit_count = db_exec(
@@ -1550,14 +1575,18 @@ def list_beacons(request: Request, scope: Optional[str] = None):
             query += " AND LOWER(hostel_block) = LOWER(?)"
             params.append(str(actor.get("hostel_block") or ""))
         rows = db_exec(conn, query + " ORDER BY created_at DESC", tuple(params)).fetchall()
-        result = [
-            {
-                key: value
-                for key, value in dict(row).items()
-                if key not in {"signing_secret_enc", "room_secret_enc"}
-            } | {"is_provisioned": bool(row["beacon_code"] and row["signing_secret_enc"])}
-            for row in rows
-        ]
+        result = []
+        for row in rows:
+            item = dict(row)
+            is_provisioned = bool(item.get("beacon_code") and item.get("signing_secret_enc"))
+            result.append(
+                {
+                    key: value
+                    for key, value in item.items()
+                    if key not in {"signing_secret_enc", "room_secret_enc"}
+                }
+                | {"is_provisioned": is_provisioned}
+            )
         if cache is not None:
             cache.set(cache_key, result, 20.0)
         return result
@@ -3231,7 +3260,7 @@ def list_open_sessions(request: Request, scope: Optional[str] = None):
                 (college_id, *structured_class_ids),
             ).fetchall()
             for r_row in roster_rows:
-                roster_by_session.setdefault(r_row["session_id"], []).append(r_row)
+                roster_by_session.setdefault(r_row["session_id"], []).append(dict(r_row))
 
         course_ids = list({item["course_id"] for item in active_sessions if item["scope"] == "CLASS" and item.get("course_id")})
         courses_by_id = {}
@@ -3347,31 +3376,78 @@ def faculty_active_sessions(request: Request):
             query += " AND UPPER(created_by) = ?"
             params.append(str(actor["user_id"]).upper())
         rows = backend["db_exec"](conn, query + " ORDER BY created_at DESC", tuple(params)).fetchall()
-        active_sessions = []
+        candidate_sessions = []
         for row in rows:
             session = dict(row)
-            if _session_expired(session):
-                continue
-            beacon = _beacon(conn, backend, session["beacon_id"], "CLASS")
-            session.update(_activation_payload(conn, backend, session, beacon))
-            course = None
-            if session.get("course_id"):
-                course = backend["db_exec"](
-                    conn,
-                    "SELECT code, title FROM attendance_v2_courses WHERE college_id = ? AND id = ?",
-                    (college_id, session["course_id"]),
-                ).fetchone()
-            present_count = backend["db_exec"](
+            if not _session_expired(session):
+                candidate_sessions.append(session)
+        if not candidate_sessions:
+            return []
+
+        beacon_ids = list(dict.fromkeys(
+            item["beacon_id"] for item in candidate_sessions if item.get("beacon_id")
+        ))
+        beacons_map = {}
+        if beacon_ids:
+            b_placeholders = ", ".join("?" for _ in beacon_ids)
+            b_rows = backend["db_exec"](
                 conn,
-                """
-                SELECT COUNT(*) AS count FROM attendance_v2_records
-                WHERE college_id = ? AND session_id = ? AND status = 'PRESENT'
-                """,
-                (college_id, session["id"]),
-            ).fetchone()["count"]
+                f"SELECT * FROM attendance_v2_beacons WHERE college_id = ? AND id IN ({b_placeholders})",
+                (college_id, *beacon_ids),
+            ).fetchall()
+            beacons_map = {b_row["id"]: dict(b_row) for b_row in b_rows}
+
+        course_ids = list(dict.fromkeys(
+            item["course_id"] for item in candidate_sessions if item.get("course_id")
+        ))
+        courses_map = {}
+        if course_ids:
+            c_placeholders = ", ".join("?" for _ in course_ids)
+            c_rows = backend["db_exec"](
+                conn,
+                f"SELECT id, code, title FROM attendance_v2_courses WHERE college_id = ? AND id IN ({c_placeholders})",
+                (college_id, *course_ids),
+            ).fetchall()
+            courses_map = {c_row["id"]: dict(c_row) for c_row in c_rows}
+
+        session_ids = [item["id"] for item in candidate_sessions]
+        s_placeholders = ", ".join("?" for _ in session_ids)
+        count_rows = backend["db_exec"](
+            conn,
+            f"""
+            SELECT session_id, COUNT(*) AS count
+            FROM attendance_v2_records
+            WHERE college_id = ? AND status = 'PRESENT' AND session_id IN ({s_placeholders})
+            GROUP BY session_id
+            """,
+            (college_id, *session_ids),
+        ).fetchall()
+        present_counts = {c_row["session_id"]: int(c_row["count"] or 0) for c_row in count_rows}
+
+        active_sessions = []
+        for session in candidate_sessions:
+            beacon = beacons_map.get(session.get("beacon_id"))
+            if not beacon or beacon.get("scope") != "CLASS":
+                logger.warning(
+                    "Skipping active session %s with missing or mismatched CLASS beacon %s",
+                    session.get("id"),
+                    session.get("beacon_id"),
+                )
+                continue
+            try:
+                activation = _activation_payload(conn, backend, session, beacon)
+            except HTTPException as exc:
+                logger.warning(
+                    "Skipping active session %s activation payload: %s",
+                    session.get("id"),
+                    exc.detail,
+                )
+                continue
+            session.update(activation)
+            course = courses_map.get(session.get("course_id"))
             session["course_code"] = course["code"] if course else ""
             session["course_title"] = course["title"] if course else "Class attendance"
-            session["present_count"] = present_count
+            session["present_count"] = present_counts.get(session["id"], 0)
             session["status"] = "OPEN"
             active_sessions.append(session)
         conn.commit()

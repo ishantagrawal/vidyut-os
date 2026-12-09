@@ -1919,8 +1919,17 @@ function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
   const [offlineBleSession, setOfflineBleSession] = useState(null);
   const [offloadingBle, setOffloadingBle] = useState(false);
   const [cachedTicket, setCachedTicket] = useState(() => readSwrCache(FACULTY_TICKET_CACHE_KEY, { maxAgeMs: 86400000 })?.data || null);
+  const [loading, setLoading] = useState(() => !cachedBootstrap);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const checkHealth = useCallback(async () => {
     const result = await probeServerHealth(apiUrl, 2500);
@@ -1948,6 +1957,9 @@ function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
   const reload = useCallback(async ({ signal, skipIfInFlight = false } = {}) => {
     if (skipIfInFlight && reloadInFlightRef.current) return;
     reloadInFlightRef.current = true;
+    if (!skipIfInFlight && mountedRef.current) {
+      setLoading(true);
+    }
     try {
       const reqOpts = {
         signal,
@@ -1955,38 +1967,79 @@ function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
         retryOnTransient: true,
         suppressNetworkErrorBanner: true,
       };
-      const [courseList, beaconList, liveSessions, groupList] = await Promise.all([
-        requestJson(apiUrl, '/courses', reqOpts),
-        requestJson(apiUrl, '/beacons?scope=CLASS', reqOpts),
-        requestJson(apiUrl, '/sessions?scope=CLASS', reqOpts),
-        requestJson(apiUrl, '/directory/class-groups', reqOpts)
-      ]);
-      if (signal?.aborted) return;
-      setCourses(courseList);
-      setCached('att_v2_fac_courses', courseList);
-      setBeacons(beaconList);
-      setCached('att_v2_fac_beacons', beaconList);
-      setSessions(liveSessions);
-      setCached('att_v2_fac_sessions', liveSessions);
-      setClassGroups(groupList);
-      setCached('att_v2_fac_groups', groupList);
-      queryClient.setQueryData(facultyBootstrapQueryKey, {
-        courses: courseList,
-        beacons: beaconList,
-        sessions: liveSessions,
-        classGroups: groupList,
+      const endpoints = [
+        { key: 'courses', label: 'courses', path: '/courses' },
+        { key: 'beacons', label: 'classrooms', path: '/beacons?scope=CLASS' },
+        { key: 'sessions', label: 'active sessions', path: '/sessions?scope=CLASS' },
+        { key: 'classGroups', label: 'class sections', path: '/directory/class-groups' },
+      ];
+      const settled = await Promise.allSettled(
+        endpoints.map((endpoint) => requestJson(apiUrl, endpoint.path, reqOpts)),
+      );
+      if (signal?.aborted || !mountedRef.current) return;
+      let succeededCount = 0;
+      const endpointFailures = [];
+      const nextData = {};
+      settled.forEach((outcome, index) => {
+        const endpoint = endpoints[index];
+        if (outcome.status === 'fulfilled') {
+          succeededCount += 1;
+          nextData[endpoint.key] = Array.isArray(outcome.value) ? outcome.value : [];
+        } else {
+          const reason = outcome.reason;
+          if (reason?.name === 'AbortError' && signal?.aborted) {
+            throw reason;
+          }
+          endpointFailures.push(`${endpoint.label}: ${extractErrorMessage(reason, 'Request failed.')}`);
+        }
       });
-      setActiveCourse((current) => current && courseList.some((course) => course.id === current) ? current : '');
-      setActiveGroup((current) => current && groupList.some((group) => classGroupKey(group) === current)
-        ? current
-        : groupList[0] ? classGroupKey(groupList[0]) : '');
-      setSelectedBeaconIds((current) => {
-        const activeIds = beaconList.filter((beacon) => beacon.is_active && beacon.is_provisioned).map((beacon) => beacon.id);
-        const retained = current.filter((id) => activeIds.includes(id));
-        return retained.length ? retained : activeIds.slice(0, 1);
-      });
+
+      if ('courses' in nextData) {
+        const courseList = nextData.courses;
+        setCourses(courseList);
+        setCached('att_v2_fac_courses', courseList);
+        setActiveCourse((current) => current && courseList.some((course) => course.id === current) ? current : '');
+      }
+      if ('beacons' in nextData) {
+        const beaconList = nextData.beacons;
+        setBeacons(beaconList);
+        setCached('att_v2_fac_beacons', beaconList);
+        setSelectedBeaconIds((current) => {
+          const activeIds = beaconList.filter((beacon) => beacon.is_active && beacon.is_provisioned).map((beacon) => beacon.id);
+          const retained = current.filter((id) => activeIds.includes(id));
+          return retained.length ? retained : activeIds.slice(0, 1);
+        });
+      }
+      if ('sessions' in nextData) {
+        const liveSessions = nextData.sessions;
+        setSessions(liveSessions);
+        setCached('att_v2_fac_sessions', liveSessions);
+      }
+      if ('classGroups' in nextData) {
+        const groupList = nextData.classGroups;
+        setClassGroups(groupList);
+        setCached('att_v2_fac_groups', groupList);
+        setActiveGroup((current) => current && groupList.some((group) => classGroupKey(group) === current)
+          ? current
+          : groupList[0] ? classGroupKey(groupList[0]) : '');
+      }
+      if (succeededCount > 0) {
+        const existingCache = queryClient.getQueryData(facultyBootstrapQueryKey) || {};
+        queryClient.setQueryData(facultyBootstrapQueryKey, {
+          ...existingCache,
+          ...nextData,
+        });
+      }
+      if (endpointFailures.length > 0) {
+        setError(`Could not load ${endpointFailures.join(' · ')}`);
+      } else {
+        setError('');
+      }
     } finally {
       reloadInFlightRef.current = false;
+      if (mountedRef.current) {
+        setLoading(false);
+      }
     }
   }, [apiUrl, facultyBootstrapQueryKey, queryClient]);
   useEffect(() => {
@@ -1999,9 +2052,7 @@ function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
       void reload({ signal: controller.signal, skipIfInFlight })
         .catch((loadError) => {
           if (!active || controller.signal.aborted || loadError?.name === 'AbortError') return;
-          if (!isTransientRequestError(loadError)) {
-            setError(extractErrorMessage(loadError));
-          }
+          setError(extractErrorMessage(loadError));
         })
         .finally(() => {
           if (activeController === controller) activeController = null;
@@ -2296,10 +2347,18 @@ function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
           <label>Course title<input required value={courseForm.title} onChange={(event) => setCourseForm({ ...courseForm, title: event.target.value })} /></label>
           <button className="av-primary">Create course</button>
         </form>
-        <div className="av-list">{courses.map((course) => <div className="av-list-row" key={course.id}><strong>{course.code}</strong><span>{course.title}</span></div>)}</div>
+        <div className="av-list">
+          {courses.map((course) => <div className="av-list-row" key={course.id}><strong>{course.code}</strong><span>{course.title}</span></div>)}
+          {loading && !courses.length && <p className="av-empty" role="status">Loading attendance setup…</p>}
+          {!loading && !courses.length && (
+            <p className="av-empty">No courses assigned to your faculty account yet. Ask Dean/Admin to assign a course and room.</p>
+          )}
+        </div>
       </section>}
       {tab === 'session' && (
-        sessions.length ? (
+        loading && !sessions.length && !courses.length && !beacons.length && !classGroups.length ? (
+          <section className="av-panel"><p className="av-empty" role="status">Loading attendance setup…</p></section>
+        ) : sessions.length ? (
           <section className="av-live-container">
             <div className="av-live-session-stage">
               <p className="av-sr-live-hint">Attendance is live</p>
@@ -2469,6 +2528,12 @@ function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
             {!classGroups.length && (
               <p className="av-empty" style={{ marginTop: 8 }}>
                 Assign department, year, and division to student profiles in Student Onboarding before starting attendance.
+              </p>
+            )}
+
+            {!loading && !courses.length && (
+              <p className="av-empty" style={{ marginTop: 8 }}>
+                No courses assigned to your faculty account yet. Ask Dean/Admin to assign a course and room.
               </p>
             )}
 
@@ -2919,10 +2984,10 @@ function DailyReportsPanel({ apiUrl, scope, showEmailSettings = true }) {
   );
 }
 
-export function FacultyAttendanceReports({ apiUrl }) {
+export function FacultyAttendanceReports({ apiUrl, showEmailSettings = true }) {
   return (
     <div className="av-root w-full min-w-0">
-      <DailyReportsPanel apiUrl={apiUrl} scope="CLASS" />
+      <DailyReportsPanel apiUrl={apiUrl} scope="CLASS" showEmailSettings={showEmailSettings} />
     </div>
   );
 }

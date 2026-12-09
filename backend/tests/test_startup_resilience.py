@@ -456,6 +456,159 @@ class StartupResilienceTests(unittest.TestCase):
         self.assertFalse(any("DROP POLICY" in sql for sql in executed))
         self.assertFalse(any(sql.startswith("CREATE TABLE IF NOT EXISTS") for sql in executed))
 
+    def test_init_db_survives_lock_timeout_when_backfill_columns_not_yet_added(self):
+        executed = []
+        active_college_id = ["SVNIT"]
+        v2_tables = set(main._attendance_v2_module.TABLES.keys())
+        core_tables = {
+            "users", "classroom_sessions", "classroom_attendance",
+            "classroom_beacon_settings", "beacon_hardware_nodes", "departments",
+            "clubs", "events", "complaints", "notices", "ads",
+            "event_photo_albums", "student_profile_requests",
+            "student_password_reset_requests", "tenants",
+            "academic_year_rollovers", "hostels", "academic_config",
+            "attendance_sessions", "attendance_records", "attendance_challenges",
+            "attendance_logs", "warden_test_overrides", "leave_passes",
+            "pass_scans", "webauthn_credentials", "webauthn_challenges",
+            "push_subscriptions", "device_push_tokens", "notification_outbox",
+            "rate_limit_buckets", "login_lockouts", "revoked_tokens",
+            "security_audit_logs", "account_deletion_requests",
+        }
+        all_tables = core_tables | v2_tables
+        global_tables = {"tenants", "rate_limit_buckets", "login_lockouts", "revoked_tokens"}
+        tenant_tables = all_tables - global_tables
+        tenant_key_columns = {
+            "users": "user_id", "departments": "id", "clubs": "club_id",
+            "events": "event_id", "complaints": "ticket_id", "notices": "notice_id",
+            "ads": "ad_id", "event_photo_albums": "album_id",
+            "student_profile_requests": "request_id", "student_password_reset_requests": "request_id",
+            "attendance_sessions": "session_id", "attendance_records": "record_id",
+            "attendance_challenges": "nonce", "attendance_logs": "log_id",
+            "warden_test_overrides": "override_id", "leave_passes": "pass_id",
+            "pass_scans": "scan_id", "webauthn_credentials": "credential_id",
+            "webauthn_challenges": "challenge_id", "push_subscriptions": "endpoint",
+            "device_push_tokens": "token_id", "notification_outbox": "notification_id",
+            "hostels": "hostel_id", "academic_year_rollovers": "academic_year",
+            "security_audit_logs": "log_id", "account_deletion_requests": "request_id",
+            "classroom_sessions": "id", "classroom_attendance": "id",
+            "beacon_hardware_nodes": "mac_address",
+        }
+        existing_columns = {t: {"college_id": "NO"} for t in tenant_tables}
+        existing_columns["tenants"] = {"college_id": "NO", "razorpay_customer_id": "NO", "timezone": "NO"}
+        existing_columns["users"].update({
+            col: "NO" for col in (
+                "user_id", "division", "wing", "guardian_phone", "guardian_whatsapp_consent",
+                "biometric_status", "biometric_cred_id", "device_hardware_id", "device_token_hash",
+                "face_reference_encrypted", "face_embedding_encrypted", "face_embedding_model",
+                "device_public_key", "face_enrolled_at", "enroll_window_until", "consent_withdrawn_at",
+                "password_reset_required", "attendance_report_email", "attendance_report_email_verified",
+            )
+        })
+        existing_columns["attendance_v2_beacons"].update({
+            "beacon_code": "NO", "signing_secret_enc": "NO", "hostel_block": "NO", "wing_name": "NO",
+        })
+        existing_columns["attendance_v2_sessions"].update({
+            "beacon_ids_json": "NO", "hostel_block": "NO", "department": "NO",
+            "year": "NO", "division": "NO", "ble_nonce": "NO", "ble_nonce_expires_at": "NO",
+        })
+        existing_columns["attendance_v2_student_devices"]["ble_secret_enc"] = "NO"
+        existing_columns["attendance_v2_enrollment_windows"]["campaign_id"] = "NO"
+        existing_columns["attendance_v2_hostel_wing_members"]["hostel_block"] = "NO"
+
+        class LockedMigrationCursor:
+            def __init__(self):
+                self._rows = []
+                self.description = []
+
+            def execute(self, query, params=()):
+                sql = " ".join(query.strip().split())
+                executed.append(sql)
+                self.description = []
+                if "ADD COLUMN ble_roll_id" in sql or "ADD COLUMN managed_by" in sql or "ADD COLUMN room_secret_enc" in sql:
+                    raise RuntimeError("canceling statement due to lock timeout")
+                if "WHERE COALESCE(room_secret_enc" in sql or "WHERE role = 'Student' AND (ble_roll_id" in sql:
+                    raise AssertionError(f"Unsafe backfill executed without column: {sql}")
+                if "set_config('app.college_id'" in sql:
+                    active_college_id[0] = params[0] if params else ""
+                    self._rows = [{"set_config": active_college_id[0]}]
+                elif "FROM information_schema.tables" in sql:
+                    source = v2_tables if "attendance_v2_%" in sql else all_tables
+                    self._rows = [{"table_name": t} for t in sorted(source)]
+                elif "FROM information_schema.columns" in sql:
+                    source = v2_tables if "attendance_v2_%" in sql else all_tables
+                    self._rows = [
+                        {"table_name": t, "column_name": c, "is_nullable": n}
+                        for t in sorted(source)
+                        for c, n in sorted(existing_columns.get(t, {}).items())
+                    ]
+                elif "FROM information_schema.table_constraints" in sql:
+                    self._rows = [
+                        {"table_name": t, "column_name": col}
+                        for t in sorted(tenant_tables)
+                        for col in ("college_id", tenant_key_columns.get(t, "id"))
+                    ]
+                elif "FROM pg_indexes" in sql:
+                    self._rows = []
+                elif "FROM pg_class" in sql:
+                    source = v2_tables if "attendance_v2_%" in sql else all_tables
+                    self._rows = [
+                        {"relname": t, "relrowsecurity": True, "relforcerowsecurity": True}
+                        for t in sorted(source)
+                    ]
+                elif "FROM pg_trigger" in sql:
+                    source = v2_tables if "attendance_v2_%" in sql else tenant_tables
+                    self._rows = [
+                        {"table_name": t, "trigger_name": f"{t}_set_college_id"}
+                        for t in sorted(source)
+                    ]
+                elif "FROM pg_policies" in sql:
+                    source = v2_tables if "attendance_v2_%" in sql else tenant_tables
+                    self._rows = [
+                        {"tablename": t, "policyname": f"{t}_tenant_isolation"}
+                        for t in sorted(source)
+                    ] + ([] if "attendance_v2_%" in sql else [
+                        {"tablename": t, "policyname": f"{t}_backend_only"}
+                        for t in sorted(global_tables)
+                    ])
+                elif "FROM pg_proc" in sql:
+                    self._rows = [{"?column?": 1}]
+                else:
+                    self._rows = []
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+            def fetchall(self):
+                return list(self._rows)
+
+            def close(self):
+                pass
+
+        class LockedMigrationConn:
+            def cursor(self):
+                return LockedMigrationCursor()
+
+            def commit(self):
+                executed.append("COMMIT")
+                active_college_id[0] = ""
+
+            def rollback(self):
+                executed.append("ROLLBACK")
+                active_college_id[0] = ""
+
+            def close(self):
+                executed.append("CLOSE")
+
+        with (
+            patch.object(main, "USE_POSTGRES", True),
+            patch.object(main, "get_conn", return_value=LockedMigrationConn()),
+            patch.object(main, "_DB_INITIALIZED", False),
+        ):
+            main.init_db()
+            self.assertTrue(main._DB_INITIALIZED)
+
+        self.assertIn("ALTER TABLE attendance_v2_sessions ADD COLUMN session_nonce TEXT NOT NULL DEFAULT ''", executed)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -449,3 +449,79 @@ def test_verifies_optional_bound_student_device_signature(reverse_beacon):
 
     assert result["synced_count"] == 1
     assert result["skipped_count"] == 0
+
+
+def test_newly_onboarded_faculty_endpoints_return_clean_empty_state():
+    raw_connection = sqlite3.connect(":memory:")
+    raw_connection.row_factory = sqlite3.Row
+    for ddl in attendance_v2.TABLES.values():
+        raw_connection.execute(ddl)
+    raw_connection.execute(
+        """
+        CREATE TABLE users (
+            college_id TEXT NOT NULL, user_id TEXT NOT NULL, role TEXT NOT NULL,
+            full_name TEXT NOT NULL DEFAULT '', department TEXT NOT NULL DEFAULT '',
+            year TEXT NOT NULL DEFAULT '', division TEXT NOT NULL DEFAULT '',
+            hostel_block TEXT NOT NULL DEFAULT '', room TEXT NOT NULL DEFAULT '',
+            wing TEXT NOT NULL DEFAULT '',
+            attendance_report_email TEXT NOT NULL DEFAULT '',
+            attendance_report_email_verified INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    raw_connection.execute(
+        "INSERT INTO users (college_id, user_id, role, full_name) VALUES (?, ?, 'Faculty', 'New Faculty')",
+        (COLLEGE_ID, FACULTY_ID),
+    )
+    raw_connection.commit()
+    connection = _Connection(raw_connection)
+    backend = {
+        "ACTIVE_COLLEGE_ID": SimpleNamespace(get=lambda: COLLEGE_ID),
+        "get_conn": lambda: connection,
+        "db_exec": lambda conn, query, params=(): conn.exec(query, params),
+        "get_tenant_by_id": lambda _cid: {"college_name": "Test College", "timezone": "Asia/Kolkata"},
+    }
+    app = FastAPI()
+    app.state.attendance_v2_backend = backend
+    request = Request({
+        "type": "http",
+        "method": "GET",
+        "path": "/api/attendance-v2/courses",
+        "headers": [],
+        "query_string": b"",
+        "app": app,
+    })
+    request.state.college_id = COLLEGE_ID
+    request.state.user = {"user_id": FACULTY_ID, "role": "Faculty"}
+    request.state.tenant = {"modules": {"class_attendance": True}, "timezone": "Asia/Kolkata"}
+
+    try:
+        assert attendance_v2.list_courses(request) == []
+        assert attendance_v2.list_beacons(request, scope="CLASS") == []
+        assert attendance_v2.attendance_class_groups(request) == []
+        assert attendance_v2.faculty_active_sessions(request) == []
+        assert attendance_v2.list_open_sessions(request, scope="CLASS") == []
+        assert attendance_v2.get_report_email(request) == {"email": "", "verified": False}
+        assert attendance_v2.list_daily_report_sessions(request, scope="CLASS", date="2026-12-08") == []
+    finally:
+        raw_connection.close()
+
+
+def test_faculty_active_sessions_and_reports_tolerate_deleted_beacon(reverse_beacon):
+    raw_connection, request, created_at, _now = reverse_beacon
+    raw_connection.execute("ALTER TABLE users ADD COLUMN attendance_report_email TEXT NOT NULL DEFAULT ''")
+    raw_connection.execute("ALTER TABLE users ADD COLUMN attendance_report_email_verified INTEGER NOT NULL DEFAULT 0")
+    raw_connection.execute("DELETE FROM attendance_v2_beacons WHERE id = 'BEACON-1'")
+    raw_connection.commit()
+
+    assert attendance_v2.faculty_active_sessions(request) == []
+    report = attendance_v2._report_data(
+        _Connection(raw_connection),
+        {
+            **request.app.state.attendance_v2_backend,
+            "get_tenant_by_id": lambda _cid: {"college_name": "Test College", "timezone": "UTC"},
+        },
+        dict(raw_connection.execute("SELECT * FROM attendance_v2_sessions WHERE id = ?", (SESSION_ID,)).fetchone()),
+    )
+    assert report is not None
+    assert report["beacon_name"] == "BEACON-1"
