@@ -1531,11 +1531,8 @@ def init_db():
             conn.commit()
             _apply_postgres_ddl_timeouts(conn)
             _apply_postgres_session_context(conn)
-            _exec_non_critical_ddl(
-                conn,
-                "SELECT pg_advisory_xact_lock(84729103)",
-                "init_db_advisory_lock",
-            )
+            _set_db_init_stage("init_db_advisory_lock")
+            db_exec(conn, "SELECT pg_advisory_xact_lock(84729103)")
         _set_db_init_stage("schema_migrations")
         _run_init_db(conn)
         v2_module = globals().get("_attendance_v2_module")

@@ -211,14 +211,64 @@ class StartupResilienceTests(unittest.TestCase):
             with self.assertLogs(main.logger, level="WARNING"):
                 main.init_db()
 
-        self.assertTrue(main._DB_INITIALIZED)
-        self.assertEqual(main.DB_INIT_STAGE, "complete")
-        self.assertEqual(main.DB_INIT_ATTEMPTS, previous_attempts + 1)
-        self.assertIn("test.non_critical_ddl", main.DB_INIT_ERROR)
-        self.assertIn("RuntimeError", main.DB_INIT_ERROR)
-        self.assertNotIn("secret", main.DB_INIT_ERROR)
-        self.assertNotIn("db.example.com", main.DB_INIT_ERROR)
-        self.assertIn("ROLLBACK TO SAVEPOINT vidyut_non_critical_ddl", executed)
+            self.assertTrue(main._DB_INITIALIZED)
+            self.assertEqual(main.DB_INIT_STAGE, "complete")
+            self.assertEqual(main.DB_INIT_ATTEMPTS, previous_attempts + 1)
+            self.assertIn("test.non_critical_ddl", main.DB_INIT_ERROR)
+            self.assertIn("RuntimeError", main.DB_INIT_ERROR)
+            self.assertNotIn("secret", main.DB_INIT_ERROR)
+            self.assertNotIn("db.example.com", main.DB_INIT_ERROR)
+            self.assertIn("ROLLBACK TO SAVEPOINT vidyut_non_critical_ddl", executed)
+
+    def test_init_db_aborts_when_postgres_advisory_lock_times_out(self):
+        executed = []
+
+        class FakeCursor:
+            description = []
+
+            def execute(self, query, params=()):
+                sql = " ".join(query.strip().split())
+                executed.append(sql)
+                if "SELECT pg_advisory_xact_lock" in sql:
+                    raise RuntimeError("canceling statement due to statement timeout")
+
+            def fetchone(self):
+                return None
+
+            def fetchall(self):
+                return []
+
+            def close(self):
+                pass
+
+        class FakeConn:
+            def cursor(self):
+                return FakeCursor()
+
+            def commit(self):
+                executed.append("COMMIT")
+
+            def rollback(self):
+                executed.append("ROLLBACK")
+
+            def close(self):
+                executed.append("CLOSE")
+
+        run_init_db = MagicMock()
+        with (
+            patch.object(main, "USE_POSTGRES", True),
+            patch.object(main, "get_conn", return_value=FakeConn()),
+            patch.object(main, "_run_init_db", run_init_db),
+            patch.object(main, "_DB_INITIALIZED", False),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "statement timeout"):
+                main.init_db()
+
+            self.assertFalse(main._DB_INITIALIZED)
+            self.assertEqual(main.DB_INIT_STAGE, "failed:init_db_advisory_lock")
+            self.assertIn("init_db_advisory_lock", main.DB_INIT_ERROR)
+            self.assertFalse(run_init_db.called)
+            self.assertNotIn("schema_migrations", main.DB_INIT_STAGE)
 
     def test_health_endpoint_responds_immediately_while_background_db_init_is_slow(self):
         gate = threading.Event()
