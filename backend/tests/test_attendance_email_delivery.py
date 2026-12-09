@@ -87,3 +87,104 @@ def test_non_development_verification_requires_a_provider():
         attendance_v2._send_report_email_verification("faculty@example.com", "123456")
 
     assert error.value.status_code == 503
+
+
+def test_smtp_verification_falls_back_to_smtp_user_when_smtp_from_unset():
+    smtp = MagicMock()
+    smtp_context = smtp.return_value.__enter__.return_value
+    with patch.dict(os.environ, {
+        "ENV": "production",
+        "SMTP_HOST": "smtp.gmail.com",
+        "SMTP_PORT": "587",
+        "SMTP_USER": "vidyutosofficial@gmail.com",
+        "SMTP_PASS": "app-password",
+        "SMTP_FROM": "",
+        "SMTP_FROM_EMAIL": "",
+        "SMTP_FROM_NAME": "",
+        "RESEND_API_KEY": "",
+    }, clear=False), patch.object(attendance_v2.smtplib, "SMTP", smtp):
+        assert attendance_v2._send_report_email_verification("faculty@svnit.ac.in", "654321") is True
+
+    sent_message = smtp_context.send_message.call_args.args[0]
+    assert sent_message["From"] == "Vidyut OS <vidyutosofficial@gmail.com>"
+
+
+def test_attendance_report_email_uses_smtp_user_when_smtp_from_unset():
+    smtp = MagicMock()
+    smtp_context = smtp.return_value.__enter__.return_value
+    report = {
+        "session_id": "sess-1",
+        "owner_id": "FAC01",
+        "institute": "SVNIT",
+        "course_code": "CS101",
+        "course_title": "Intro to CS",
+        "faculty_name": "Prof. Test",
+        "date": "2026-12-09",
+        "beacon_name": "CR-101",
+        "overrides": 0,
+        "students": [{"roll_no": "U24CS001", "student_name": "Test Student", "status": "PRESENT", "method": "BLE"}],
+        "report_email": "faculty@svnit.ac.in",
+        "report_email_verified": True,
+    }
+    with patch.dict(os.environ, {
+        "ENV": "production",
+        "SMTP_HOST": "smtp.gmail.com",
+        "SMTP_PORT": "587",
+        "SMTP_USER": "vidyutosofficial@gmail.com",
+        "SMTP_PASS": "app-password",
+        "SMTP_FROM": "",
+        "SMTP_FROM_EMAIL": "",
+        "SMTP_FROM_NAME": "",
+        "RESEND_API_KEY": "",
+    }, clear=False), patch.object(attendance_v2.smtplib, "SMTP", smtp):
+        assert attendance_v2._email_report(report) is True
+
+    sent_message = smtp_context.send_message.call_args.args[0]
+    assert sent_message["From"] == "Vidyut OS <vidyutosofficial@gmail.com>"
+
+
+def test_resend_falls_back_to_svnitcampus_only_when_smtp_from_unset():
+    response = Mock()
+    response.status = 200
+    response_context = Mock()
+    response_context.__enter__ = Mock(return_value=response)
+    response_context.__exit__ = Mock(return_value=False)
+    with patch.dict(os.environ, {
+        "ENV": "production",
+        "RESEND_API_KEY": "test-key",
+        "SMTP_HOST": "",
+        "SMTP_USER": "vidyutosofficial@gmail.com",
+        "SMTP_FROM": "",
+        "SMTP_FROM_EMAIL": "",
+        "SMTP_FROM_NAME": "",
+    }, clear=False), patch.object(attendance_v2, "urlopen", return_value=response_context) as urlopen:
+        assert attendance_v2._send_report_email_verification("faculty@svnit.ac.in", "112233") is True
+
+    payload = json.loads(urlopen.call_args.args[0].data)
+    assert payload["from"] == "Vidyut OS <noreply@svnitcampus.in>"
+
+
+def test_format_email_from_preserves_display_name_without_double_wrapping():
+    with patch.dict(os.environ, {"SMTP_FROM_NAME": ""}, clear=False):
+        assert attendance_v2._format_email_from("Vidyut OS <vidyutosofficial@gmail.com>") == "Vidyut OS <vidyutosofficial@gmail.com>"
+        assert attendance_v2._format_email_from("vidyutosofficial@gmail.com") == "Vidyut OS <vidyutosofficial@gmail.com>"
+
+
+def test_gmail_smtp_ignores_stale_svnitcampus_from_in_favor_of_smtp_user():
+    smtp = MagicMock()
+    smtp_context = smtp.return_value.__enter__.return_value
+    with patch.dict(os.environ, {
+        "ENV": "production",
+        "SMTP_HOST": "smtp.gmail.com",
+        "SMTP_PORT": "587",
+        "SMTP_USER": "vidyutosofficial@gmail.com",
+        "SMTP_PASS": "app-password",
+        "SMTP_FROM": "noreply@svnitcampus.in",
+        "SMTP_FROM_EMAIL": "",
+        "SMTP_FROM_NAME": "",
+        "RESEND_API_KEY": "",
+    }, clear=False), patch.object(attendance_v2.smtplib, "SMTP", smtp):
+        assert attendance_v2._send_report_email_verification("faculty@svnit.ac.in", "998877") is True
+
+    sent_message = smtp_context.send_message.call_args.args[0]
+    assert sent_message["From"] == "Vidyut OS <vidyutosofficial@gmail.com>"

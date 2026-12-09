@@ -14,7 +14,7 @@ import uuid
 import zlib
 from datetime import date as Date, datetime, time as DateTimeTime, timedelta, timezone
 from email.message import EmailMessage
-from email.utils import formataddr
+from email.utils import formataddr, parseaddr
 from typing import Optional
 from urllib.error import HTTPError, URLError
 from urllib.request import Request as UrlRequest, urlopen
@@ -1313,8 +1313,40 @@ def _build_report_pdf(report):
     return output.getvalue()
 
 
+DEFAULT_RESEND_FROM = "noreply@svnitcampus.in"
+
+
 def _email_sender():
-    return os.getenv("SMTP_FROM", "").strip() or os.getenv("SMTP_FROM_EMAIL", "").strip()
+    resend_api_key = os.getenv("RESEND_API_KEY", "").strip()
+    explicit_from = os.getenv("SMTP_FROM", "").strip() or os.getenv("SMTP_FROM_EMAIL", "").strip()
+    if resend_api_key:
+        return explicit_from or DEFAULT_RESEND_FROM
+    host = os.getenv("SMTP_HOST", "").strip().lower()
+    username = os.getenv("SMTP_USER", "").strip() or os.getenv("SMTP_USERNAME", "").strip()
+    explicit_addr = parseaddr(explicit_from)[1].strip().lower()
+    if (
+        explicit_from
+        and host in {"smtp.gmail.com", "smtp.googlemail.com"}
+        and username.lower().endswith("@gmail.com")
+        and explicit_addr.endswith("@svnitcampus.in")
+    ):
+        logger.warning(
+            "Ignoring SMTP_FROM=%s on %s for Gmail account %s; using SMTP_USER to preserve DKIM.",
+            explicit_addr,
+            host,
+            username,
+        )
+        return username
+    return explicit_from or username
+
+
+def _format_email_from(sender: str, default_name: Optional[str] = None) -> str:
+    raw = (sender or "").strip()
+    fallback_name = (default_name or os.getenv("SMTP_FROM_NAME", "").strip() or "Vidyut OS").strip()
+    display_name, address = parseaddr(raw)
+    if address:
+        return formataddr((display_name or fallback_name, address))
+    return formataddr((fallback_name, raw))
 
 
 def _email_transport_configured():
@@ -1333,6 +1365,8 @@ def _send_email(message: EmailMessage):
     if resend_api_key:
         if not sender:
             raise RuntimeError("Email delivery requires SMTP_FROM when using Resend.")
+        if not message["From"]:
+            message["From"] = _format_email_from(sender)
         payload = {
             "from": message["From"],
             "to": [message["To"]],
@@ -1371,7 +1405,9 @@ def _send_email(message: EmailMessage):
     if not host:
         return False
     if not sender:
-        raise RuntimeError("Email delivery requires SMTP_FROM.")
+        raise RuntimeError("Email delivery requires SMTP_FROM or SMTP_USER.")
+    if not message["From"]:
+        message["From"] = _format_email_from(sender)
     username = os.getenv("SMTP_USER", "").strip() or os.getenv("SMTP_USERNAME", "").strip()
     password = os.getenv("SMTP_PASS", "") or os.getenv("SMTP_PASSWORD", "")
     port = int(os.getenv("SMTP_PORT", "587"))
@@ -1393,9 +1429,12 @@ def _email_report(report):
             raise RuntimeError("Attendance PDF email requires SMTP or Resend credentials.")
         logger.info("Attendance PDF email skipped: no mail provider is configured in development.")
         return False
+    sender = _email_sender()
+    if not sender:
+        raise RuntimeError("Email delivery requires SMTP_FROM or SMTP_USER.")
     message = EmailMessage()
     message["Subject"] = f'Attendance report: {report["course_code"]} - {report["date"]}'
-    message["From"] = formataddr((os.getenv("SMTP_FROM_NAME", "Campus Attendance"), _email_sender()))
+    message["From"] = _format_email_from(sender)
     message["To"] = recipient
     message.set_content("The attached PDF contains the attendance report for your attendance session.")
     filename_prefix = "".join(
@@ -3865,10 +3904,10 @@ def _send_report_email_verification(email: str, code: str):
             return False
         raise HTTPException(status_code=503, detail="Report email verification is not configured. Contact your college administrator.")
     if not sender:
-        raise HTTPException(status_code=503, detail="Email delivery requires SMTP_FROM.")
+        raise HTTPException(status_code=503, detail="Email delivery requires SMTP_FROM or SMTP_USER.")
     message = EmailMessage()
     message["Subject"] = "Vidyut OS report email verification"
-    message["From"] = formataddr((os.getenv("SMTP_FROM_NAME", "Vidyut OS"), sender))
+    message["From"] = _format_email_from(sender)
     message["To"] = email
     message.set_content(
         f"Your Vidyut OS report email verification code is {code}. "
