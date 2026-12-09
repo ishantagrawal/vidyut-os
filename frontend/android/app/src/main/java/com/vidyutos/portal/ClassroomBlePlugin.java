@@ -500,11 +500,13 @@ public class ClassroomBlePlugin extends Plugin {
                     throw new IllegalStateException("Classroom BLE service discovery failed.");
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    gatt.requestMtu(
+                    boolean mtuRequested = gatt.requestMtu(
                         "admin".equals(operation) || "start".equals(operation)
-                            || operation.startsWith("reverse_") ? 517 : 247
+                            || operation.startsWith("reverse_") ? 512 : 247
                     );
-                    state.mtuReady.await(4, TimeUnit.SECONDS);
+                    if (mtuRequested) {
+                        state.mtuReady.await(4, TimeUnit.SECONDS);
+                    }
                 }
                 int effectiveRssi = scannedRssi != null ? scannedRssi : -127;
                 if (scannedRssi == null && !"timesync".equals(operation) && gatt.readRemoteRssi()) {
@@ -673,6 +675,7 @@ public class ClassroomBlePlugin extends Plugin {
         command.put("started_at", startedAt);
         command.put("expires_at", expiresAt);
         command.put("room_sig", roomSig);
+        command.put("epoch_sec", System.currentTimeMillis() / 1000L);
         BluetoothGattCharacteristic control = requiredCharacteristic(gatt, CTRL_UUID);
         enableIndications(gatt, control, state);
         state.indication = new CountDownLatch(1);
@@ -977,7 +980,7 @@ public class ClassroomBlePlugin extends Plugin {
 
     private void writePayloadChunked(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, byte[] payload, GattState state) throws Exception {
         int mtu = state != null ? state.negotiatedMtu : 23;
-        final int chunkSize = Math.max(20, Math.min(180, mtu - 3));
+        final int chunkSize = Math.max(20, Math.min(480, mtu - 3));
         if (payload.length <= chunkSize) {
             writeCharacteristic(gatt, characteristic, payload, state);
             return;
@@ -1099,6 +1102,9 @@ public class ClassroomBlePlugin extends Plugin {
             if (!connectionReady && newState == BluetoothProfile.STATE_DISCONNECTED) {
                 connected.countDown();
                 servicesReady.countDown();
+                mtuReady.countDown();
+                rssiReady.countDown();
+                writeReady.countDown();
                 indication.countDown();
                 dumpComplete.countDown();
             } else if (connectionReady) {

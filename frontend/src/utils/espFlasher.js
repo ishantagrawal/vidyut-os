@@ -270,6 +270,7 @@ function buildCombinedConfigureCommand(configuration) {
     tenant_hmac_key: tenantHmacKey,
     secret: tenantHmacKey,
     previous_secret: configuration.previous_secret || configuration.previous_tenant_hmac_key || '',
+    ...(configuration.beacon_id ? { beacon_id: configuration.beacon_id } : {}),
     ...(configuration.beacon_code ? { beacon_code: configuration.beacon_code } : {}),
     ...(configuration.signing_secret ? { signing_secret: configuration.signing_secret } : {}),
     ...(Number.isFinite(Number(configuration.epoch_sec)) && Number(configuration.epoch_sec) >= 1700000000

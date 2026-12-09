@@ -146,6 +146,7 @@ export default function BeaconProvisioningPanel({ apiUrl, onRegistered }) {
       tenant_hmac_key: registration.tenant_hmac_key || bundle?.hmac_secret || '',
       secret: registration.tenant_hmac_key || bundle?.hmac_secret || '',
       previous_secret: registration.previous_tenant_hmac_key || bundle?.previous_hmac_secret || '',
+      beacon_id: registration.classroom_beacon_id || '',
       beacon_code: registration.beacon_code || '',
       signing_secret: registration.signing_secret || '',
       epoch_sec: registration.epoch_sec || Math.floor(Date.now() / 1000),

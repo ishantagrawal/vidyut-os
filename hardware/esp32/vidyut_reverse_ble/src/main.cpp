@@ -403,6 +403,7 @@ bool signingKey(uint8_t key[32]);
 bool validRoomActivation(const JsonDocument &activation, time_t &startedEpoch,
                          time_t &expiresEpoch, String &errorOut) {
   const String sessionId = activation["session_id"] | "";
+  const String reqBeaconId = activation["beacon_id"] | "";
   const String roomCode = activation["room_code"] | "";
   const String sessionNonce = activation["session_nonce"] | "";
   const String bleNonce = activation["ble_nonce"] | "";
@@ -412,10 +413,19 @@ bool validRoomActivation(const JsonDocument &activation, time_t &startedEpoch,
   uint8_t nonceBytes[4];
   if (sessionId.isEmpty() || roomCode.isEmpty() || sessionNonce.length() < 16
       || !decodeHex(bleNonce, nonceBytes, sizeof(nonceBytes))
-      || startedAt.isEmpty() || expiresAt.isEmpty() || roomSignature.length() != 64
-      || !parseIsoEpoch(startedAt, startedEpoch) || !parseIsoEpoch(expiresAt, expiresEpoch)
+      || startedAt.isEmpty() || expiresAt.isEmpty() || roomSignature.length() != 64) {
+    errorOut = "ERR:BAD_FIELDS: The room activation fields are missing or malformed.";
+    return false;
+  }
+  if (!parseIsoEpoch(startedAt, startedEpoch) || !parseIsoEpoch(expiresAt, expiresEpoch)
       || expiresEpoch <= startedEpoch || expiresEpoch - startedEpoch > 86400) {
-    errorOut = "ERR:BAD_FIELDS: The room activation fields or timestamps are missing or malformed.";
+    errorOut = "ERR:CLOCK: The started_at or expires_at timestamp window is invalid.";
+    return false;
+  }
+  if (!config.beaconId.isEmpty() && !reqBeaconId.isEmpty()
+      && !reqBeaconId.equalsIgnoreCase(config.beaconId)
+      && !roomCode.equalsIgnoreCase(config.beaconId)) {
+    errorOut = "ERR:BEACON_MISMATCH: Activation beacon_id does not match this board's provisioned beacon.";
     return false;
   }
 
@@ -432,7 +442,7 @@ bool validRoomActivation(const JsonDocument &activation, time_t &startedEpoch,
   uint8_t key[32], expected[32], supplied[32];
   if (!signingKey(key)) {
     memset(key, 0, sizeof(key));
-    errorOut = "ERR:NOT_PROVISIONED: ESP32 device secret is not provisioned or invalid.";
+    errorOut = "ERR:NO_SECRET: ESP32 device secret is not provisioned or invalid.";
     return false;
   }
   if (!decodeHex(roomSignature, supplied, sizeof(supplied))
@@ -517,16 +527,17 @@ bool saveConfig(const DeviceConfig &provisioned) {
   Preferences preferences;
   if (!preferences.begin("vidyut", false)) return false;
   const bool cleared = preferences.clear();
-  const bool saved = cleared && preferences.putString("node_id", provisioned.nodeId) > 0
-      && preferences.putString("beacon_id", provisioned.beaconId) > 0
-      && preferences.putString("signing_secret", provisioned.signingSecret) > 0
-      && preferences.putString("tenant_domain", provisioned.tenantDomain) > 0
-      && preferences.putString("wifi_ssid", provisioned.wifiSsid) > 0
+  const bool saved = cleared
+      && preferences.putString("node_id", provisioned.nodeId) == provisioned.nodeId.length()
+      && preferences.putString("beacon_id", provisioned.beaconId) == provisioned.beaconId.length()
+      && preferences.putString("signing_secret", provisioned.signingSecret) == provisioned.signingSecret.length()
+      && preferences.putString("tenant_domain", provisioned.tenantDomain) == provisioned.tenantDomain.length()
+      && preferences.putString("wifi_ssid", provisioned.wifiSsid) == provisioned.wifiSsid.length()
       && (provisioned.wifiPassword.isEmpty()
-          || preferences.putString("wifi_password", provisioned.wifiPassword) > 0)
-      && preferences.putString("api_base_url", provisioned.apiBaseUrl) > 0
+          || preferences.putString("wifi_password", provisioned.wifiPassword) == provisioned.wifiPassword.length())
+      && preferences.putString("api_base_url", provisioned.apiBaseUrl) == provisioned.apiBaseUrl.length()
       && (provisioned.rootCaPem.isEmpty()
-          || preferences.putString("root_ca_pem", provisioned.rootCaPem) > 0);
+          || preferences.putString("root_ca_pem", provisioned.rootCaPem) == provisioned.rootCaPem.length());
   const bool markedConfigured = saved && preferences.putBool("configured", true);
   preferences.end();
   return markedConfigured;
@@ -535,11 +546,16 @@ bool saveConfig(const DeviceConfig &provisioned) {
 void sendSerialStatus(const char *status, const String &beaconId = "",
                       const char *error = nullptr) {
   JsonDocument response;
+  response["ok"] = strcmp(status, "OK") == 0;
   response["status"] = status;
   if (!beaconId.isEmpty()) response["beacon_id"] = beaconId;
+  if (!config.nodeId.isEmpty()) response["room_id"] = config.nodeId;
+  response["mode"] = "classroom";
+  response["mac_address"] = WiFi.macAddress();
   if (error) response["error"] = error;
   serializeJson(response, Serial);
   Serial.println();
+  Serial.flush();
 }
 
 bool processProvisioningPayload(const String &payload) {
@@ -551,6 +567,43 @@ bool processProvisioningPayload(const String &payload) {
     if (document.overflowed()) error += " (JSON document overflowed).";
     sendSerialStatus("ERROR", "", error.c_str());
     return false;
+  }
+
+  String op = String(document["cmd"] | "");
+  op.trim();
+  op.toUpperCase();
+  if (op == "GET_INFO") {
+    sendSerialStatus("OK", config.beaconId);
+    return true;
+  }
+  if (op == "CONFIGURE" || op == "SET_CONFIG") {
+    DeviceConfig provisioned = config;
+    const String roomIdVal = String(document["room_id"] | "");
+    const String beaconIdVal = String(document["beacon_id"] | "");
+    const String beaconCodeVal = String(document["beacon_code"] | "");
+    const String signingSecVal = String(document["signing_secret"] | "");
+    if (!roomIdVal.isEmpty()) provisioned.nodeId = roomIdVal;
+    if (!beaconIdVal.isEmpty()) provisioned.beaconId = beaconIdVal;
+    else if (!beaconCodeVal.isEmpty() && provisioned.beaconId.isEmpty()) provisioned.beaconId = beaconCodeVal;
+    else if (provisioned.beaconId.isEmpty()) provisioned.beaconId = provisioned.nodeId;
+    if (!signingSecVal.isEmpty()) provisioned.signingSecret = signingSecVal;
+    uint8_t key[32];
+    if (provisioned.nodeId.isEmpty() || provisioned.beaconId.length() < 4
+        || !decodeHex(provisioned.signingSecret, key, sizeof(key))) {
+      memset(key, 0, sizeof(key));
+      sendSerialStatus("ERROR", "", "Missing or invalid room_id, beacon_id, or 64-hex signing_secret.");
+      return false;
+    }
+    memset(key, 0, sizeof(key));
+    if (!saveConfig(provisioned)) {
+      sendSerialStatus("ERROR", "", "Could not save USB configuration to NVS.");
+      return false;
+    }
+    config = provisioned;
+    sendSerialStatus("OK", provisioned.beaconId);
+    delay(400);
+    ESP.restart();
+    return true;
   }
 
   DeviceConfig provisioned;
@@ -928,7 +981,7 @@ void activateReverseSession(const JsonDocument &command) {
   }
   const time_t deviceEpoch = time(nullptr);
   if (deviceEpoch >= 1700000000 && (deviceEpoch >= expiresEpoch || startedEpoch > deviceEpoch + 300)) {
-    sendReverseControl("ERROR", "ERR:EXPIRED: The signed attendance session has expired or is not yet active.");
+    sendReverseControl("ERROR", "ERR:CLOCK: The signed attendance session has expired or board clock is out of range.");
     return;
   }
   stopScanner();
@@ -1047,7 +1100,7 @@ void acknowledgeReverseBatch(const JsonDocument &command) {
 void processReverseControlMessage(const String &message) {
   JsonDocument command;
   if (deserializeJson(command, message)) {
-    sendReverseControl("ERROR", "ERR:BAD_JSON: Invalid control JSON.");
+    sendReverseControl("ERROR", "ERR:JSON_PARSE: Invalid control JSON.");
     return;
   }
   const String action = command["cmd"] | "";
