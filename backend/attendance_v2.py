@@ -739,6 +739,10 @@ def _validate_scope(scope):
 def _exec_v2_non_critical_callable(conn, backend, fn, description=""):
     db_exec = backend["db_exec"]
     label = description or "attendance-v2 ddl"
+    set_stage = backend.get("_set_db_init_stage")
+    record_error = backend.get("_record_db_init_error")
+    if set_stage:
+        set_stage(label)
     if backend["USE_POSTGRES"]:
         try:
             db_exec(conn, "SAVEPOINT vidyut_v2_non_critical_ddl")
@@ -746,14 +750,18 @@ def _exec_v2_non_critical_callable(conn, backend, fn, description=""):
             db_exec(conn, "RELEASE SAVEPOINT vidyut_v2_non_critical_ddl")
             return True, result
         except Exception as exc:
-            logger.warning("Non-critical attendance-v2 DDL skipped (%s): %s", label, exc)
+            if record_error:
+                record_error(label, exc)
+            sanitize_error = backend.get("_sanitize_db_init_error")
+            error_message = sanitize_error(exc) if sanitize_error else f"{type(exc).__name__}: {exc}"
+            logger.warning("Non-critical attendance-v2 DDL skipped (%s): %s", label, error_message)
             try:
                 db_exec(conn, "ROLLBACK TO SAVEPOINT vidyut_v2_non_critical_ddl")
                 db_exec(conn, "RELEASE SAVEPOINT vidyut_v2_non_critical_ddl")
             except Exception:
                 try:
                     conn.rollback()
-                    db_exec(conn, "SET lock_timeout = '3s'")
+                    db_exec(conn, "SET lock_timeout = '10s'")
                     db_exec(conn, "SET statement_timeout = '10s'")
                     db_exec(
                         conn,
@@ -766,7 +774,11 @@ def _exec_v2_non_critical_callable(conn, backend, fn, description=""):
     try:
         return True, fn()
     except Exception as exc:
-        logger.warning("Non-critical attendance-v2 DDL skipped (%s): %s", label, exc)
+        if record_error:
+            record_error(label, exc)
+        sanitize_error = backend.get("_sanitize_db_init_error")
+        error_message = sanitize_error(exc) if sanitize_error else f"{type(exc).__name__}: {exc}"
+        logger.warning("Non-critical attendance-v2 DDL skipped (%s): %s", label, error_message)
         return False, None
 
 
@@ -883,9 +895,8 @@ def _v2_pg_schema_snapshot(conn, backend):
 def _sync_v2_rls(conn, backend):
     db_exec = backend["db_exec"]
     use_postgres = bool(backend["USE_POSTGRES"])
-    if use_postgres:
-        db_exec(conn, "SET lock_timeout = '3s'")
-        db_exec(conn, "SET statement_timeout = '10s'")
+    if backend.get("_set_db_init_stage"):
+        backend["_set_db_init_stage"]("attendance_v2_schema_snapshot")
     pg_snapshot = _v2_pg_schema_snapshot(conn, backend) if use_postgres else {}
     pg_tables = pg_snapshot.get("tables", set())
     pg_columns = pg_snapshot.get("columns", {})
@@ -915,8 +926,8 @@ def _sync_v2_rls(conn, backend):
 
     for table_name, statement in TABLES.items():
         if not has_pg_snapshot or table_name not in pg_tables:
-            db_exec(conn, statement)
-            if has_pg_snapshot:
+            created = _exec_v2_non_critical(conn, backend, statement, f"{table_name}.create_table")
+            if created and has_pg_snapshot:
                 ddl_changed = True
         if table_name == "attendance_v2_beacons":
             ensure_col(table_name, "beacon_code", "TEXT NOT NULL DEFAULT ''")

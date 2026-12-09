@@ -146,14 +146,79 @@ class StartupResilienceTests(unittest.TestCase):
         ):
             main.init_db()
 
-        self.assertIn("SET lock_timeout = '3s'", executed)
+        self.assertIn("SET lock_timeout = '10s'", executed)
         self.assertIn("SET statement_timeout = '10s'", executed)
-        lock_idx = executed.index("SET lock_timeout = '3s'")
+        lock_idx = executed.index("SET lock_timeout = '10s'")
         stmt_idx = executed.index("SET statement_timeout = '10s'")
         create_users_idx = next(i for i, q in enumerate(executed) if q.startswith("CREATE TABLE IF NOT EXISTS users"))
         self.assertLess(lock_idx, create_users_idx)
         self.assertLess(stmt_idx, create_users_idx)
         self.assertTrue(any("Non-critical startup DDL skipped" in msg for msg in captured_logs.output))
+
+    def test_init_db_records_sanitized_non_critical_failure_and_completes(self):
+        executed = []
+
+        class FakeCursor:
+            description = []
+
+            def execute(self, query, params=()):
+                sql = " ".join(query.strip().split())
+                executed.append(sql)
+                if "SELECT broken startup ddl" in sql:
+                    raise RuntimeError(
+                        "connection failed for postgresql://alice:secret@db.example.com:5432/app"
+                    )
+
+            def fetchone(self):
+                return None
+
+            def fetchall(self):
+                return []
+
+            def close(self):
+                pass
+
+        class FakeConn:
+            def cursor(self):
+                return FakeCursor()
+
+            def commit(self):
+                executed.append("COMMIT")
+
+            def rollback(self):
+                executed.append("ROLLBACK")
+
+            def close(self):
+                executed.append("CLOSE")
+
+        def run_one_failing_non_critical_step(conn):
+            self.assertFalse(
+                main._exec_non_critical_ddl(
+                    conn,
+                    "SELECT broken startup ddl",
+                    "test.non_critical_ddl",
+                )
+            )
+
+        with (
+            patch.object(main, "USE_POSTGRES", True),
+            patch.object(main, "get_conn", return_value=FakeConn()),
+            patch.object(main, "_run_init_db", side_effect=run_one_failing_non_critical_step),
+            patch.object(main._attendance_v2_module, "_sync_v2_rls"),
+            patch.object(main, "_DB_INITIALIZED", False),
+        ):
+            previous_attempts = main.DB_INIT_ATTEMPTS
+            with self.assertLogs(main.logger, level="WARNING"):
+                main.init_db()
+
+        self.assertTrue(main._DB_INITIALIZED)
+        self.assertEqual(main.DB_INIT_STAGE, "complete")
+        self.assertEqual(main.DB_INIT_ATTEMPTS, previous_attempts + 1)
+        self.assertIn("test.non_critical_ddl", main.DB_INIT_ERROR)
+        self.assertIn("RuntimeError", main.DB_INIT_ERROR)
+        self.assertNotIn("secret", main.DB_INIT_ERROR)
+        self.assertNotIn("db.example.com", main.DB_INIT_ERROR)
+        self.assertIn("ROLLBACK TO SAVEPOINT vidyut_non_critical_ddl", executed)
 
     def test_health_endpoint_responds_immediately_while_background_db_init_is_slow(self):
         gate = threading.Event()
@@ -208,6 +273,9 @@ class StartupResilienceTests(unittest.TestCase):
         self.assertEqual(start_msg["status"], 200)
         payload = json.loads(body_msg["body"].decode("utf-8"))
         self.assertEqual(payload["status"], "ok")
+        self.assertIn("db_init_stage", payload)
+        self.assertIn("db_init_error", payload)
+        self.assertIn("db_init_attempts", payload)
 
     def test_init_db_restores_tenant_context_and_skips_redundant_postgres_ddl(self):
         executed = []

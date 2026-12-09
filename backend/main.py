@@ -80,7 +80,69 @@ if psycopg2 is not None:
     DB_INTEGRITY_ERRORS += (psycopg2.IntegrityError,)
 
 _DB_INIT_LOCK = threading.Lock()
+_DB_INIT_STATE_LOCK = threading.Lock()
 _DB_INITIALIZED = False
+_DB_INIT_RUNNING = False
+_DB_INIT_LAST_TRIGGER = 0.0
+DB_INIT_STAGE = "not_started"
+DB_INIT_ERROR = None
+DB_INIT_ATTEMPTS = 0
+
+
+def _sanitize_db_init_error(exc: Exception) -> str:
+    message = str(exc)
+    message = re.sub(r"\b[a-z][a-z0-9+.-]*://[^\s'\"<>]+", "[redacted-uri]", message, flags=re.IGNORECASE)
+    message = re.sub(
+        r"(?i)\b(password|passwd|passfile|user|username|token|secret|credential)\s*(=|:)\s*"
+        r"('[^']*'|\"[^\"]*\"|[^\s,;]+)",
+        r"\1\2[redacted]",
+        message,
+    )
+    message = " ".join(message.split())[:240]
+    return f"{type(exc).__name__}: {message}"[:300]
+
+
+def _set_db_init_stage(stage: str) -> None:
+    global DB_INIT_STAGE
+    with _DB_INIT_STATE_LOCK:
+        DB_INIT_STAGE = stage
+
+
+def _record_db_init_error(stage: str, exc: Exception, *, critical: bool = False) -> None:
+    global DB_INIT_STAGE, DB_INIT_ERROR
+    sanitized_error = f"{stage}: {_sanitize_db_init_error(exc)}"
+    with _DB_INIT_STATE_LOCK:
+        if DB_INIT_ERROR is None or critical:
+            DB_INIT_ERROR = sanitized_error[:360]
+        if critical:
+            DB_INIT_STAGE = f"failed:{stage}"
+
+
+def _run_scheduled_db_init() -> None:
+    global _DB_INIT_RUNNING
+    try:
+        ensure_db_initialized()
+    except Exception as exc:
+        logger.warning("Scheduled database initialization failed: %s", _sanitize_db_init_error(exc))
+    finally:
+        with _DB_INIT_STATE_LOCK:
+            _DB_INIT_RUNNING = False
+
+
+def _maybe_schedule_db_init() -> None:
+    global _DB_INIT_RUNNING, _DB_INIT_LAST_TRIGGER
+    now = time.monotonic()
+    with _DB_INIT_STATE_LOCK:
+        if _DB_INITIALIZED or _DB_INIT_RUNNING or now - _DB_INIT_LAST_TRIGGER < 15:
+            return
+        _DB_INIT_LAST_TRIGGER = now
+        _DB_INIT_RUNNING = True
+    try:
+        threading.Thread(target=_run_scheduled_db_init, name="db-init-retry", daemon=True).start()
+    except Exception:
+        with _DB_INIT_STATE_LOCK:
+            _DB_INIT_RUNNING = False
+        raise
 
 
 async def _background_startup_init():
@@ -95,7 +157,7 @@ async def _background_startup_init():
                 "Background startup database initialization attempt %s deferred (%s): %s",
                 attempt + 1,
                 type(exc).__name__,
-                exc,
+                _sanitize_db_init_error(exc),
             )
             if attempt < len(retry_delays):
                 await asyncio.sleep(retry_delays[attempt])
@@ -1238,7 +1300,7 @@ def _ensure_postgres_composite_primary_key(conn, table_name: str, preferred_key_
 def _apply_postgres_ddl_timeouts(conn) -> None:
     if not USE_POSTGRES:
         return
-    db_exec(conn, "SET lock_timeout = '3s'")
+    db_exec(conn, "SET lock_timeout = '10s'")
     db_exec(conn, "SET statement_timeout = '10s'")
 
 
@@ -1260,6 +1322,8 @@ def _reset_postgres_ddl_timeouts(conn) -> None:
 
 
 def _exec_non_critical_callable(conn, fn, description: str) -> bool:
+    label = description or "startup step"
+    _set_db_init_stage(label)
     if USE_POSTGRES:
         try:
             db_exec(conn, "SAVEPOINT vidyut_non_critical_ddl")
@@ -1267,7 +1331,8 @@ def _exec_non_critical_callable(conn, fn, description: str) -> bool:
             db_exec(conn, "RELEASE SAVEPOINT vidyut_non_critical_ddl")
             return True
         except Exception as exc:
-            logger.warning("Non-critical startup DDL skipped (%s): %s", description, exc)
+            _record_db_init_error(label, exc)
+            logger.warning("Non-critical startup DDL skipped (%s): %s", label, _sanitize_db_init_error(exc))
             try:
                 db_exec(conn, "ROLLBACK TO SAVEPOINT vidyut_non_critical_ddl")
                 db_exec(conn, "RELEASE SAVEPOINT vidyut_non_critical_ddl")
@@ -1283,13 +1348,21 @@ def _exec_non_critical_callable(conn, fn, description: str) -> bool:
         fn()
         return True
     except Exception as exc:
-        logger.warning("Non-critical startup DDL skipped (%s): %s", description, exc)
+        _record_db_init_error(label, exc)
+        logger.warning("Non-critical startup DDL skipped (%s): %s", label, _sanitize_db_init_error(exc))
         return False
 
 
 def _exec_non_critical_ddl(conn, query: str, description: str = "") -> bool:
     label = description or query.strip().splitlines()[0][:80]
     return _exec_non_critical_callable(conn, lambda: db_exec(conn, query), label)
+
+
+def _exec_init_step(conn, fn, description: str) -> bool:
+    if USE_POSTGRES:
+        return _exec_non_critical_callable(conn, fn, description)
+    fn()
+    return True
 
 
 def _pg_schema_snapshot(conn) -> dict:
@@ -1442,10 +1515,18 @@ def ensure_db_initialized() -> bool:
 
 
 def init_db():
-    global _DB_INITIALIZED
-    conn = get_conn()
+    global _DB_INITIALIZED, _DB_INIT_RUNNING, DB_INIT_ATTEMPTS, DB_INIT_ERROR, DB_INIT_STAGE
+    with _DB_INIT_STATE_LOCK:
+        DB_INIT_ATTEMPTS += 1
+        DB_INIT_ERROR = None
+        DB_INIT_STAGE = "connecting"
+        _DB_INIT_RUNNING = True
+    conn = None
     try:
+        conn = get_conn()
+        _set_db_init_stage("connection_ready")
         if USE_POSTGRES:
+            _set_db_init_stage("postgres_session_setup")
             _apply_postgres_ddl_timeouts(conn)
             conn.commit()
             _apply_postgres_ddl_timeouts(conn)
@@ -1455,21 +1536,31 @@ def init_db():
                 "SELECT pg_advisory_xact_lock(84729103)",
                 "init_db_advisory_lock",
             )
+        _set_db_init_stage("schema_migrations")
         _run_init_db(conn)
         v2_module = globals().get("_attendance_v2_module")
         if v2_module is not None:
+            _set_db_init_stage("attendance_v2_migrations")
             v2_module._sync_v2_rls(conn, globals())
+        _set_db_init_stage("commit")
         conn.commit()
-        _DB_INITIALIZED = True
-    except Exception:
+        with _DB_INIT_STATE_LOCK:
+            _DB_INITIALIZED = True
+            DB_INIT_STAGE = "complete"
+    except Exception as exc:
+        _record_db_init_error(DB_INIT_STAGE, exc, critical=True)
         try:
-            conn.rollback()
+            if conn is not None:
+                conn.rollback()
         except Exception:
             pass
         raise
     finally:
-        _reset_postgres_ddl_timeouts(conn)
-        conn.close()
+        if conn is not None:
+            _reset_postgres_ddl_timeouts(conn)
+            conn.close()
+        with _DB_INIT_STATE_LOCK:
+            _DB_INIT_RUNNING = False
 
 
 def _table_columns(conn, pg_columns: Dict[str, Dict[str, str]], has_pg_snapshot: bool, table_name: str) -> set:
@@ -1984,7 +2075,8 @@ def _run_init_db(conn):
     )
     for table_name, ddl in core_tables:
         if not has_pg_snapshot or table_name not in pg_tables:
-            db_exec(conn, ddl)
+            if not _exec_init_step(conn, lambda statement=ddl: db_exec(conn, statement), f"create_table:{table_name}"):
+                continue
             if has_pg_snapshot:
                 ddl_changed = True
     _run_index_ddl(conn, pg_indexes, has_pg_snapshot, "CREATE INDEX IF NOT EXISTS idx_classroom_sessions_college_started ON classroom_sessions (college_id, started_at)")
@@ -2231,25 +2323,29 @@ def _run_init_db(conn):
             )
 
     default_modules = dict(TENANT_MODULE_DEFAULTS)
-    db_exec(
+    _exec_init_step(
         conn,
-        """
-        INSERT INTO tenants
-            (college_id, college_name, primary_domain, allowed_email_domain, timezone, logo_url, modules_json, enabled, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT (college_id) DO NOTHING
-        """,
-        (
-            "SVNIT",
-            "Sardar Vallabhbhai National Institute of Technology",
-            os.getenv("SVNIT_PRIMARY_DOMAIN", "svnitcampus.in").strip().lower(),
-            "svnit.ac.in",
-            "Asia/Kolkata",
-            "",
-            json.dumps(default_modules),
-            1,
-            datetime.now().isoformat(timespec="seconds"),
+        lambda: db_exec(
+            conn,
+            """
+            INSERT INTO tenants
+                (college_id, college_name, primary_domain, allowed_email_domain, timezone, logo_url, modules_json, enabled, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (college_id) DO NOTHING
+            """,
+            (
+                "SVNIT",
+                "Sardar Vallabhbhai National Institute of Technology",
+                os.getenv("SVNIT_PRIMARY_DOMAIN", "svnitcampus.in").strip().lower(),
+                "svnit.ac.in",
+                "Asia/Kolkata",
+                "",
+                json.dumps(default_modules),
+                1,
+                datetime.now().isoformat(timespec="seconds"),
+            ),
         ),
+        "seed_tenant",
     )
 
     user_columns = _table_columns(conn, pg_columns, has_pg_snapshot, "users")
@@ -2389,12 +2485,16 @@ def _run_init_db(conn):
     complaint_columns = _table_columns(conn, pg_columns, has_pg_snapshot, "complaints")
     if "wing" not in complaint_columns:
         _exec_non_critical_ddl(conn, "ALTER TABLE complaints ADD COLUMN wing TEXT", "complaints.wing")
-    db_exec(
+    _exec_init_step(
         conn,
-        "UPDATE users SET password = '' "
-        "WHERE password IS NOT NULL AND password != '' "
-        "AND password NOT LIKE ?",
-        (f"{PASSWORD_HASH_PREFIX}%",),
+        lambda: db_exec(
+            conn,
+            "UPDATE users SET password = '' "
+            "WHERE password IS NOT NULL AND password != '' "
+            "AND password NOT LIKE ?",
+            (f"{PASSWORD_HASH_PREFIX}%",),
+        ),
+        "users.password_hash_cleanup",
     )
 
     # High-Speed B-Tree & Expression Indexes (accelerates UPPER/LOWER filters)
@@ -2458,7 +2558,7 @@ def _run_init_db(conn):
         ("CARPENTRY", DEFAULT_ADMIN_PASS, "Carpentry & Furniture (Central)", "Staff", "Central Department Portal", "SVNIT", "All", "-", "Estate Maintenance Wing", "0261-2201575", "carpentry@svnit.ac.in", "CARPENTRY", "", "")
     ]
     for u in default_users:
-        upsert_user(conn, u)
+        _exec_init_step(conn, lambda user=u: upsert_user(conn, user), f"seed_user:{u[0]}")
     for user_id, role, environment_key in (
         ("FOUNDER", "Founder", "FOUNDER_INITIAL_PASSWORD"),
         ("DEAN", "Dean", "DEAN_INITIAL_PASSWORD"),
@@ -2473,12 +2573,16 @@ def _run_init_db(conn):
             if not PASSWORD_MIN_LENGTH <= len(initial_password) <= 128:
                 raise RuntimeError(f"{environment_key} must contain 12 to 128 characters.")
             if account and not account["password"]:
-                db_exec(
+                _exec_init_step(
                     conn,
-                    "UPDATE users SET password = ? "
-                    "WHERE college_id = ? AND UPPER(user_id) = ? AND role = ? "
-                    "AND (password IS NULL OR password = '')",
-                    (hash_password(initial_password), "SVNIT", user_id, role),
+                    lambda: db_exec(
+                        conn,
+                        "UPDATE users SET password = ? "
+                        "WHERE college_id = ? AND UPPER(user_id) = ? AND role = ? "
+                        "AND (password IS NULL OR password = '')",
+                        (hash_password(initial_password), "SVNIT", user_id, role),
+                    ),
+                    f"seed_initial_password:{user_id}",
                 )
                 invalidate_user_cache(user_id)
             account = db_exec(
@@ -2503,19 +2607,23 @@ def _run_init_db(conn):
     ).fetchall()
     for row in warden_hostels:
         hostel_name = row["hostel_block"]
-        db_exec(
+        _exec_init_step(
             conn,
-            """
-            INSERT INTO hostels (hostel_id, name, wings_json, enabled)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT (college_id, hostel_id) DO NOTHING
-            """,
-            (
-                re.sub(r"[^A-Z0-9]+", "_", hostel_name.strip().upper()).strip("_"),
-                hostel_name,
-                json.dumps([f"Wing {letter}" for letter in "ABCDEFGH"]),
-                1,
+            lambda name=hostel_name: db_exec(
+                conn,
+                """
+                INSERT INTO hostels (hostel_id, name, wings_json, enabled)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (college_id, hostel_id) DO NOTHING
+                """,
+                (
+                    re.sub(r"[^A-Z0-9]+", "_", name.strip().upper()).strip("_"),
+                    name,
+                    json.dumps([f"Wing {letter}" for letter in "ABCDEFGH"]),
+                    1,
+                ),
             ),
+            f"seed_hostel:{hostel_name}",
         )
     if ACTIVE_COLLEGE_ID.get().casefold() == "svnit":
         for hostel_name in (
@@ -2528,29 +2636,37 @@ def _run_init_db(conn):
             "Raman Bhawan",
             "Sarabhai Bhawan",
         ):
-            db_exec(
+            _exec_init_step(
+                conn,
+                lambda name=hostel_name: db_exec(
+                    conn,
+                    """
+                    INSERT INTO hostels (hostel_id, name, wings_json, enabled)
+                    VALUES (?, ?, ?, 1)
+                    ON CONFLICT (college_id, hostel_id) DO NOTHING
+                    """,
+                    (
+                        re.sub(r"[^A-Z0-9]+", "_", name.strip().upper()).strip("_"),
+                        name,
+                        json.dumps([f"Wing {letter}" for letter in "ABCDEFGH"]),
+                    ),
+                ),
+                f"seed_hostel:{hostel_name}",
+            )
+        _exec_init_step(
+            conn,
+            lambda: db_exec(
                 conn,
                 """
-                INSERT INTO hostels (hostel_id, name, wings_json, enabled)
-                VALUES (?, ?, ?, 1)
-                ON CONFLICT (college_id, hostel_id) DO NOTHING
+                UPDATE users
+                SET hostel_block = 'Gajjar Bhawan', wing = 'Wing D',
+                    authority_title = 'Verified Resident'
+                WHERE college_id = 'SVNIT' AND UPPER(user_id) = 'U26CE011'
+                  AND LOWER(COALESCE(hostel_block, '')) = 'day scholar'
+                  AND UPPER(COALESCE(room, '')) = 'D-315'
                 """,
-                (
-                    re.sub(r"[^A-Z0-9]+", "_", hostel_name.strip().upper()).strip("_"),
-                    hostel_name,
-                    json.dumps([f"Wing {letter}" for letter in "ABCDEFGH"]),
-                ),
-            )
-        db_exec(
-            conn,
-            """
-            UPDATE users
-            SET hostel_block = 'Gajjar Bhawan', wing = 'Wing D',
-                authority_title = 'Verified Resident'
-            WHERE college_id = 'SVNIT' AND UPPER(user_id) = 'U26CE011'
-              AND LOWER(COALESCE(hostel_block, '')) = 'day scholar'
-              AND UPPER(COALESCE(room, '')) = 'D-315'
-            """,
+            ),
+            "seed_svnit_resident",
         )
 
     official_svnit_clubs = [
@@ -2572,10 +2688,20 @@ def _run_init_db(conn):
     ]
 
     for cid, cname, cmission, cadvisor, chead, cextra in official_svnit_clubs:
-        upsert_club(conn, (cid, cname, cmission, cadvisor, chead, cextra, "", "", json.dumps([]), json.dumps([])))
-        upsert_user(
+        _exec_init_step(
             conn,
-            (cid, DEFAULT_ADMIN_PASS, cname, "ClubOrganizer", f"Official Club Portal ({cid})", "SVNIT", "All", "-", "SAC Office", "0261-2201500", f"{cid.lower()}@svnit.ac.in", "Student Activity Centre (SAC)", "", "")
+            lambda values=(cid, cname, cmission, cadvisor, chead, cextra): upsert_club(
+                conn, (*values, "", "", json.dumps([]), json.dumps([]))
+            ),
+            f"seed_club:{cid}",
+        )
+        _exec_init_step(
+            conn,
+            lambda club_id=cid, club_name=cname: upsert_user(
+                conn,
+                (club_id, DEFAULT_ADMIN_PASS, club_name, "ClubOrganizer", f"Official Club Portal ({club_id})", "SVNIT", "All", "-", "SAC Office", "0261-2201500", f"{club_id.lower()}@svnit.ac.in", "Student Activity Centre (SAC)", "", "")
+            ),
+            f"seed_club_user:{cid}",
         )
 
     default_depts = [
@@ -2586,10 +2712,14 @@ def _run_init_db(conn):
     ]
     for d in default_depts:
         if USE_POSTGRES:
-            db_exec(
+            _exec_init_step(
                 conn,
-                "INSERT INTO departments (id, title, type, hostel_block, icon) VALUES (?,?,?,?,?) ON CONFLICT (college_id, id) DO NOTHING",
-                d,
+                lambda department=d: db_exec(
+                    conn,
+                    "INSERT INTO departments (id, title, type, hostel_block, icon) VALUES (?,?,?,?,?) ON CONFLICT (college_id, id) DO NOTHING",
+                    department,
+                ),
+                f"seed_department:{d[0]}",
             )
         else:
             db_exec(
@@ -3385,6 +3515,8 @@ async def require_authentication(request: Request, call_next):
         request.state.tenant = tenant
         if account is not None:
             request.state.user = account
+        if request.url.path.startswith("/api/attendance-v2/"):
+            _maybe_schedule_db_init()
         return await call_next(request)
     except HTTPException as exc:
         return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
@@ -3403,6 +3535,11 @@ def root():
 
 @app.get("/api/health")
 def health_check():
+    _maybe_schedule_db_init()
+    with _DB_INIT_STATE_LOCK:
+        db_init_stage = DB_INIT_STAGE
+        db_init_error = DB_INIT_ERROR
+        db_init_attempts = DB_INIT_ATTEMPTS
     return {
         "ok": True,
         "ts": int(time.time()),
@@ -3410,6 +3547,9 @@ def health_check():
         "app": "svnitcampus",
         "database_mode": "Cloud PostgreSQL (Pooled)" if USE_POSTGRES else "Local SQLite (WAL)",
         "db_initialized": _DB_INITIALIZED,
+        "db_init_stage": db_init_stage,
+        "db_init_error": db_init_error,
+        "db_init_attempts": db_init_attempts,
     }
 
 
