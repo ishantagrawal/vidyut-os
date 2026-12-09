@@ -716,7 +716,9 @@ def db_exec(conn, query: str, params: tuple = ()):
     cur = conn.cursor()
     if USE_POSTGRES:
         query = query.replace("?", "%s")
-    cur.execute(query, params)
+        cur.execute(query, params or None)
+    else:
+        cur.execute(query, params)
     return cur
 
 
@@ -1207,11 +1209,20 @@ def upsert_club(conn, c: tuple):
             )
 
 
-def _row_field(row, key: str, index: int = 0):
+def _row_field(row, key: str, index: int = 0, default=None):
+    if row is None:
+        return default
+    if isinstance(row, dict) or hasattr(row, "get"):
+        if key in row:
+            return row[key]
+        return default
     try:
         return row[key]
     except (KeyError, IndexError, TypeError):
-        return row[index]
+        pass
+    if isinstance(row, (tuple, list)):
+        return row[index] if -len(row) <= index < len(row) else default
+    return default
 
 
 def _ensure_postgres_composite_primary_key(conn, table_name: str, preferred_key_column: str) -> None:
@@ -1365,129 +1376,153 @@ def _exec_init_step(conn, fn, description: str) -> bool:
     return True
 
 
-def _pg_schema_snapshot(conn) -> dict:
+def _pg_schema_snapshot(conn) -> Optional[dict]:
     if not USE_POSTGRES:
         return {}
-    tables = {
-        str(_row_field(row, "table_name", 0) or "").strip()
-        for row in db_exec(
-            conn,
-            "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()",
-        ).fetchall()
-    }
-    if not tables:
-        return {
-            "tables": set(),
-            "columns": {},
-            "primary_keys": {},
-            "indexes": set(),
-            "rls": {},
-            "triggers": set(),
-            "policies": set(),
-            "has_set_college_fn": False,
+    try:
+        db_exec(conn, "SAVEPOINT vidyut_pg_schema_snapshot")
+        tables = {
+            table_name
+            for row in db_exec(
+                conn,
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()",
+            ).fetchall()
+            if (table_name := str(_row_field(row, "table_name", 0) or "").strip())
         }
-    columns: Dict[str, Dict[str, str]] = {}
-    for row in db_exec(
-        conn,
-        "SELECT table_name, column_name, is_nullable "
-        "FROM information_schema.columns WHERE table_schema = current_schema()",
-    ).fetchall():
-        table_name = str(_row_field(row, "table_name", 0) or "").strip()
-        column_name = str(_row_field(row, "column_name", 1) or "").strip()
-        is_nullable = str(_row_field(row, "is_nullable", 2) or "").strip()
-        if table_name and column_name:
-            columns.setdefault(table_name, {})[column_name] = is_nullable
-    primary_keys: Dict[str, List[str]] = {}
-    for row in db_exec(
-        conn,
-        """
-        SELECT tc.table_name, kcu.column_name
-        FROM information_schema.table_constraints tc
-        JOIN information_schema.key_column_usage kcu
-          ON tc.constraint_schema = kcu.constraint_schema
-         AND tc.constraint_name = kcu.constraint_name
-         AND tc.table_schema = kcu.table_schema
-         AND tc.table_name = kcu.table_name
-        WHERE tc.table_schema = current_schema()
-          AND tc.constraint_type = 'PRIMARY KEY'
-        ORDER BY tc.table_name, kcu.ordinal_position
-        """,
-    ).fetchall():
-        table_name = str(_row_field(row, "table_name", 0) or "").strip()
-        column_name = str(_row_field(row, "column_name", 1) or "").strip()
-        if table_name and column_name:
-            primary_keys.setdefault(table_name, []).append(column_name)
-    indexes = {
-        str(_row_field(row, "indexname", 0) or "").strip()
+        if not tables:
+            db_exec(conn, "RELEASE SAVEPOINT vidyut_pg_schema_snapshot")
+            return {
+                "tables": set(),
+                "columns": {},
+                "primary_keys": {},
+                "indexes": set(),
+                "rls": {},
+                "triggers": set(),
+                "policies": set(),
+                "has_set_college_fn": False,
+            }
+        columns: Dict[str, Dict[str, str]] = {}
         for row in db_exec(
             conn,
-            "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()",
-        ).fetchall()
-    }
-    rls: Dict[str, tuple[bool, bool]] = {}
-    for row in db_exec(
-        conn,
-        """
-        SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
-        FROM pg_class c
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p')
-        """,
-    ).fetchall():
-        table_name = str(_row_field(row, "relname", 0) or "").strip()
-        if table_name:
-            rls[table_name] = (
-                bool(_row_field(row, "relrowsecurity", 1)),
-                bool(_row_field(row, "relforcerowsecurity", 2)),
-            )
-    triggers = {
-        (
-            str(_row_field(row, "table_name", 0) or "").strip(),
-            str(_row_field(row, "trigger_name", 1) or "").strip(),
-        )
+            "SELECT table_name, column_name, is_nullable "
+            "FROM information_schema.columns WHERE table_schema = current_schema()",
+        ).fetchall():
+            table_name = str(_row_field(row, "table_name", 0) or "").strip()
+            column_name = str(_row_field(row, "column_name", 1) or "").strip()
+            is_nullable = str(_row_field(row, "is_nullable", 2, "") or "").strip()
+            if table_name and column_name:
+                columns.setdefault(table_name, {})[column_name] = is_nullable
+        primary_keys: Dict[str, List[str]] = {}
         for row in db_exec(
             conn,
             """
-            SELECT c.relname AS table_name, t.tgname AS trigger_name
-            FROM pg_trigger t
-            JOIN pg_class c ON c.oid = t.tgrelid
+            SELECT tc.table_name, kcu.column_name
+            FROM information_schema.table_constraints tc
+            JOIN information_schema.key_column_usage kcu
+              ON tc.constraint_schema = kcu.constraint_schema
+             AND tc.constraint_name = kcu.constraint_name
+             AND tc.table_schema = kcu.table_schema
+             AND tc.table_name = kcu.table_name
+            WHERE tc.table_schema = current_schema()
+              AND tc.constraint_type = 'PRIMARY KEY'
+            ORDER BY tc.table_name, kcu.ordinal_position
+            """,
+        ).fetchall():
+            table_name = str(_row_field(row, "table_name", 0) or "").strip()
+            column_name = str(_row_field(row, "column_name", 1) or "").strip()
+            if table_name and column_name:
+                primary_keys.setdefault(table_name, []).append(column_name)
+        indexes = {
+            idx_name
+            for row in db_exec(
+                conn,
+                "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()",
+            ).fetchall()
+            if (idx_name := str(_row_field(row, "indexname", 0) or "").strip())
+        }
+        rls: Dict[str, tuple[bool, bool]] = {}
+        for row in db_exec(
+            conn,
+            """
+            SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+            FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = current_schema() AND NOT t.tgisinternal
+            WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p')
             """,
-        ).fetchall()
-    }
-    policies = {
-        (
-            str(_row_field(row, "tablename", 0) or "").strip(),
-            str(_row_field(row, "policyname", 1) or "").strip(),
+        ).fetchall():
+            table_name = str(_row_field(row, "relname", 0) or "").strip()
+            if table_name:
+                rls[table_name] = (
+                    bool(_row_field(row, "relrowsecurity", 1, False)),
+                    bool(_row_field(row, "relforcerowsecurity", 2, False)),
+                )
+        triggers = {
+            (table_name, trigger_name)
+            for row in db_exec(
+                conn,
+                """
+                SELECT c.relname AS table_name, t.tgname AS trigger_name
+                FROM pg_trigger t
+                JOIN pg_class c ON c.oid = t.tgrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = current_schema() AND NOT t.tgisinternal
+                """,
+            ).fetchall()
+            if (
+                (table_name := str(_row_field(row, "table_name", 0) or "").strip())
+                and (trigger_name := str(_row_field(row, "trigger_name", 1) or "").strip())
+            )
+        }
+        policies = {
+            (table_name, policy_name)
+            for row in db_exec(
+                conn,
+                "SELECT tablename, policyname FROM pg_policies WHERE schemaname = current_schema()",
+            ).fetchall()
+            if (
+                (table_name := str(_row_field(row, "tablename", 0) or "").strip())
+                and (policy_name := str(_row_field(row, "policyname", 1) or "").strip())
+            )
+        }
+        has_set_college_fn = bool(
+            db_exec(
+                conn,
+                """
+                SELECT 1
+                FROM pg_proc p
+                JOIN pg_namespace n ON n.oid = p.pronamespace
+                WHERE n.nspname = current_schema() AND p.proname = 'set_active_college_id'
+                LIMIT 1
+                """,
+            ).fetchone()
         )
-        for row in db_exec(
-            conn,
-            "SELECT tablename, policyname FROM pg_policies WHERE schemaname = current_schema()",
-        ).fetchall()
-    }
-    has_set_college_fn = bool(
-        db_exec(
-            conn,
-            """
-            SELECT 1
-            FROM pg_proc p
-            JOIN pg_namespace n ON n.oid = p.pronamespace
-            WHERE n.nspname = current_schema() AND p.proname = 'set_active_college_id'
-            LIMIT 1
-            """,
-        ).fetchone()
-    )
-    return {
-        "tables": tables,
-        "columns": columns,
-        "primary_keys": primary_keys,
-        "indexes": indexes,
-        "rls": rls,
-        "triggers": triggers,
-        "policies": policies,
-        "has_set_college_fn": has_set_college_fn,
-    }
+        db_exec(conn, "RELEASE SAVEPOINT vidyut_pg_schema_snapshot")
+        return {
+            "tables": tables,
+            "columns": columns,
+            "primary_keys": primary_keys,
+            "indexes": indexes,
+            "rls": rls,
+            "triggers": triggers,
+            "policies": policies,
+            "has_set_college_fn": has_set_college_fn,
+        }
+    except Exception as exc:
+        logger.warning(
+            "PostgreSQL schema snapshot skipped (%s); falling back to DDL.",
+            _sanitize_db_init_error(exc),
+        )
+        try:
+            db_exec(conn, "ROLLBACK TO SAVEPOINT vidyut_pg_schema_snapshot")
+            db_exec(conn, "RELEASE SAVEPOINT vidyut_pg_schema_snapshot")
+        except Exception:
+            try:
+                conn.rollback()
+                _apply_postgres_ddl_timeouts(conn)
+                _apply_postgres_session_context(conn)
+            except Exception:
+                pass
+        return None
 
 
 def _extract_index_ddl_target(sql: str) -> tuple[Optional[str], Optional[str]]:
@@ -1625,7 +1660,7 @@ def _run_index_ddl(conn, pg_indexes: set, has_pg_snapshot: bool, idx_sql: str) -
 
 
 def _run_init_db(conn):
-    pg_snapshot = _pg_schema_snapshot(conn) if USE_POSTGRES else {}
+    pg_snapshot = (_pg_schema_snapshot(conn) or {}) if USE_POSTGRES else {}
     pg_tables = pg_snapshot.get("tables", set())
     pg_columns = pg_snapshot.get("columns", {})
     pg_primary_keys = pg_snapshot.get("primary_keys", {})

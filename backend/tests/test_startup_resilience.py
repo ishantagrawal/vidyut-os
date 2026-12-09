@@ -365,9 +365,9 @@ class StartupResilienceTests(unittest.TestCase):
             started = time.monotonic()
             main.init_db()
             elapsed = time.monotonic() - started
+            self.assertTrue(main._DB_INITIALIZED)
 
         self.assertLess(elapsed, 0.2)
-        self.assertTrue(main._DB_INITIALIZED)
         self.assertEqual(main.DB_INIT_STAGE, "complete")
         self.assertFalse(run_init_db.called)
         self.assertFalse(sync_v2.called)
@@ -574,6 +574,7 @@ class StartupResilienceTests(unittest.TestCase):
             def execute(self, query, params=()):
                 sql = " ".join(query.strip().split())
                 executed.append(sql)
+                is_v2_query = "attendance_v2_%" in sql or (bool(params) and "attendance_v2_%" in params)
                 self.description = []
                 if "set_config('app.college_id'" in sql:
                     active_college_id[0] = params[0] if params else ""
@@ -583,12 +584,12 @@ class StartupResilienceTests(unittest.TestCase):
                         raise RuntimeError("new row violates row-level security policy")
                     self._rows = []
                 elif "FROM information_schema.tables" in sql:
-                    if "attendance_v2_%" in sql:
+                    if is_v2_query:
                         self._rows = [{"table_name": t} for t in sorted(v2_tables)]
                     else:
                         self._rows = [{"table_name": t} for t in sorted(all_tables)]
                 elif "FROM information_schema.columns" in sql:
-                    source = v2_tables if "attendance_v2_%" in sql else all_tables
+                    source = v2_tables if is_v2_query else all_tables
                     self._rows = [
                         {"table_name": t, "column_name": c, "is_nullable": n}
                         for t in sorted(source)
@@ -603,19 +604,19 @@ class StartupResilienceTests(unittest.TestCase):
                 elif "FROM pg_indexes" in sql:
                     self._rows = [{"indexname": idx} for idx in sorted(existing_indexes)]
                 elif "FROM pg_class" in sql:
-                    source = v2_tables if "attendance_v2_%" in sql else all_tables
+                    source = v2_tables if is_v2_query else all_tables
                     self._rows = [
                         {"relname": t, "relrowsecurity": True, "relforcerowsecurity": True}
                         for t in sorted(source)
                     ]
                 elif "FROM pg_trigger" in sql:
-                    source = v2_tables if "attendance_v2_%" in sql else tenant_tables
+                    source = v2_tables if is_v2_query else tenant_tables
                     self._rows = [
                         {"table_name": t, "trigger_name": f"{t}_set_college_id"}
                         for t in sorted(source)
                     ]
                 elif "FROM pg_policies" in sql:
-                    if "attendance_v2_%" in sql:
+                    if is_v2_query:
                         self._rows = [
                             {"tablename": t, "policyname": f"{t}_tenant_isolation"}
                             for t in sorted(v2_tables)
@@ -749,6 +750,7 @@ class StartupResilienceTests(unittest.TestCase):
             def execute(self, query, params=()):
                 sql = " ".join(query.strip().split())
                 executed.append(sql)
+                is_v2_query = "attendance_v2_%" in sql or (bool(params) and "attendance_v2_%" in params)
                 self.description = []
                 if "ADD COLUMN ble_roll_id" in sql or "ADD COLUMN managed_by" in sql or "ADD COLUMN room_secret_enc" in sql:
                     raise RuntimeError("canceling statement due to lock timeout")
@@ -758,10 +760,10 @@ class StartupResilienceTests(unittest.TestCase):
                     active_college_id[0] = params[0] if params else ""
                     self._rows = [{"set_config": active_college_id[0]}]
                 elif "FROM information_schema.tables" in sql:
-                    source = v2_tables if "attendance_v2_%" in sql else all_tables
+                    source = v2_tables if is_v2_query else all_tables
                     self._rows = [{"table_name": t} for t in sorted(source)]
                 elif "FROM information_schema.columns" in sql:
-                    source = v2_tables if "attendance_v2_%" in sql else all_tables
+                    source = v2_tables if is_v2_query else all_tables
                     self._rows = [
                         {"table_name": t, "column_name": c, "is_nullable": n}
                         for t in sorted(source)
@@ -776,23 +778,23 @@ class StartupResilienceTests(unittest.TestCase):
                 elif "FROM pg_indexes" in sql:
                     self._rows = []
                 elif "FROM pg_class" in sql:
-                    source = v2_tables if "attendance_v2_%" in sql else all_tables
+                    source = v2_tables if is_v2_query else all_tables
                     self._rows = [
                         {"relname": t, "relrowsecurity": True, "relforcerowsecurity": True}
                         for t in sorted(source)
                     ]
                 elif "FROM pg_trigger" in sql:
-                    source = v2_tables if "attendance_v2_%" in sql else tenant_tables
+                    source = v2_tables if is_v2_query else tenant_tables
                     self._rows = [
                         {"table_name": t, "trigger_name": f"{t}_set_college_id"}
                         for t in sorted(source)
                     ]
                 elif "FROM pg_policies" in sql:
-                    source = v2_tables if "attendance_v2_%" in sql else tenant_tables
+                    source = v2_tables if is_v2_query else tenant_tables
                     self._rows = [
                         {"tablename": t, "policyname": f"{t}_tenant_isolation"}
                         for t in sorted(source)
-                    ] + ([] if "attendance_v2_%" in sql else [
+                    ] + ([] if is_v2_query else [
                         {"tablename": t, "policyname": f"{t}_backend_only"}
                         for t in sorted(global_tables)
                     ])
@@ -834,6 +836,114 @@ class StartupResilienceTests(unittest.TestCase):
             self.assertTrue(main._DB_INITIALIZED)
 
         self.assertIn("ALTER TABLE attendance_v2_sessions ADD COLUMN session_nonce TEXT NOT NULL DEFAULT ''", executed)
+
+    def test_row_value_helpers_handle_short_tuples_and_missing_keys_and_db_exec_empty_params(self):
+        v2_module = main._attendance_v2_module
+        self.assertEqual(main._row_field(("tbl",), "table_name", 0), "tbl")
+        self.assertIsNone(main._row_field(("tbl",), "column_name", 1))
+        self.assertEqual(main._row_field(("tbl",), "is_nullable", 2, "YES"), "YES")
+        self.assertIsNone(main._row_field({"table_name": "tbl"}, "column_name", 1))
+        self.assertEqual(v2_module._v2_row_value(("tbl",), "table_name", 0), "tbl")
+        self.assertIsNone(v2_module._v2_row_value(("tbl",), "column_name", 1))
+        self.assertFalse(v2_module._v2_row_value(("tbl",), "relrowsecurity", 1, False))
+        self.assertIsNone(v2_module._v2_row_value({"relname": "tbl"}, "relrowsecurity", 1))
+
+        recorded_calls = []
+
+        class InspectCursor:
+            def execute(self, query, params=None):
+                recorded_calls.append((query, params))
+
+        class InspectConn:
+            def cursor(self):
+                return InspectCursor()
+
+        with patch.object(main, "USE_POSTGRES", True):
+            main.db_exec(InspectConn(), "SELECT 1 WHERE x = ?", ())
+            main.db_exec(InspectConn(), "SELECT table_name FROM t WHERE table_name LIKE ?", ("attendance_v2_%",))
+
+        self.assertEqual(recorded_calls[0], ("SELECT 1 WHERE x = %s", None))
+        self.assertEqual(
+            recorded_calls[1],
+            ("SELECT table_name FROM t WHERE table_name LIKE %s", ("attendance_v2_%",)),
+        )
+
+    def test_pg_and_v2_schema_snapshots_rollback_savepoint_and_return_none_on_error(self):
+        executed = []
+        v2_module = main._attendance_v2_module
+
+        class FailingSnapshotCursor:
+            description = []
+
+            def execute(self, query, params=None):
+                sql = " ".join(query.strip().split())
+                executed.append((sql, params))
+                self.description = []
+                if "FROM information_schema.tables" in sql:
+                    raise IndexError("tuple index out of range")
+                if "LIMIT 0" in sql:
+                    self.description = [("college_id",), ("user_id",), ("timezone",), ("wing",)]
+                self._rows = []
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+            def fetchall(self):
+                return list(self._rows)
+
+            def close(self):
+                pass
+
+        class FailingSnapshotConn:
+            def cursor(self):
+                return FailingSnapshotCursor()
+
+            def commit(self):
+                executed.append(("COMMIT", None))
+
+            def rollback(self):
+                executed.append(("ROLLBACK", None))
+
+            def close(self):
+                executed.append(("CLOSE", None))
+
+        backend = {
+            "USE_POSTGRES": True,
+            "db_exec": main.db_exec,
+            "ACTIVE_COLLEGE_ID": main.ACTIVE_COLLEGE_ID,
+            "_set_db_init_stage": main._set_db_init_stage,
+            "_record_db_init_error": main._record_db_init_error,
+            "_sanitize_db_init_error": main._sanitize_db_init_error,
+        }
+        conn = FailingSnapshotConn()
+        with patch.object(main, "USE_POSTGRES", True), self.assertLogs(main.logger, level="WARNING") as main_logs:
+            self.assertIsNone(main._pg_schema_snapshot(conn))
+        with patch.object(main, "USE_POSTGRES", True), self.assertLogs(v2_module.logger, level="WARNING") as v2_logs:
+            self.assertIsNone(v2_module._v2_pg_schema_snapshot(conn, backend))
+
+        sqls = [entry[0] for entry in executed]
+        self.assertIn("ROLLBACK TO SAVEPOINT vidyut_pg_schema_snapshot", sqls)
+        self.assertIn("ROLLBACK TO SAVEPOINT vidyut_v2_schema_snapshot", sqls)
+        self.assertTrue(any("PostgreSQL schema snapshot skipped" in msg for msg in main_logs.output))
+        self.assertTrue(any("Attendance-v2 schema snapshot skipped" in msg for msg in v2_logs.output))
+
+        executed.clear()
+        with (
+            patch.object(main, "USE_POSTGRES", True),
+            patch.object(main, "get_conn", return_value=FailingSnapshotConn()),
+            patch.object(main, "_DB_INITIALIZED", False),
+            patch.object(main, "DB_INIT_ERROR", None),
+            self.assertLogs(main.logger, level="WARNING"),
+        ):
+            main.init_db()
+            self.assertTrue(main._DB_INITIALIZED)
+            self.assertEqual(main.DB_INIT_STAGE, "complete")
+
+        fallback_sqls = [entry[0] for entry in executed]
+        self.assertIn("ROLLBACK TO SAVEPOINT vidyut_pg_schema_snapshot", fallback_sqls)
+        self.assertIn("ROLLBACK TO SAVEPOINT vidyut_v2_schema_snapshot", fallback_sqls)
+        self.assertTrue(any(sql.startswith("CREATE TABLE IF NOT EXISTS users") for sql in fallback_sqls))
+        self.assertTrue(any(sql.startswith("CREATE TABLE IF NOT EXISTS attendance_v2_beacons") for sql in fallback_sqls))
 
 
 if __name__ == "__main__":

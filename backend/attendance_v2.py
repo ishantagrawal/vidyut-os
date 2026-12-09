@@ -794,103 +794,152 @@ def _exec_v2_non_critical(conn, backend, query, description=""):
     return succeeded
 
 
-def _v2_row_value(row, key, index=0):
+def _v2_row_value(row, key, index=0, default=None):
+    if row is None:
+        return default
+    if isinstance(row, dict) or hasattr(row, "get"):
+        if key in row:
+            return row[key]
+        return default
     try:
         return row[key]
     except (KeyError, IndexError, TypeError):
-        return row[index]
+        pass
+    if isinstance(row, (tuple, list)):
+        return row[index] if -len(row) <= index < len(row) else default
+    return default
 
 
 def _v2_pg_schema_snapshot(conn, backend):
     db_exec = backend["db_exec"]
-    tables = {
-        str(_v2_row_value(row, "table_name", 0) or "").strip()
-        for row in db_exec(
-            conn,
-            "SELECT table_name FROM information_schema.tables "
-            "WHERE table_schema = current_schema() AND table_name LIKE 'attendance_v2_%'",
-        ).fetchall()
-    }
-    if not tables:
-        return {
-            "tables": set(),
-            "columns": {},
-            "indexes": set(),
-            "rls": {},
-            "triggers": set(),
-            "policies": set(),
+    use_postgres = bool(backend.get("USE_POSTGRES"))
+    prefix = "attendance_v2_%"
+    try:
+        if use_postgres:
+            db_exec(conn, "SAVEPOINT vidyut_v2_schema_snapshot")
+        tables = {
+            name
+            for row in db_exec(
+                conn,
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema = current_schema() AND table_name LIKE ?",
+                (prefix,),
+            ).fetchall()
+            if (name := str(_v2_row_value(row, "table_name", 0) or "").strip())
         }
-    columns = {}
-    for row in db_exec(
-        conn,
-        "SELECT table_name, column_name FROM information_schema.columns "
-        "WHERE table_schema = current_schema() AND table_name LIKE 'attendance_v2_%'",
-    ).fetchall():
-        table_name = str(_v2_row_value(row, "table_name", 0) or "").strip()
-        column_name = str(_v2_row_value(row, "column_name", 1) or "").strip()
-        if table_name and column_name:
-            columns.setdefault(table_name, set()).add(column_name)
-    indexes = {
-        str(_v2_row_value(row, "indexname", 0) or "").strip()
+        if not tables:
+            if use_postgres:
+                db_exec(conn, "RELEASE SAVEPOINT vidyut_v2_schema_snapshot")
+            return {
+                "tables": set(),
+                "columns": {},
+                "indexes": set(),
+                "rls": {},
+                "triggers": set(),
+                "policies": set(),
+            }
+        columns = {}
         for row in db_exec(
             conn,
-            "SELECT indexname FROM pg_indexes "
-            "WHERE schemaname = current_schema() AND tablename LIKE 'attendance_v2_%'",
-        ).fetchall()
-    }
-    rls = {}
-    for row in db_exec(
-        conn,
-        """
-        SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
-        FROM pg_class c
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p')
-          AND c.relname LIKE 'attendance_v2_%'
-        """,
-    ).fetchall():
-        table_name = str(_v2_row_value(row, "relname", 0) or "").strip()
-        if table_name:
-            rls[table_name] = (
-                bool(_v2_row_value(row, "relrowsecurity", 1)),
-                bool(_v2_row_value(row, "relforcerowsecurity", 2)),
-            )
-    triggers = {
-        (
-            str(_v2_row_value(row, "table_name", 0) or "").strip(),
-            str(_v2_row_value(row, "trigger_name", 1) or "").strip(),
-        )
+            "SELECT table_name, column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name LIKE ?",
+            (prefix,),
+        ).fetchall():
+            table_name = str(_v2_row_value(row, "table_name", 0) or "").strip()
+            column_name = str(_v2_row_value(row, "column_name", 1) or "").strip()
+            if table_name and column_name:
+                columns.setdefault(table_name, set()).add(column_name)
+        indexes = {
+            idx
+            for row in db_exec(
+                conn,
+                "SELECT indexname FROM pg_indexes "
+                "WHERE schemaname = current_schema() AND tablename LIKE ?",
+                (prefix,),
+            ).fetchall()
+            if (idx := str(_v2_row_value(row, "indexname", 0) or "").strip())
+        }
+        rls = {}
         for row in db_exec(
             conn,
             """
-            SELECT c.relname AS table_name, t.tgname AS trigger_name
-            FROM pg_trigger t
-            JOIN pg_class c ON c.oid = t.tgrelid
+            SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+            FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = current_schema() AND NOT t.tgisinternal
-              AND c.relname LIKE 'attendance_v2_%'
+            WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p')
+              AND c.relname LIKE ?
             """,
-        ).fetchall()
-    }
-    policies = {
-        (
-            str(_v2_row_value(row, "tablename", 0) or "").strip(),
-            str(_v2_row_value(row, "policyname", 1) or "").strip(),
-        )
-        for row in db_exec(
-            conn,
-            "SELECT tablename, policyname FROM pg_policies "
-            "WHERE schemaname = current_schema() AND tablename LIKE 'attendance_v2_%'",
-        ).fetchall()
-    }
-    return {
-        "tables": tables,
-        "columns": columns,
-        "indexes": indexes,
-        "rls": rls,
-        "triggers": triggers,
-        "policies": policies,
-    }
+            (prefix,),
+        ).fetchall():
+            table_name = str(_v2_row_value(row, "relname", 0) or "").strip()
+            if table_name:
+                rls[table_name] = (
+                    bool(_v2_row_value(row, "relrowsecurity", 1, False)),
+                    bool(_v2_row_value(row, "relforcerowsecurity", 2, False)),
+                )
+        triggers = {
+            (table_name, trigger_name)
+            for row in db_exec(
+                conn,
+                """
+                SELECT c.relname AS table_name, t.tgname AS trigger_name
+                FROM pg_trigger t
+                JOIN pg_class c ON c.oid = t.tgrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = current_schema() AND NOT t.tgisinternal
+                  AND c.relname LIKE ?
+                """,
+                (prefix,),
+            ).fetchall()
+            if (
+                (table_name := str(_v2_row_value(row, "table_name", 0) or "").strip())
+                and (trigger_name := str(_v2_row_value(row, "trigger_name", 1) or "").strip())
+            )
+        }
+        policies = {
+            (table_name, policy_name)
+            for row in db_exec(
+                conn,
+                "SELECT tablename, policyname FROM pg_policies "
+                "WHERE schemaname = current_schema() AND tablename LIKE ?",
+                (prefix,),
+            ).fetchall()
+            if (
+                (table_name := str(_v2_row_value(row, "tablename", 0) or "").strip())
+                and (policy_name := str(_v2_row_value(row, "policyname", 1) or "").strip())
+            )
+        }
+        if use_postgres:
+            db_exec(conn, "RELEASE SAVEPOINT vidyut_v2_schema_snapshot")
+        return {
+            "tables": tables,
+            "columns": columns,
+            "indexes": indexes,
+            "rls": rls,
+            "triggers": triggers,
+            "policies": policies,
+        }
+    except Exception as exc:
+        sanitize_error = backend.get("_sanitize_db_init_error")
+        error_message = sanitize_error(exc) if sanitize_error else f"{type(exc).__name__}: {exc}"
+        logger.warning("Attendance-v2 schema snapshot skipped (%s); falling back to DDL.", error_message)
+        if use_postgres:
+            try:
+                db_exec(conn, "ROLLBACK TO SAVEPOINT vidyut_v2_schema_snapshot")
+                db_exec(conn, "RELEASE SAVEPOINT vidyut_v2_schema_snapshot")
+            except Exception:
+                try:
+                    conn.rollback()
+                    db_exec(conn, "SET lock_timeout = '10s'")
+                    db_exec(conn, "SET statement_timeout = '60s'")
+                    db_exec(
+                        conn,
+                        "SELECT set_config('app.college_id', ?, true)",
+                        (backend["ACTIVE_COLLEGE_ID"].get(),),
+                    )
+                except Exception:
+                    pass
+        return None
 
 
 def _sync_v2_rls(conn, backend):
@@ -898,7 +947,7 @@ def _sync_v2_rls(conn, backend):
     use_postgres = bool(backend["USE_POSTGRES"])
     if backend.get("_set_db_init_stage"):
         backend["_set_db_init_stage"]("attendance_v2_schema_snapshot")
-    pg_snapshot = _v2_pg_schema_snapshot(conn, backend) if use_postgres else {}
+    pg_snapshot = (_v2_pg_schema_snapshot(conn, backend) or {}) if use_postgres else {}
     pg_tables = pg_snapshot.get("tables", set())
     pg_columns = pg_snapshot.get("columns", {})
     pg_indexes = pg_snapshot.get("indexes", set())
