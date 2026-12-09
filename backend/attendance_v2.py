@@ -33,6 +33,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/attendance-v2", tags=["attendance-v2"])
 reverse_ble_router = APIRouter(prefix="/api/attendance", tags=["reverse-ble"])
+SCHEMA_VERSION = "2026-12-09-v2-ble"
 
 TABLES = {
     "attendance_v2_beacons": """
@@ -762,7 +763,7 @@ def _exec_v2_non_critical_callable(conn, backend, fn, description=""):
                 try:
                     conn.rollback()
                     db_exec(conn, "SET lock_timeout = '10s'")
-                    db_exec(conn, "SET statement_timeout = '10s'")
+                    db_exec(conn, "SET statement_timeout = '60s'")
                     db_exec(
                         conn,
                         "SELECT set_config('app.college_id', ?, true)",

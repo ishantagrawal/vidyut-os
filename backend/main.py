@@ -1301,7 +1301,7 @@ def _apply_postgres_ddl_timeouts(conn) -> None:
     if not USE_POSTGRES:
         return
     db_exec(conn, "SET lock_timeout = '10s'")
-    db_exec(conn, "SET statement_timeout = '10s'")
+    db_exec(conn, "SET statement_timeout = '60s'")
 
 
 def _apply_postgres_session_context(conn, college_id: Optional[str] = None) -> None:
@@ -1514,6 +1514,15 @@ def ensure_db_initialized() -> bool:
         return True
 
 
+def _schema_stamp_is_current(conn, schema_version: str) -> bool:
+    row = db_fetchone(
+        conn,
+        "SELECT schema_version FROM vidyut_schema_state WHERE id = ?",
+        ("current",),
+    )
+    return bool(row and _row_field(row, "schema_version") == schema_version)
+
+
 def init_db():
     global _DB_INITIALIZED, _DB_INIT_RUNNING, DB_INIT_ATTEMPTS, DB_INIT_ERROR, DB_INIT_STAGE
     with _DB_INIT_STATE_LOCK:
@@ -1525,27 +1534,66 @@ def init_db():
     try:
         conn = get_conn()
         _set_db_init_stage("connection_ready")
+        v2_module = globals().get("_attendance_v2_module")
+        if v2_module is None:
+            raise RuntimeError("Attendance schema module is not loaded.")
+        schema_version = v2_module.SCHEMA_VERSION
         if USE_POSTGRES:
             _set_db_init_stage("postgres_session_setup")
             _apply_postgres_ddl_timeouts(conn)
             conn.commit()
             _apply_postgres_ddl_timeouts(conn)
             _apply_postgres_session_context(conn)
+        _set_db_init_stage("schema_state_check")
+        db_exec(
+            conn,
+            """
+            CREATE TABLE IF NOT EXISTS vidyut_schema_state (
+                id TEXT PRIMARY KEY,
+                schema_version TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+        )
+        if _schema_stamp_is_current(conn, schema_version):
+            conn.commit()
+            with _DB_INIT_STATE_LOCK:
+                _DB_INITIALIZED = True
+                DB_INIT_STAGE = "complete"
+            return
+        if USE_POSTGRES:
             _set_db_init_stage("init_db_advisory_lock")
             db_exec(conn, "SELECT pg_advisory_xact_lock(84729103)")
+            if _schema_stamp_is_current(conn, schema_version):
+                conn.commit()
+                with _DB_INIT_STATE_LOCK:
+                    _DB_INITIALIZED = True
+                    DB_INIT_STAGE = "complete"
+                return
         _set_db_init_stage("schema_migrations")
         _run_init_db(conn)
-        v2_module = globals().get("_attendance_v2_module")
-        if v2_module is not None:
-            _set_db_init_stage("attendance_v2_migrations")
-            v2_module._sync_v2_rls(conn, globals())
+        _set_db_init_stage("attendance_v2_migrations")
+        v2_module._sync_v2_rls(conn, globals())
+        if DB_INIT_ERROR is None:
+            _set_db_init_stage("schema_state_stamp")
+            db_exec(
+                conn,
+                """
+                INSERT INTO vidyut_schema_state (id, schema_version, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT (id) DO UPDATE SET
+                    schema_version = excluded.schema_version,
+                    updated_at = excluded.updated_at
+                """,
+                ("current", schema_version, datetime.now(timezone.utc).isoformat()),
+            )
         _set_db_init_stage("commit")
         conn.commit()
         with _DB_INIT_STATE_LOCK:
             _DB_INITIALIZED = True
             DB_INIT_STAGE = "complete"
     except Exception as exc:
-        _record_db_init_error(DB_INIT_STAGE, exc, critical=True)
+        _record_db_init_error(DB_INIT_STAGE or "init_db", exc, critical=True)
         try:
             if conn is not None:
                 conn.rollback()
@@ -2537,6 +2585,12 @@ def _run_init_db(conn):
     ):
         _run_index_ddl(conn, pg_indexes, has_pg_snapshot, idx_sql)
 
+    seed_svnit_defaults = not bool(
+        db_fetchone(
+            conn,
+            "SELECT 1 FROM users WHERE college_id = 'SVNIT' LIMIT 1",
+        )
+    )
     default_users = [
         ("FOUNDER", DEFAULT_ADMIN_PASS, "Founder & Ad Admin", "Founder", "Platform Creator & Sponsor Manager", "SVNIT", "All", "-", "Admin", "+91-7906771779", "founder@svnit.ac.in", "Platform Admin", "10072007", ""),
         ("DEAN", DEFAULT_ADMIN_PASS, "Dr. Shweta Shah (Dean SW Office)", "Dean", "Dean Student Welfare (SVNIT)", "SVNIT", "All", "-", "SAC / Admin Block", "0261-2201500", "dean_sw@svnit.ac.in", "Office of Dean Student Welfare", "", ""),
@@ -2554,12 +2608,12 @@ def _run_init_db(conn):
         ("WATER_PLUMBING", DEFAULT_ADMIN_PASS, "Water Cooler & Plumbing (Central)", "Staff", "Central Department Portal", "SVNIT", "All", "-", "Estate Civil & Water Wing", "0261-2201570", "plumbing@svnit.ac.in", "WATER_PLUMBING", "", ""),
         ("CARPENTRY", DEFAULT_ADMIN_PASS, "Carpentry & Furniture (Central)", "Staff", "Central Department Portal", "SVNIT", "All", "-", "Estate Maintenance Wing", "0261-2201575", "carpentry@svnit.ac.in", "CARPENTRY", "", "")
     ]
-    for u in default_users:
+    for u in (default_users if seed_svnit_defaults else ()):
         _exec_init_step(conn, lambda user=u: upsert_user(conn, user), f"seed_user:{u[0]}")
     for user_id, role, environment_key in (
         ("FOUNDER", "Founder", "FOUNDER_INITIAL_PASSWORD"),
         ("DEAN", "Dean", "DEAN_INITIAL_PASSWORD"),
-    ):
+    ) if seed_svnit_defaults else ():
         initial_password = os.getenv(environment_key, "")
         account = db_exec(
             conn,
@@ -2596,12 +2650,16 @@ def _run_init_db(conn):
                 environment_key,
                 role,
             )
-    warden_hostels = db_exec(
-        conn,
-        "SELECT DISTINCT hostel_block FROM users WHERE college_id = ? AND role = 'Warden' "
-        "AND hostel_block IS NOT NULL AND hostel_block NOT IN ('', 'All')",
-        (ACTIVE_COLLEGE_ID.get(),),
-    ).fetchall()
+    warden_hostels = (
+        db_exec(
+            conn,
+            "SELECT DISTINCT hostel_block FROM users WHERE college_id = ? AND role = 'Warden' "
+            "AND hostel_block IS NOT NULL AND hostel_block NOT IN ('', 'All')",
+            (ACTIVE_COLLEGE_ID.get(),),
+        ).fetchall()
+        if seed_svnit_defaults
+        else ()
+    )
     for row in warden_hostels:
         hostel_name = row["hostel_block"]
         _exec_init_step(
@@ -2623,33 +2681,34 @@ def _run_init_db(conn):
             f"seed_hostel:{hostel_name}",
         )
     if ACTIVE_COLLEGE_ID.get().casefold() == "svnit":
-        for hostel_name in (
-            "Gajjar Bhawan",
-            "Bhabha Bhawan",
-            "Swami Vivekananda Bhawan",
-            "Mother Teresa Bhawan",
-            "Nehru Bhawan",
-            "Tagore Bhawan",
-            "Raman Bhawan",
-            "Sarabhai Bhawan",
-        ):
-            _exec_init_step(
-                conn,
-                lambda name=hostel_name: db_exec(
+        if seed_svnit_defaults:
+            for hostel_name in (
+                "Gajjar Bhawan",
+                "Bhabha Bhawan",
+                "Swami Vivekananda Bhawan",
+                "Mother Teresa Bhawan",
+                "Nehru Bhawan",
+                "Tagore Bhawan",
+                "Raman Bhawan",
+                "Sarabhai Bhawan",
+            ):
+                _exec_init_step(
                     conn,
-                    """
-                    INSERT INTO hostels (hostel_id, name, wings_json, enabled)
-                    VALUES (?, ?, ?, 1)
-                    ON CONFLICT (college_id, hostel_id) DO NOTHING
-                    """,
-                    (
-                        re.sub(r"[^A-Z0-9]+", "_", name.strip().upper()).strip("_"),
-                        name,
-                        json.dumps([f"Wing {letter}" for letter in "ABCDEFGH"]),
+                    lambda name=hostel_name: db_exec(
+                        conn,
+                        """
+                        INSERT INTO hostels (hostel_id, name, wings_json, enabled)
+                        VALUES (?, ?, ?, 1)
+                        ON CONFLICT (college_id, hostel_id) DO NOTHING
+                        """,
+                        (
+                            re.sub(r"[^A-Z0-9]+", "_", name.strip().upper()).strip("_"),
+                            name,
+                            json.dumps([f"Wing {letter}" for letter in "ABCDEFGH"]),
+                        ),
                     ),
-                ),
-                f"seed_hostel:{hostel_name}",
-            )
+                    f"seed_hostel:{hostel_name}",
+                )
         _exec_init_step(
             conn,
             lambda: db_exec(
@@ -2684,7 +2743,9 @@ def _run_init_db(conn):
         ("NSS", "NSS & Nirvaan — National Service Scheme SVNIT", "Official community service, blood donation, campus cleanliness, tree plantation, and rural outreach unit of SVNIT Surat.", "Dr. R. N. Patel (NSS Programme Coordinator)", "Student Head — NSS SVNIT Unit", "Organises Blood Donation Camps, Cloth Drives, and Village Education Drives.")
     ]
 
-    for cid, cname, cmission, cadvisor, chead, cextra in official_svnit_clubs:
+    for cid, cname, cmission, cadvisor, chead, cextra in (
+        official_svnit_clubs if seed_svnit_defaults else ()
+    ):
         _exec_init_step(
             conn,
             lambda values=(cid, cname, cmission, cadvisor, chead, cextra): upsert_club(
@@ -2707,7 +2768,7 @@ def _run_init_db(conn):
         ("WATER_PLUMBING", "Water Cooler & Plumbing (Central)", "Central", "All", "🚰"),
         ("CARPENTRY", "Carpentry & Furniture (Central)", "Central", "All", "🪚")
     ]
-    for d in default_depts:
+    for d in (default_depts if seed_svnit_defaults else ()):
         if USE_POSTGRES:
             _exec_init_step(
                 conn,

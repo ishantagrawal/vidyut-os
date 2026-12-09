@@ -147,9 +147,9 @@ class StartupResilienceTests(unittest.TestCase):
             main.init_db()
 
         self.assertIn("SET lock_timeout = '10s'", executed)
-        self.assertIn("SET statement_timeout = '10s'", executed)
+        self.assertIn("SET statement_timeout = '60s'", executed)
         lock_idx = executed.index("SET lock_timeout = '10s'")
-        stmt_idx = executed.index("SET statement_timeout = '10s'")
+        stmt_idx = executed.index("SET statement_timeout = '60s'")
         create_users_idx = next(i for i, q in enumerate(executed) if q.startswith("CREATE TABLE IF NOT EXISTS users"))
         self.assertLess(lock_idx, create_users_idx)
         self.assertLess(stmt_idx, create_users_idx)
@@ -269,6 +269,110 @@ class StartupResilienceTests(unittest.TestCase):
             self.assertIn("init_db_advisory_lock", main.DB_INIT_ERROR)
             self.assertFalse(run_init_db.called)
             self.assertNotIn("schema_migrations", main.DB_INIT_STAGE)
+
+    def test_init_db_records_outer_exception_with_failing_stage(self):
+        executed = []
+
+        class FakeCursor:
+            description = []
+
+            def execute(self, query, params=()):
+                sql = " ".join(query.strip().split())
+                executed.append(sql)
+
+            def fetchone(self):
+                return None
+
+            def fetchall(self):
+                return []
+
+            def close(self):
+                pass
+
+        class FakeConn:
+            def cursor(self):
+                return FakeCursor()
+
+            def commit(self):
+                executed.append("COMMIT")
+
+            def rollback(self):
+                executed.append("ROLLBACK")
+
+            def close(self):
+                executed.append("CLOSE")
+
+        def fail_during_seed(_conn):
+            main._set_db_init_stage("seed_hostel:Test Hostel")
+            raise RuntimeError("seed failed")
+
+        with (
+            patch.object(main, "USE_POSTGRES", True),
+            patch.object(main, "get_conn", return_value=FakeConn()),
+            patch.object(main, "_run_init_db", side_effect=fail_during_seed),
+            patch.object(main, "_DB_INITIALIZED", False),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "seed failed"):
+                main.init_db()
+
+        self.assertEqual(main.DB_INIT_STAGE, "failed:seed_hostel:Test Hostel")
+        self.assertIn("seed_hostel:Test Hostel: RuntimeError: seed failed", main.DB_INIT_ERROR)
+        self.assertIn("ROLLBACK", executed)
+
+    def test_init_db_current_schema_stamp_skips_migrations_immediately(self):
+        executed = []
+
+        class FakeCursor:
+            description = []
+
+            def execute(self, query, params=()):
+                sql = " ".join(query.strip().split())
+                executed.append(sql)
+
+            def fetchone(self):
+                if "SELECT schema_version FROM vidyut_schema_state" in executed[-1]:
+                    return {"schema_version": main._attendance_v2_module.SCHEMA_VERSION}
+                return None
+
+            def fetchall(self):
+                return []
+
+            def close(self):
+                pass
+
+        class FakeConn:
+            def cursor(self):
+                return FakeCursor()
+
+            def commit(self):
+                executed.append("COMMIT")
+
+            def rollback(self):
+                executed.append("ROLLBACK")
+
+            def close(self):
+                executed.append("CLOSE")
+
+        run_init_db = MagicMock()
+        sync_v2 = MagicMock()
+        with (
+            patch.object(main, "USE_POSTGRES", True),
+            patch.object(main, "get_conn", return_value=FakeConn()),
+            patch.object(main, "_run_init_db", run_init_db),
+            patch.object(main._attendance_v2_module, "_sync_v2_rls", sync_v2),
+            patch.object(main, "_DB_INITIALIZED", False),
+        ):
+            started = time.monotonic()
+            main.init_db()
+            elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 0.2)
+        self.assertTrue(main._DB_INITIALIZED)
+        self.assertEqual(main.DB_INIT_STAGE, "complete")
+        self.assertFalse(run_init_db.called)
+        self.assertFalse(sync_v2.called)
+        self.assertFalse(any("pg_advisory_xact_lock" in sql for sql in executed))
+        self.assertTrue(any("CREATE TABLE IF NOT EXISTS vidyut_schema_state" in sql for sql in executed))
 
     def test_health_endpoint_responds_immediately_while_background_db_init_is_slow(self):
         gate = threading.Event()
@@ -572,7 +676,11 @@ class StartupResilienceTests(unittest.TestCase):
         self.assertFalse(any("ENABLE ROW LEVEL SECURITY" in sql for sql in executed))
         self.assertFalse(any("DROP TRIGGER" in sql for sql in executed))
         self.assertFalse(any("DROP POLICY" in sql for sql in executed))
-        self.assertFalse(any(sql.startswith("CREATE TABLE IF NOT EXISTS") for sql in executed))
+        self.assertFalse(any(
+            sql.startswith("CREATE TABLE IF NOT EXISTS")
+            and "vidyut_schema_state" not in sql
+            for sql in executed
+        ))
 
     def test_init_db_survives_lock_timeout_when_backfill_columns_not_yet_added(self):
         executed = []

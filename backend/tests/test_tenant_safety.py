@@ -1796,7 +1796,7 @@ class TenantSafetyTests(unittest.TestCase):
         finally:
             main.ACTIVE_COLLEGE_ID.reset(context_token)
 
-    def test_svnit_hostel_seed_and_known_room_assignment_repair(self):
+    def test_svnit_existing_user_skips_default_seed_and_repairs_known_room_assignment(self):
         context_token = main.ACTIVE_COLLEGE_ID.set("SVNIT")
         try:
             conn = main.get_conn()
@@ -1809,6 +1809,29 @@ class TenantSafetyTests(unittest.TestCase):
                 VALUES ('SVNIT', 'U26CE011', '', 'Test Resident', 'Student',
                         'Day Scholar', 'SVNIT', 'Day Scholar', '1st Year', 'D-315',
                         '', 'resident@example.edu', 'Civil', '', 'N/A')
+                """,
+            )
+            main.db_exec(
+                conn,
+                """
+                CREATE TABLE IF NOT EXISTS vidyut_schema_state (
+                    id TEXT PRIMARY KEY,
+                    schema_version TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """,
+            )
+            main.db_exec(conn, "DELETE FROM vidyut_schema_state")
+            main.db_exec(
+                conn,
+                """
+                DELETE FROM hostels
+                WHERE college_id = 'SVNIT'
+                  AND name IN (
+                      'Gajjar Bhawan', 'Bhabha Bhawan', 'Swami Vivekananda Bhawan',
+                      'Mother Teresa Bhawan', 'Nehru Bhawan', 'Tagore Bhawan',
+                      'Raman Bhawan', 'Sarabhai Bhawan'
+                  )
                 """,
             )
             conn.commit()
@@ -1836,7 +1859,7 @@ class TenantSafetyTests(unittest.TestCase):
             conn.close()
             self.assertEqual(student["hostel_block"], "Gajjar Bhawan")
             self.assertEqual(student["wing"], "Wing D")
-            self.assertEqual(hostel_count, 8)
+            self.assertEqual(hostel_count, 0)
         finally:
             main.ACTIVE_COLLEGE_ID.reset(context_token)
 
