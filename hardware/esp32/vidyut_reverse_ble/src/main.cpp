@@ -6,8 +6,11 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <esp_idf_version.h>
+#include <esp_now.h>
 #include <esp_task_wdt.h>
+#include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <mbedtls/md.h>
 #include <algorithm>
@@ -28,7 +31,37 @@
 #define VIDYUT_API_ROOT_CA ""
 #endif
 
+// ── 3-Beacon ESP-NOW Daisy-Chain Configuration (Beacon 1 -> Beacon 2 -> Beacon 3) ──
+// 1 = Front Master (BLE GATT + unified list), 2 = Mid Relay, 3 = Rear End
+#ifndef NODE_ROLE
+#define NODE_ROLE 1
+#endif
+#ifndef PREV_BEACON_MAC
+#define PREV_BEACON_MAC {0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+#endif
+#ifndef NEXT_BEACON_MAC
+#define NEXT_BEACON_MAC {0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+#endif
+#ifndef ESPNOW_WIFI_CHANNEL
+#define ESPNOW_WIFI_CHANNEL 1
+#endif
+
 namespace {
+static_assert(NODE_ROLE >= 1 && NODE_ROLE <= 3,
+              "NODE_ROLE must be 1 (Front Master), 2 (Mid Relay), or 3 (Rear End).");
+
+constexpr uint8_t kNodeRole = NODE_ROLE;
+constexpr uint8_t kPrevBeaconMac[6] = PREV_BEACON_MAC;
+constexpr uint8_t kNextBeaconMac[6] = NEXT_BEACON_MAC;
+constexpr uint8_t kEspNowChannel = ESPNOW_WIFI_CHANNEL;
+constexpr uint32_t kEspNowMagic = 0x56445954UL;  // "VDYT"
+constexpr uint8_t kEspNowVersion = 1;
+constexpr uint32_t kDefaultSessionDurationSec = 600;
+constexpr uint32_t kChainStartRetryIntervalMs = 1000;
+constexpr uint8_t kMaxChainStartRetries = 5;
+constexpr uint32_t kBleCommandFlushTimeoutMs = 150;
+constexpr size_t kRssiRingBufferSize = 7;
+constexpr size_t kMaxTrackedRssiBuffers = 300;
 constexpr uint32_t kScanInterval = 160;
 constexpr uint32_t kScanWindow = 80;
 constexpr uint32_t kSessionPollIntervalMs = 5000;
@@ -43,7 +76,7 @@ constexpr uint32_t kNtpRetryMaxIntervalMs = 120000;
 constexpr uint32_t kNtpSyncIntervalMs = 3600000;
 constexpr uint32_t kWatchdogTimeoutSeconds = 45;
 constexpr size_t kMaxStudents = 150;
-constexpr int8_t kDefaultRssiThreshold = -78;
+constexpr int8_t kDefaultRssiThreshold = -76;
 constexpr size_t kMaxProvisioningPayload = 8192;
 constexpr size_t kMaxRootCaPemLength = 12288;
 constexpr char kDefaultRootCaPem[] = R"PEM(-----BEGIN CERTIFICATE-----
@@ -235,6 +268,23 @@ struct AttendanceRecord {
   String capturedAt;
 };
 
+struct StudentRssiBuffer {
+  int8_t samples[kRssiRingBufferSize] = {};
+  uint8_t count = 0;
+  uint8_t writeIdx = 0;
+  int8_t medianRssi = -127;
+  int8_t lastForwardedMedian = -127;
+  bool accepted = false;
+  bool lastForwardedValid = false;
+  uint32_t lastSeenMs = 0;
+};
+
+struct NodeBestRecord {
+  bool valid[3] = {false, false, false};
+  int8_t medianRssi[3] = {-127, -127, -127};
+  AttendanceRecord records[3];
+};
+
 struct ActiveSession {
   String id;
   String nonce;
@@ -246,13 +296,84 @@ struct ActiveSession {
   int8_t minRssi = kDefaultRssiThreshold;
   time_t startedEpoch = 0;
   uint32_t activatedAtMs = 0;
-  uint32_t activeUntilMs = 0;
+  uint32_t durationSec = kDefaultSessionDurationSec;
+  uint32_t durationMs = kDefaultSessionDurationSec * 1000UL;
+  uint8_t beaconsMask = 0;
   bool active = false;
   bool reverseSigned = false;
+  bool filterByNonce = true;
+  bool downstreamAcked = false;
+};
+
+enum class EspNowMsgType : uint8_t {
+  CHAIN_START = 1,
+  CHAIN_ACK = 2,
+  STUDENT_RECORD = 3,
+  CHAIN_STOP = 4,
+};
+
+struct __attribute__((packed)) EspNowHeader {
+  uint32_t magic;
+  uint8_t version;
+  uint8_t type;
+  uint8_t originRole;
+  uint8_t senderRole;
+  char sessionId[64];
+};
+
+struct __attribute__((packed)) EspNowStartPayload {
+  char bleNonce[16];
+  char sessionNonce[65];
+  char roomCode[32];
+  uint32_t durationSec;
+  uint32_t startedEpoch;
+  int8_t minRssi;
+  uint8_t filterByNonce;
+};
+
+struct __attribute__((packed)) EspNowAckPayload {
+  uint8_t ackRole;
+};
+
+struct __attribute__((packed)) EspNowRecordPayload {
+  uint32_t rollId;
+  int8_t medianRssi;
+  uint8_t valid;
+  uint8_t proofBytes[8];
+  char seenNonce[16];
+  uint32_t elapsedSec;
+};
+
+struct __attribute__((packed)) EspNowStopPayload {
+  uint32_t reason;
+};
+
+struct __attribute__((packed)) EspNowPacket {
+  EspNowHeader header;
+  union {
+    EspNowStartPayload start;
+    EspNowAckPayload ack;
+    EspNowRecordPayload record;
+    EspNowStopPayload stop;
+  } body;
+};
+
+static_assert(sizeof(EspNowPacket) <= 250, "EspNowPacket must fit in 250-byte ESP-NOW frame.");
+
+struct EspNowRxItem {
+  uint8_t srcMac[6];
+  EspNowPacket packet;
+};
+
+struct EspNowTxItem {
+  uint8_t dstMac[6];
+  EspNowPacket packet;
 };
 
 ActiveSession session;
 std::map<uint32_t, AttendanceRecord> records;
+std::map<uint32_t, StudentRssiBuffer> rssiBuffers;
+std::map<uint32_t, NodeBestRecord> nodeBestRecords;
 std::map<uint32_t, AttendanceRecord> pendingDumpRecords;
 std::map<std::string, unsigned long> lastBleLogAt;
 NimBLEScan *scanner = nullptr;
@@ -261,6 +382,7 @@ NimBLECharacteristic *controlCharacteristic = nullptr;
 NimBLECharacteristic *dumpCharacteristic = nullptr;
 uint16_t activeBleConnectionHandle = 0xFFFF;
 String controlInput;
+uint32_t controlInputLastWriteMs = 0;
 String pendingDumpJson;
 String pendingDumpSignature;
 bool pendingDumpReady = false;
@@ -278,7 +400,13 @@ bool lastPollSucceeded = true;
 bool lastUploadSucceeded = true;
 bool scanning = false;
 bool initialized = false;
+bool espNowInitialized = false;
+uint8_t chainStartRetriesRemaining = 0;
+uint32_t lastChainStartTxMs = 0;
 SemaphoreHandle_t recordsMutex = nullptr;
+SemaphoreHandle_t controlMutex = nullptr;
+QueueHandle_t espNowRxQueue = nullptr;
+QueueHandle_t espNowTxQueue = nullptr;
 
 void initWatchdog() {
   if (watchdogInitialized) return;
@@ -674,6 +802,8 @@ String serializeRecords(const std::map<uint32_t, AttendanceRecord> &snapshot) {
 void clearRecords() {
   if (recordsMutex) xSemaphoreTake(recordsMutex, portMAX_DELAY);
   records.clear();
+  rssiBuffers.clear();
+  nodeBestRecords.clear();
   lastBleLogAt.clear();
   if (recordsMutex) xSemaphoreGive(recordsMutex);
 }
@@ -688,6 +818,7 @@ size_t clearUploadedRecords(const std::map<uint32_t, AttendanceRecord> &uploaded
         && current->second.proof == entry.second.proof
         && current->second.nonce == entry.second.nonce) {
       records.erase(current);
+      nodeBestRecords.erase(entry.first);
       ++cleared;
     }
   }
@@ -702,8 +833,134 @@ void stopScanner() {
 
 void resetSession() {
   stopScanner();
+  chainStartRetriesRemaining = 0;
   session = ActiveSession();
   clearRecords();
+}
+
+bool isValidPeerMac(const uint8_t mac[6]) {
+  bool anyNonZero = false;
+  bool allBroadcast = true;
+  for (size_t i = 0; i < 6; ++i) {
+    if (mac[i] != 0x00) anyNonZero = true;
+    if (mac[i] != 0xFF) allBroadcast = false;
+  }
+  return anyNonZero && !allBroadcast;
+}
+
+bool macEquals(const uint8_t a[6], const uint8_t b[6]) {
+  return memcmp(a, b, 6) == 0;
+}
+
+void copyCString(char *dst, size_t dstSize, const String &src) {
+  if (dstSize == 0) return;
+  const size_t copyLen = std::min(src.length(), dstSize - 1);
+  if (copyLen > 0) memcpy(dst, src.c_str(), copyLen);
+  dst[copyLen] = '\0';
+}
+
+int8_t computeMedianRssi(const int8_t *samples, uint8_t count) {
+  if (count == 0) return -127;
+  int8_t sorted[kRssiRingBufferSize];
+  const uint8_t n = count > kRssiRingBufferSize ? kRssiRingBufferSize : count;
+  for (uint8_t i = 0; i < n; ++i) {
+    sorted[i] = samples[i];
+  }
+  std::sort(sorted, sorted + n);
+  if ((n & 1U) != 0U) {
+    return sorted[n / 2U];
+  }
+  const int sum = static_cast<int>(sorted[n / 2U - 1U]) + static_cast<int>(sorted[n / 2U]);
+  return static_cast<int8_t>(sum < 0 ? (sum - 1) / 2 : sum / 2);
+}
+
+bool enqueueEspNowPacket(const uint8_t dstMac[6], const EspNowPacket &packet) {
+  if (!espNowInitialized || !espNowTxQueue || !isValidPeerMac(dstMac)) return false;
+  EspNowTxItem item = {};
+  memcpy(item.dstMac, dstMac, 6);
+  memcpy(&item.packet, &packet, sizeof(EspNowPacket));
+  return xQueueSend(espNowTxQueue, &item, 0) == pdTRUE;
+}
+
+bool sendEspNowImmediate(const uint8_t dstMac[6], const EspNowPacket &packet) {
+  if (!espNowInitialized || !isValidPeerMac(dstMac)) return false;
+  const esp_err_t err = esp_now_send(
+      dstMac, reinterpret_cast<const uint8_t *>(&packet), sizeof(EspNowPacket));
+  if (err != ESP_OK) {
+    Serial.printf("[ESPNOW] Immediate send failed (err=%d).\n", static_cast<int>(err));
+    return false;
+  }
+  return true;
+}
+
+EspNowPacket buildChainStartPacket() {
+  EspNowPacket pkt = {};
+  pkt.header.magic = kEspNowMagic;
+  pkt.header.version = kEspNowVersion;
+  pkt.header.type = static_cast<uint8_t>(EspNowMsgType::CHAIN_START);
+  pkt.header.originRole = 1;
+  pkt.header.senderRole = kNodeRole;
+  copyCString(pkt.header.sessionId, sizeof(pkt.header.sessionId), session.id);
+  copyCString(pkt.body.start.bleNonce, sizeof(pkt.body.start.bleNonce), session.nonce);
+  copyCString(pkt.body.start.sessionNonce, sizeof(pkt.body.start.sessionNonce), session.sessionNonce);
+  copyCString(pkt.body.start.roomCode, sizeof(pkt.body.start.roomCode), session.roomCode);
+  pkt.body.start.durationSec = session.durationSec;
+  pkt.body.start.startedEpoch = static_cast<uint32_t>(session.startedEpoch > 0 ? session.startedEpoch : 0);
+  pkt.body.start.minRssi = session.minRssi;
+  pkt.body.start.filterByNonce = session.filterByNonce ? 1 : 0;
+  return pkt;
+}
+
+EspNowPacket buildChainAckPacket(uint8_t ackRole) {
+  EspNowPacket pkt = {};
+  pkt.header.magic = kEspNowMagic;
+  pkt.header.version = kEspNowVersion;
+  pkt.header.type = static_cast<uint8_t>(EspNowMsgType::CHAIN_ACK);
+  pkt.header.originRole = ackRole;
+  pkt.header.senderRole = kNodeRole;
+  copyCString(pkt.header.sessionId, sizeof(pkt.header.sessionId), session.id);
+  pkt.body.ack.ackRole = ackRole;
+  return pkt;
+}
+
+EspNowPacket buildChainStopPacket(const String &sessionId, uint32_t reason = 0) {
+  EspNowPacket pkt = {};
+  pkt.header.magic = kEspNowMagic;
+  pkt.header.version = kEspNowVersion;
+  pkt.header.type = static_cast<uint8_t>(EspNowMsgType::CHAIN_STOP);
+  pkt.header.originRole = 1;
+  pkt.header.senderRole = kNodeRole;
+  copyCString(pkt.header.sessionId, sizeof(pkt.header.sessionId), sessionId);
+  pkt.body.stop.reason = reason;
+  return pkt;
+}
+
+// Recompute Beacon 1's unified deduplicated record for `rollId` across nodes 1..3.
+// Caller must hold `recordsMutex`.
+void recomputeUnifiedRecordLocked(uint32_t rollId) {
+  const auto nodeIt = nodeBestRecords.find(rollId);
+  if (nodeIt == nodeBestRecords.end()) {
+    records.erase(rollId);
+    return;
+  }
+  int bestIdx = -1;
+  int8_t bestRssi = -127;
+  for (int i = 0; i < 3; ++i) {
+    if (nodeIt->second.valid[i] && nodeIt->second.medianRssi[i] >= session.minRssi) {
+      if (bestIdx < 0 || nodeIt->second.medianRssi[i] > bestRssi) {
+        bestIdx = i;
+        bestRssi = nodeIt->second.medianRssi[i];
+      }
+    }
+  }
+  if (bestIdx < 0) {
+    records.erase(rollId);
+    return;
+  }
+  if (records.size() >= kMaxStudents && records.find(rollId) == records.end()) {
+    return;
+  }
+  records[rollId] = nodeIt->second.records[bestIdx];
 }
 
 String apiUrl(const char *path) {
@@ -790,18 +1047,19 @@ class AttendanceScanCallbacks final : public NimBLEScanCallbacks {
   void processCandidateBytes(const NimBLEAdvertisedDevice *device, const uint8_t *bytes,
                              size_t payloadLen) {
     const std::string addr = device->getAddress().toString();
-    const int rssi = device->getRSSI();
+    const int rawRssi = device->getRSSI();
     if (payloadLen != 16 || bytes[0] != 0x56 || bytes[1] != 0x4f) {
-      logBlePacket(addr, rssi, payloadLen, "--", "bad_len");
+      logBlePacket(addr, rawRssi, payloadLen, "--", "bad_len");
       return;
     }
 
     const String seenNonce = toHex(bytes + 2, 2);
-    if (bytes[2] != session.nonceBytes[0] || bytes[3] != session.nonceBytes[1]) {
+    if (session.filterByNonce
+        && (bytes[2] != session.nonceBytes[0] || bytes[3] != session.nonceBytes[1])) {
       char reason[48];
       snprintf(reason, sizeof(reason), "nonce_mismatch(exp=%02x%02x)",
           session.nonceBytes[0], session.nonceBytes[1]);
-      logBlePacket(addr, rssi, payloadLen, seenNonce, reason);
+      logBlePacket(addr, rawRssi, payloadLen, seenNonce, reason);
       return;
     }
 
@@ -810,43 +1068,148 @@ class AttendanceScanCallbacks final : public NimBLEScanCallbacks {
         | (static_cast<uint32_t>(bytes[6]) << 8)
         | static_cast<uint32_t>(bytes[7]);
     if (!rollId) {
-      logBlePacket(addr, rssi, payloadLen, seenNonce, "zero_roll_id");
+      logBlePacket(addr, rawRssi, payloadLen, seenNonce, "zero_roll_id");
       return;
     }
-    if (rssi < session.minRssi) {
-      char reason[48];
-      snprintf(reason, sizeof(reason), "rssi_below_min(min=%d)", static_cast<int>(session.minRssi));
-      logBlePacket(addr, rssi, payloadLen, seenNonce, reason);
-      return;
-    }
+
+    const int clampedRssi = std::max(-127, std::min(0, rawRssi));
+    const int8_t rssiSample = static_cast<int8_t>(clampedRssi);
+    const uint32_t nowMs = static_cast<uint32_t>(millis());
+    const uint32_t elapsedSec = (nowMs - session.activatedAtMs) / 1000U;
+    const String recordNonce = !session.nonce.isEmpty() ? session.nonce : seenNonce;
+    const String recordProof = toHex(bytes + 8, 8);
+    const String recordCapturedAt = isoEpoch(
+        session.startedEpoch + static_cast<time_t>(elapsedSec));
+
+    bool isAccepted = false;
+    int8_t medianRssi = -127;
+    bool shouldForwardUpstream = false;
+    bool queueFull = false;
 
     if (recordsMutex) xSemaphoreTake(recordsMutex, portMAX_DELAY);
-    if (records.size() >= kMaxStudents && records.find(rollId) == records.end()) {
-      if (recordsMutex) xSemaphoreGive(recordsMutex);
-      logBlePacket(addr, rssi, payloadLen, seenNonce, "queue_full");
-      return;
+
+    auto bufIt = rssiBuffers.find(rollId);
+    if (bufIt == rssiBuffers.end() && rssiBuffers.size() >= kMaxTrackedRssiBuffers) {
+      // Evict the stalest non-accepted corridor tracker so weak passersby cannot exhaust RAM.
+      auto victimIt = rssiBuffers.end();
+      uint32_t oldestMs = 0;
+      for (auto it = rssiBuffers.begin(); it != rssiBuffers.end(); ++it) {
+        if (!it->second.accepted
+            && (victimIt == rssiBuffers.end()
+                || static_cast<int32_t>(it->second.lastSeenMs - oldestMs) < 0)) {
+          victimIt = it;
+          oldestMs = it->second.lastSeenMs;
+        }
+      }
+      if (victimIt != rssiBuffers.end()) {
+        rssiBuffers.erase(victimIt);
+      }
     }
-    const auto found = records.find(rollId);
-    if (found != records.end() && found->second.rssi >= rssi) {
+
+    if (bufIt == rssiBuffers.end() && rssiBuffers.size() >= kMaxTrackedRssiBuffers) {
       if (recordsMutex) xSemaphoreGive(recordsMutex);
-      logBlePacket(addr, rssi, payloadLen, seenNonce, "duplicate_weaker_rssi");
+      logBlePacket(addr, rawRssi, payloadLen, seenNonce, "tracker_full");
       return;
     }
 
-    AttendanceRecord record;
-    record.rollId = rollId;
-    record.rssi = rssi;
-    record.proof = toHex(bytes + 8, 8);
-    record.nonce = session.nonce;
-    record.capturedAt = isoEpoch(
-        session.startedEpoch + static_cast<time_t>((millis() - session.activatedAtMs) / 1000U)
-    );
-    records[rollId] = record;
+    StudentRssiBuffer &buf = rssiBuffers[rollId];
+    buf.samples[buf.writeIdx] = rssiSample;
+    buf.writeIdx = static_cast<uint8_t>((buf.writeIdx + 1U) % kRssiRingBufferSize);
+    if (buf.count < kRssiRingBufferSize) {
+      ++buf.count;
+    }
+    buf.lastSeenMs = nowMs;
+    medianRssi = computeMedianRssi(buf.samples, buf.count);
+    buf.medianRssi = medianRssi;
+    isAccepted = medianRssi >= session.minRssi;
+
+    if (isAccepted) {
+      if (records.size() >= kMaxStudents && records.find(rollId) == records.end()) {
+        queueFull = true;
+      } else {
+        AttendanceRecord record;
+        record.rollId = rollId;
+        record.rssi = medianRssi;
+        record.proof = recordProof;
+        record.nonce = recordNonce;
+        record.capturedAt = recordCapturedAt;
+
+        if (kNodeRole == 1) {
+          NodeBestRecord &nodeEntry = nodeBestRecords[rollId];
+          nodeEntry.valid[0] = true;
+          nodeEntry.medianRssi[0] = medianRssi;
+          nodeEntry.records[0] = record;
+          recomputeUnifiedRecordLocked(rollId);
+        } else {
+          records[rollId] = record;
+        }
+      }
+    } else {
+      if (kNodeRole == 1) {
+        auto nodeIt = nodeBestRecords.find(rollId);
+        if (nodeIt != nodeBestRecords.end()) {
+          nodeIt->second.valid[0] = false;
+          nodeIt->second.medianRssi[0] = -127;
+          recomputeUnifiedRecordLocked(rollId);
+        }
+      } else {
+        records.erase(rollId);
+      }
+    }
+
+    buf.accepted = isAccepted && !queueFull;
+
+    if (kNodeRole > 1 && !queueFull) {
+      if (buf.accepted) {
+        if (!buf.lastForwardedValid || buf.lastForwardedMedian != medianRssi) {
+          shouldForwardUpstream = true;
+          buf.lastForwardedValid = true;
+          buf.lastForwardedMedian = medianRssi;
+        }
+      } else if (buf.lastForwardedValid) {
+        // Retract if subsequent ring-buffer samples pushed median below -76 dBm.
+        shouldForwardUpstream = true;
+        buf.lastForwardedValid = false;
+        buf.lastForwardedMedian = medianRssi;
+      }
+    }
+
     if (recordsMutex) xSemaphoreGive(recordsMutex);
 
-    char queuedText[40];
-    snprintf(queuedText, sizeof(queuedText), "queued_roll=%lu", static_cast<unsigned long>(rollId));
-    logBlePacket(addr, rssi, payloadLen, seenNonce, queuedText);
+    if (queueFull) {
+      logBlePacket(addr, rawRssi, payloadLen, seenNonce, "queue_full");
+      return;
+    }
+
+    if (shouldForwardUpstream) {
+      EspNowPacket pkt = {};
+      pkt.header.magic = kEspNowMagic;
+      pkt.header.version = kEspNowVersion;
+      pkt.header.type = static_cast<uint8_t>(EspNowMsgType::STUDENT_RECORD);
+      pkt.header.originRole = kNodeRole;
+      pkt.header.senderRole = kNodeRole;
+      copyCString(pkt.header.sessionId, sizeof(pkt.header.sessionId), session.id);
+      pkt.body.record.rollId = rollId;
+      pkt.body.record.medianRssi = medianRssi;
+      pkt.body.record.valid = isAccepted ? 1 : 0;
+      memcpy(pkt.body.record.proofBytes, bytes + 8, 8);
+      copyCString(pkt.body.record.seenNonce, sizeof(pkt.body.record.seenNonce), recordNonce);
+      pkt.body.record.elapsedSec = elapsedSec;
+      enqueueEspNowPacket(kPrevBeaconMac, pkt);
+    }
+
+    if (!isAccepted) {
+      char reason[64];
+      snprintf(reason, sizeof(reason), "median_below_min(med=%d,min=%d)",
+          static_cast<int>(medianRssi), static_cast<int>(session.minRssi));
+      logBlePacket(addr, rawRssi, payloadLen, seenNonce, reason);
+      return;
+    }
+
+    char queuedText[56];
+    snprintf(queuedText, sizeof(queuedText), "queued_roll=%lu(med=%d)",
+        static_cast<unsigned long>(rollId), static_cast<int>(medianRssi));
+    logBlePacket(addr, rawRssi, payloadLen, seenNonce, queuedText);
   }
 
   void onResult(const NimBLEAdvertisedDevice *device) override {
@@ -966,10 +1329,107 @@ void sendReverseControl(const char *status, const char *error = nullptr,
   if (byteLength) response["byte_length"] = byteLength;
   if (!signature.isEmpty()) response["esp_batch_sig"] = signature;
   if (!sessionId.isEmpty()) response["session_id"] = sessionId;
+  if (session.beaconsMask != 0) response["beacons_mask"] = session.beaconsMask;
   String output;
   serializeJson(response, output);
   controlCharacteristic->setValue(output);
-  controlCharacteristic->indicate();
+  if (!controlCharacteristic->indicate()) {
+    controlCharacteristic->notify();
+  }
+}
+
+void emitBatchReadyNotification() {
+  size_t recordCount = 0;
+  if (recordsMutex) xSemaphoreTake(recordsMutex, portMAX_DELAY);
+  recordCount = records.size();
+  if (recordsMutex) xSemaphoreGive(recordsMutex);
+
+  JsonDocument eventDoc;
+  eventDoc["event"] = "BATCH_READY";
+  eventDoc["session_id"] = session.id;
+  eventDoc["beacons_mask"] = session.beaconsMask;
+  eventDoc["record_count"] = recordCount;
+  String output;
+  serializeJson(eventDoc, output);
+  Serial.printf("[BLE] %s\n", output.c_str());
+  if (!controlCharacteristic || !bleServer || bleServer->getConnectedCount() == 0) {
+    return;
+  }
+  controlCharacteristic->setValue(output);
+  if (!controlCharacteristic->notify()) {
+    controlCharacteristic->indicate();
+  }
+}
+
+void propagateChainStart() {
+  if (kNodeRole >= 3 || !isValidPeerMac(kNextBeaconMac)) return;
+  const EspNowPacket pkt = buildChainStartPacket();
+  if (sendEspNowImmediate(kNextBeaconMac, pkt)) {
+    Serial.printf("[CHAIN] Sent CHAIN_START to downstream Beacon %u (session=%s, dur=%lus).\n",
+        static_cast<unsigned>(kNodeRole + 1),
+        session.id.c_str(),
+        static_cast<unsigned long>(session.durationSec));
+  }
+}
+
+void propagateChainStop(const String &sessionId, uint32_t reason = 0) {
+  if (kNodeRole >= 3 || !isValidPeerMac(kNextBeaconMac)) return;
+  const EspNowPacket pkt = buildChainStopPacket(sessionId, reason);
+  if (sendEspNowImmediate(kNextBeaconMac, pkt)) {
+    Serial.printf("[CHAIN] Sent CHAIN_STOP to downstream Beacon %u (session=%s).\n",
+        static_cast<unsigned>(kNodeRole + 1), sessionId.c_str());
+  }
+}
+
+void startChainSession(const String &sessionId, uint32_t durationSec,
+                       const String &bleNonce, const String &sessionNonce,
+                       const String &roomCode, time_t startedEpoch,
+                       int8_t minRssi, bool filterByNonce, bool reverseSigned) {
+  stopScanner();
+  clearRecords();
+  pendingDumpReady = false;
+  pendingDumpStreaming = false;
+  pendingDumpOffset = 0;
+  pendingDumpJson = "";
+  pendingDumpSignature = "";
+  pendingDumpRecords.clear();
+
+  const uint32_t clampedDurationSec =
+      (durationSec == 0 || durationSec > 86400U) ? kDefaultSessionDurationSec : durationSec;
+
+  session = ActiveSession();
+  session.id = sessionId;
+  session.nonce = bleNonce;
+  session.sessionNonce = !sessionNonce.isEmpty() ? sessionNonce : sessionId;
+  session.roomCode = !roomCode.isEmpty()
+      ? roomCode
+      : (!config.beaconId.isEmpty() ? config.beaconId : config.nodeId);
+  session.startedEpoch = startedEpoch;
+  session.startedAt = startedEpoch > 0 ? isoEpoch(startedEpoch) : "";
+  session.expiresAt = startedEpoch > 0 ? isoEpoch(startedEpoch + clampedDurationSec) : "";
+  session.activatedAtMs = static_cast<uint32_t>(millis());
+  session.durationSec = clampedDurationSec;
+  session.durationMs = clampedDurationSec * 1000UL;
+  session.minRssi = minRssi;
+  session.filterByNonce = filterByNonce;
+  memset(session.nonceBytes, 0, sizeof(session.nonceBytes));
+  if (filterByNonce) {
+    decodeHex(session.nonce, session.nonceBytes, sizeof(session.nonceBytes));
+  }
+  session.beaconsMask = static_cast<uint8_t>(1U << (kNodeRole - 1U));
+  session.downstreamAcked = false;
+  session.active = true;
+  session.reverseSigned = reverseSigned;
+
+  startScanner();
+
+  if (kNodeRole < 3 && isValidPeerMac(kNextBeaconMac)) {
+    chainStartRetriesRemaining = kMaxChainStartRetries;
+    lastChainStartTxMs = static_cast<uint32_t>(millis());
+    propagateChainStart();
+  } else {
+    chainStartRetriesRemaining = 0;
+  }
 }
 
 void activateReverseSession(const JsonDocument &command) {
@@ -984,34 +1444,84 @@ void activateReverseSession(const JsonDocument &command) {
     sendReverseControl("ERROR", "ERR:CLOCK: The signed attendance session has expired or board clock is out of range.");
     return;
   }
-  stopScanner();
-  clearRecords();
-  pendingDumpReady = false;
-  pendingDumpStreaming = false;
-  pendingDumpOffset = 0;
-  pendingDumpJson = "";
-  pendingDumpSignature = "";
-  pendingDumpRecords.clear();
-  session.id = String(command["session_id"] | "");
-  session.nonce = String(command["ble_nonce"] | "");
-  session.sessionNonce = String(command["session_nonce"] | "");
-  session.roomCode = String(command["room_code"] | "");
-  session.startedAt = String(command["started_at"] | "");
-  session.expiresAt = String(command["expires_at"] | "");
-  decodeHex(session.nonce, session.nonceBytes, sizeof(session.nonceBytes));
-  session.startedEpoch = startedEpoch;
-  session.activatedAtMs = millis();
   time_t elapsedBeforeActivation = 0;
   if (deviceEpoch >= 1700000000 && deviceEpoch > startedEpoch) {
     elapsedBeforeActivation = deviceEpoch - startedEpoch;
   }
   time_t remaining = expiresEpoch - startedEpoch - elapsedBeforeActivation;
-  if (remaining < 0) remaining = 0;
-  session.activeUntilMs = millis() + static_cast<uint32_t>(remaining) * 1000U;
-  session.minRssi = -80;
-  session.active = true;
-  session.reverseSigned = true;
-  startScanner();
+  if (remaining <= 0) remaining = 1;
+  const uint32_t durationSec = static_cast<uint32_t>(
+      std::min<time_t>(remaining, 86400));
+
+  startChainSession(
+      String(command["session_id"] | ""),
+      durationSec,
+      String(command["ble_nonce"] | ""),
+      String(command["session_nonce"] | ""),
+      String(command["room_code"] | ""),
+      startedEpoch,
+      kDefaultRssiThreshold,
+      true,
+      true);
+  session.startedAt = String(command["started_at"] | "");
+  session.expiresAt = String(command["expires_at"] | "");
+  sendReverseControl("OK", nullptr, 0, "", session.id);
+}
+
+void startPipeDelimitedSession(const String &message) {
+  // Format: START|<session_id>|<duration_sec>[|<ble_nonce>]
+  const int firstSep = message.indexOf('|');
+  if (firstSep < 0) {
+    sendReverseControl("ERROR", "ERR:BAD_CMD: Malformed START command.");
+    return;
+  }
+  const int secondSep = message.indexOf('|', firstSep + 1);
+  String sessionId = secondSep >= 0
+      ? message.substring(firstSep + 1, secondSep)
+      : message.substring(firstSep + 1);
+  sessionId.trim();
+  if (sessionId.isEmpty() || sessionId.length() >= 64) {
+    sendReverseControl("ERROR", "ERR:BAD_SESSION: Missing or oversized session_id in START command.");
+    return;
+  }
+
+  uint32_t durationSec = kDefaultSessionDurationSec;
+  String optionalNonce;
+  if (secondSep >= 0) {
+    const int thirdSep = message.indexOf('|', secondSep + 1);
+    String durationStr = thirdSep >= 0
+        ? message.substring(secondSep + 1, thirdSep)
+        : message.substring(secondSep + 1);
+    durationStr.trim();
+    if (!durationStr.isEmpty()) {
+      char *endPtr = nullptr;
+      const unsigned long parsed = strtoul(durationStr.c_str(), &endPtr, 10);
+      if (endPtr == durationStr.c_str() || *endPtr != '\0' || parsed == 0 || parsed > 86400UL) {
+        sendReverseControl("ERROR", "ERR:BAD_DURATION: duration_sec must be 1..86400.");
+        return;
+      }
+      durationSec = static_cast<uint32_t>(parsed);
+    }
+    if (thirdSep >= 0) {
+      optionalNonce = message.substring(thirdSep + 1);
+      optionalNonce.trim();
+    }
+  }
+
+  uint8_t nonceBytes[4] = {};
+  const bool hasValidNonce = optionalNonce.length() == 8
+      && decodeHex(optionalNonce, nonceBytes, sizeof(nonceBytes));
+  const time_t nowEpoch = time(nullptr);
+  startChainSession(
+      sessionId,
+      durationSec,
+      hasValidNonce ? optionalNonce : "",
+      sessionId,
+      !config.beaconId.isEmpty() ? config.beaconId : config.nodeId,
+      nowEpoch >= 1700000000 ? nowEpoch : 0,
+      kDefaultRssiThreshold,
+      hasValidNonce,
+      true);
   sendReverseControl("OK", nullptr, 0, "", session.id);
 }
 
@@ -1098,6 +1608,10 @@ void acknowledgeReverseBatch(const JsonDocument &command) {
 }
 
 void processReverseControlMessage(const String &message) {
+  if (message.startsWith("START|")) {
+    startPipeDelimitedSession(message);
+    return;
+  }
   JsonDocument command;
   if (deserializeJson(command, message)) {
     sendReverseControl("ERROR", "ERR:JSON_PARSE: Invalid control JSON.");
@@ -1112,6 +1626,23 @@ void processReverseControlMessage(const String &message) {
     streamReverseBatch();
   } else if (action == "ACK_BATCH") {
     acknowledgeReverseBatch(command);
+  } else if (action == "GET_STATUS") {
+    JsonDocument response;
+    response["status"] = "OK";
+    response["node_role"] = kNodeRole;
+    response["active"] = session.active;
+    response["session_id"] = session.id;
+    response["beacons_mask"] = session.beaconsMask;
+    response["mac_address"] = WiFi.macAddress();
+    if (recordsMutex) xSemaphoreTake(recordsMutex, portMAX_DELAY);
+    response["record_count"] = records.size();
+    if (recordsMutex) xSemaphoreGive(recordsMutex);
+    String output;
+    serializeJson(response, output);
+    controlCharacteristic->setValue(output);
+    if (!controlCharacteristic->indicate()) {
+      controlCharacteristic->notify();
+    }
   } else {
     sendReverseControl("ERROR", "ERR:BAD_CMD: Unsupported room control command.");
   }
@@ -1120,20 +1651,37 @@ void processReverseControlMessage(const String &message) {
 class ReverseControlCallbacks final : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic *characteristic, NimBLEConnInfo &) override {
     const std::string incoming = characteristic->getValue();
+    std::vector<String> readyCommands;
+    bool payloadTooLarge = false;
+
+    if (controlMutex) xSemaphoreTake(controlMutex, portMAX_DELAY);
+    controlInputLastWriteMs = static_cast<uint32_t>(millis());
     for (const char value : incoming) {
       if (value == '\0' || value == '\r') {
         continue;
       }
       if (value == '\n') {
         controlInput.trim();
-        if (!controlInput.isEmpty()) processReverseControlMessage(controlInput);
+        if (!controlInput.isEmpty()) {
+          readyCommands.push_back(controlInput);
+        }
         controlInput = "";
       } else if (controlInput.length() < 4096) {
         controlInput += value;
       } else {
         controlInput = "";
-        sendReverseControl("ERROR", "ERR:PAYLOAD_TOO_LARGE: Control payload exceeds the size limit.");
+        payloadTooLarge = true;
+        break;
       }
+    }
+    if (controlMutex) xSemaphoreGive(controlMutex);
+
+    if (payloadTooLarge) {
+      sendReverseControl("ERROR", "ERR:PAYLOAD_TOO_LARGE: Control payload exceeds the size limit.");
+      return;
+    }
+    for (const String &cmd : readyCommands) {
+      processReverseControlMessage(cmd);
     }
   }
 };
@@ -1187,7 +1735,7 @@ void startReverseBleServer() {
       NimBLEUUID("4fafc201-1fb5-459e-8fcc-c5c9c331914b"));
   controlCharacteristic = service->createCharacteristic(
       NimBLEUUID("beb5483e-36e1-4688-b7f5-ea07361b26a8"),
-      NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::INDICATE);
+      NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::INDICATE);
   dumpCharacteristic = service->createCharacteristic(
       NimBLEUUID("6e400003-b5a3-f393-e0a9-e50e24dcca9e"),
       NIMBLE_PROPERTY::INDICATE);
@@ -1322,7 +1870,10 @@ bool refreshActiveSession() {
   session.activatedAtMs = millis();
   const uint32_t remainingSeconds = expiresAt > static_cast<uint32_t>(now)
       ? expiresAt - static_cast<uint32_t>(now) : 0U;
-  session.activeUntilMs = millis() + remainingSeconds * 1000U;
+  session.durationSec = remainingSeconds > 0 ? remainingSeconds : kDefaultSessionDurationSec;
+  session.durationMs = session.durationSec * 1000UL;
+  session.filterByNonce = true;
+  session.beaconsMask = static_cast<uint8_t>(1U << (kNodeRole - 1U));
   session.startedAt = isoEpoch(now);
   session.expiresAt = String(expiresAt);
   memcpy(session.nonceBytes, nonceBytes, sizeof(session.nonceBytes));
@@ -1447,13 +1998,223 @@ void retryCampusWifi() {
   WiFi.begin(config.wifiSsid.c_str(), config.wifiPassword.c_str());
   nextWifiRetryDelayMs = min(nextWifiRetryDelayMs * 2U, kReconnectMaxIntervalMs);
 }
+
+#if defined(ESP_IDF_VERSION) && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
+void onEspNowSent(const wifi_tx_info_t *txInfo, esp_now_send_status_t status) {
+  (void)txInfo;
+  (void)status;
+}
+#else
+void onEspNowSent(const uint8_t *macAddr, esp_now_send_status_t status) {
+  (void)macAddr;
+  (void)status;
+}
+#endif
+
+#if defined(ESP_IDF_VERSION) && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+void onEspNowRecv(const esp_now_recv_info_t *recvInfo, const uint8_t *data, int dataLen) {
+  if (!recvInfo || !data || dataLen != static_cast<int>(sizeof(EspNowPacket)) || !espNowRxQueue) {
+    return;
+  }
+  EspNowRxItem item = {};
+  memcpy(item.srcMac, recvInfo->src_addr, 6);
+  memcpy(&item.packet, data, sizeof(EspNowPacket));
+  if (item.packet.header.magic != kEspNowMagic || item.packet.header.version != kEspNowVersion) {
+    return;
+  }
+  xQueueSend(espNowRxQueue, &item, 0);
+}
+#else
+void onEspNowRecv(const uint8_t *macAddr, const uint8_t *data, int dataLen) {
+  if (!macAddr || !data || dataLen != static_cast<int>(sizeof(EspNowPacket)) || !espNowRxQueue) {
+    return;
+  }
+  EspNowRxItem item = {};
+  memcpy(item.srcMac, macAddr, 6);
+  memcpy(&item.packet, data, sizeof(EspNowPacket));
+  if (item.packet.header.magic != kEspNowMagic || item.packet.header.version != kEspNowVersion) {
+    return;
+  }
+  xQueueSend(espNowRxQueue, &item, 0);
+}
+#endif
+
+bool registerEspNowPeer(const uint8_t mac[6], const char *label) {
+  if (!isValidPeerMac(mac)) return false;
+  if (esp_now_is_peer_exist(mac)) return true;
+  esp_now_peer_info_t peerInfo = {};
+  memcpy(peerInfo.peer_addr, mac, 6);
+  peerInfo.channel = kEspNowChannel;
+  peerInfo.encrypt = false;
+  const esp_err_t err = esp_now_add_peer(&peerInfo);
+  if (err != ESP_OK) {
+    Serial.printf("[ESPNOW] Failed to add %s peer (%02X:%02X:%02X:%02X:%02X:%02X), err=%d\n",
+        label, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], static_cast<int>(err));
+    return false;
+  }
+  Serial.printf("[ESPNOW] Added %s peer %02X:%02X:%02X:%02X:%02X:%02X\n",
+      label, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  return true;
+}
+
+void initEspNow() {
+  espNowRxQueue = xQueueCreate(32, sizeof(EspNowRxItem));
+  espNowTxQueue = xQueueCreate(64, sizeof(EspNowTxItem));
+  if (!espNowRxQueue || !espNowTxQueue) {
+    Serial.println("[ESPNOW] Could not allocate RX/TX queues.");
+    return;
+  }
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("[ESPNOW] Initialization failed.");
+    return;
+  }
+  esp_now_register_send_cb(onEspNowSent);
+  esp_now_register_recv_cb(onEspNowRecv);
+  if (kNodeRole > 1) registerEspNowPeer(kPrevBeaconMac, "upstream");
+  if (kNodeRole < 3) registerEspNowPeer(kNextBeaconMac, "downstream");
+  espNowInitialized = true;
+  Serial.printf("[ESPNOW] Ready (role=%u, channel=%u, mac=%s)\n",
+      static_cast<unsigned>(kNodeRole),
+      static_cast<unsigned>(kEspNowChannel),
+      WiFi.macAddress().c_str());
+}
+
+void handleEspNowPacket(const EspNowRxItem &rx) {
+  const EspNowPacket &pkt = rx.packet;
+  const EspNowMsgType type = static_cast<EspNowMsgType>(pkt.header.type);
+  const String pktSessionId(pkt.header.sessionId);
+
+  if (type == EspNowMsgType::CHAIN_START) {
+    if (kNodeRole == 1) return;
+    if (isValidPeerMac(kPrevBeaconMac) && !macEquals(rx.srcMac, kPrevBeaconMac)) return;
+
+    const bool sameSession = session.active && session.id == pktSessionId;
+    if (!sameSession) {
+      startChainSession(
+          pktSessionId,
+          pkt.body.start.durationSec,
+          String(pkt.body.start.bleNonce),
+          String(pkt.body.start.sessionNonce),
+          String(pkt.body.start.roomCode),
+          static_cast<time_t>(pkt.body.start.startedEpoch),
+          pkt.body.start.minRssi,
+          pkt.body.start.filterByNonce != 0,
+          true);
+      Serial.printf("[CHAIN] Beacon %u started session %s (dur=%lus, minRssi=%d).\n",
+          static_cast<unsigned>(kNodeRole),
+          session.id.c_str(),
+          static_cast<unsigned long>(session.durationSec),
+          static_cast<int>(session.minRssi));
+    }
+    const EspNowPacket ackPkt = buildChainAckPacket(kNodeRole);
+    enqueueEspNowPacket(kPrevBeaconMac, ackPkt);
+    return;
+  }
+
+  if (type == EspNowMsgType::CHAIN_ACK) {
+    if (kNodeRole == 3) return;
+    if (isValidPeerMac(kNextBeaconMac) && !macEquals(rx.srcMac, kNextBeaconMac)) return;
+    if (session.id.isEmpty() || pktSessionId != session.id) return;
+
+    session.downstreamAcked = true;
+    chainStartRetriesRemaining = 0;
+
+    if (kNodeRole == 2) {
+      EspNowPacket relay = pkt;
+      relay.header.senderRole = kNodeRole;
+      enqueueEspNowPacket(kPrevBeaconMac, relay);
+    } else if (kNodeRole == 1) {
+      const uint8_t ackRole = pkt.body.ack.ackRole;
+      if (ackRole >= 1 && ackRole <= 3) {
+        session.beaconsMask |= static_cast<uint8_t>(1U << (ackRole - 1U));
+        Serial.printf("[CHAIN] CHAIN_ACK from Beacon %u; beacons_mask=0x%02x\n",
+            static_cast<unsigned>(ackRole),
+            static_cast<unsigned>(session.beaconsMask));
+      }
+    }
+    return;
+  }
+
+  if (type == EspNowMsgType::STUDENT_RECORD) {
+    if (kNodeRole == 3) return;
+    if (isValidPeerMac(kNextBeaconMac) && !macEquals(rx.srcMac, kNextBeaconMac)) return;
+    if (!session.active || session.id.isEmpty() || pktSessionId != session.id) return;
+
+    if (kNodeRole == 2) {
+      EspNowPacket relay = pkt;
+      relay.header.senderRole = kNodeRole;
+      enqueueEspNowPacket(kPrevBeaconMac, relay);
+      return;
+    }
+
+    // Beacon 1: merge upstream student record into unified classroom map.
+    const uint8_t originRole = pkt.header.originRole;
+    if (originRole < 2 || originRole > 3) return;
+    const int roleIdx = static_cast<int>(originRole - 1U);
+    const uint32_t rollId = pkt.body.record.rollId;
+    if (!rollId) return;
+
+    AttendanceRecord merged;
+    merged.rollId = rollId;
+    merged.rssi = pkt.body.record.medianRssi;
+    merged.proof = toHex(pkt.body.record.proofBytes, sizeof(pkt.body.record.proofBytes));
+    merged.nonce = !session.nonce.isEmpty() ? session.nonce : String(pkt.body.record.seenNonce);
+    merged.capturedAt = isoEpoch(
+        session.startedEpoch + static_cast<time_t>(pkt.body.record.elapsedSec));
+
+    if (recordsMutex) xSemaphoreTake(recordsMutex, portMAX_DELAY);
+    NodeBestRecord &nodeEntry = nodeBestRecords[rollId];
+    nodeEntry.valid[roleIdx] = pkt.body.record.valid != 0;
+    nodeEntry.medianRssi[roleIdx] = pkt.body.record.medianRssi;
+    nodeEntry.records[roleIdx] = merged;
+    recomputeUnifiedRecordLocked(rollId);
+    if (recordsMutex) xSemaphoreGive(recordsMutex);
+
+    Serial.printf("[CHAIN] Merged Beacon %u roll=%lu med=%d valid=%u\n",
+        static_cast<unsigned>(originRole),
+        static_cast<unsigned long>(rollId),
+        static_cast<int>(pkt.body.record.medianRssi),
+        static_cast<unsigned>(pkt.body.record.valid));
+    return;
+  }
+
+  if (type == EspNowMsgType::CHAIN_STOP) {
+    if (kNodeRole == 1) return;
+    if (isValidPeerMac(kPrevBeaconMac) && !macEquals(rx.srcMac, kPrevBeaconMac)) return;
+    if (session.id.isEmpty() || pktSessionId != session.id) return;
+
+    stopScanner();
+    session.active = false;
+    chainStartRetriesRemaining = 0;
+    Serial.printf("[CHAIN] Beacon %u stopped session %s via CHAIN_STOP.\n",
+        static_cast<unsigned>(kNodeRole), session.id.c_str());
+    if (kNodeRole == 2) {
+      propagateChainStop(session.id, pkt.body.stop.reason);
+    }
+  }
+}
+
+void processEspNowQueues() {
+  if (!espNowInitialized) return;
+  EspNowRxItem rxItem;
+  while (espNowRxQueue && xQueueReceive(espNowRxQueue, &rxItem, 0) == pdTRUE) {
+    handleEspNowPacket(rxItem);
+  }
+  EspNowTxItem txItem;
+  while (espNowTxQueue && xQueueReceive(espNowTxQueue, &txItem, 0) == pdTRUE) {
+    sendEspNowImmediate(txItem.dstMac, txItem.packet);
+  }
+}
 }  // namespace
 
 void setup() {
   Serial.setRxBufferSize(4096);
   Serial.begin(115200);
-  WiFi.mode(WIFI_OFF);
-  Serial.println("[WiFi] Disabled; reverse attendance runs over BLE only.");
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(false, false);
+  esp_wifi_set_channel(kEspNowChannel, WIFI_SECOND_CHAN_NONE);
+  Serial.printf("[WiFi] STA idle on channel %u for ESP-NOW daisy-chain (BLE attendance active).\n",
+      static_cast<unsigned>(kEspNowChannel));
   const unsigned long serialWaitDeadline = millis() + 5000;
   while (!Serial && millis() < serialWaitDeadline) {
     delay(10);
@@ -1469,24 +2230,32 @@ void setup() {
   if (!loadConfig()) {
     Serial.println("Could not read ESP32 NVS configuration.");
   }
+  Serial.printf("[Config] node_role=%u mac=%s\n",
+      static_cast<unsigned>(kNodeRole), WiFi.macAddress().c_str());
   Serial.printf("[Config] api_base_url=%s\n", config.apiBaseUrl.c_str());
   Serial.printf("[Config] tenant_domain=%s\n", config.tenantDomain.c_str());
   Serial.printf("[Config] beacon_id=%s\n", config.beaconId.c_str());
   if (!safeConfig()) return;
   recordsMutex = xSemaphoreCreateMutex();
-  if (recordsMutex == nullptr) {
+  controlMutex = xSemaphoreCreateMutex();
+  if (recordsMutex == nullptr || controlMutex == nullptr) {
     Serial.println("Could not initialize the attendance data lock.");
     return;
   }
 
   initWatchdog();
+  initEspNow();
   NimBLEDevice::init(reverseBleDeviceName().c_str());
   NimBLEDevice::setMTU(517);
   scanner = NimBLEDevice::getScan();
   scanner->setScanCallbacks(&scanCallbacks, false);
-  startReverseBleServer();
+  if (kNodeRole == 1) {
+    startReverseBleServer();
+  } else {
+    Serial.printf("[BLE] Slave/Relay role %u initialized (scanner + ESP-NOW).\n",
+        static_cast<unsigned>(kNodeRole));
+  }
   initialized = true;
-
 }
 
 void loop() {
@@ -1497,12 +2266,47 @@ void loop() {
     return;
   }
 
-  const unsigned long now = millis();
-  if (session.active && session.activeUntilMs
-      && static_cast<int32_t>(now - session.activeUntilMs) >= 0) {
+  const uint32_t now = static_cast<uint32_t>(millis());
+
+  if (kNodeRole == 1) {
+    String pendingStart;
+    if (controlMutex) xSemaphoreTake(controlMutex, portMAX_DELAY);
+    if (!controlInput.isEmpty()
+        && (now - controlInputLastWriteMs) >= kBleCommandFlushTimeoutMs) {
+      String trimmed = controlInput;
+      trimmed.trim();
+      if (trimmed.startsWith("START|")) {
+        pendingStart = trimmed;
+        controlInput = "";
+      }
+    }
+    if (controlMutex) xSemaphoreGive(controlMutex);
+    if (!pendingStart.isEmpty()) {
+      processReverseControlMessage(pendingStart);
+    }
+  }
+
+  processEspNowQueues();
+
+  if (session.active && chainStartRetriesRemaining > 0 && !session.downstreamAcked
+      && kNodeRole < 3 && isValidPeerMac(kNextBeaconMac)
+      && (now - lastChainStartTxMs) >= kChainStartRetryIntervalMs) {
+    --chainStartRetriesRemaining;
+    lastChainStartTxMs = now;
+    propagateChainStart();
+  }
+
+  if (session.active && session.durationMs > 0
+      && (now - session.activatedAtMs) >= session.durationMs) {
     stopScanner();
     session.active = false;
-    Serial.println("The signed attendance session expired; stored detections remain available for sync.");
+    chainStartRetriesRemaining = 0;
+    Serial.printf("[Session] Cutoff reached at %lus for %s.\n",
+        static_cast<unsigned long>(session.durationSec), session.id.c_str());
+    if (kNodeRole == 1) {
+      propagateChainStop(session.id, 0);
+      emitBatchReadyNotification();
+    }
   }
 
   if (session.active && !scanning) startScanner();
