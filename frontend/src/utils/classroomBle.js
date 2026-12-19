@@ -249,6 +249,7 @@ export async function readReverseBeaconBatch({
   sessionId,
   sessionNonce,
   minRssi = -80,
+  stopChain = false,
 }) {
   if (!isNative()) throw new Error('Room batch sync requires the Vidyut OS Android app.');
   const result = await ClassroomBlePlugin.readReverseBeaconBatch({
@@ -256,6 +257,7 @@ export async function readReverseBeaconBatch({
     sessionId,
     sessionNonce,
     minRssi,
+    stopChain,
   });
   let batch;
   try {
@@ -263,7 +265,27 @@ export async function readReverseBeaconBatch({
   } catch (error) {
     throw new Error('The room ESP32 returned invalid batch JSON.', { cause: error });
   }
-  return { ...batch, rssi: result.rssi };
+  const beaconsMask = Number.isFinite(Number(batch.beacons_mask))
+    ? Number(batch.beacons_mask)
+    : (Number.isFinite(Number(result.beacons_mask)) ? Number(result.beacons_mask) : 1);
+  return { ...batch, beacons_mask: beaconsMask, rssi: result.rssi };
+}
+
+export async function addClassroomBleListener(eventName, listener) {
+  if (!isNative() || typeof ClassroomBlePlugin.addListener !== 'function') {
+    return { remove: async () => {} };
+  }
+  return ClassroomBlePlugin.addListener(eventName, listener);
+}
+
+export async function startBatchReadyListener({ deviceAddress, minRssi = -80 }) {
+  if (!isNative() || !deviceAddress) return { listening: false };
+  return ClassroomBlePlugin.startBatchReadyListener({ deviceAddress, minRssi });
+}
+
+export async function stopBatchReadyListener() {
+  if (!isNative()) return { stopped: true };
+  return ClassroomBlePlugin.stopBatchReadyListener();
 }
 
 export async function acknowledgeReverseBeaconBatch({

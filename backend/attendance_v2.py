@@ -82,7 +82,7 @@ TABLES = {
             course_id TEXT, department TEXT NOT NULL DEFAULT '', year TEXT NOT NULL DEFAULT '',
             division TEXT NOT NULL DEFAULT '', wing_name TEXT, hostel_block TEXT NOT NULL DEFAULT '',
             beacon_id TEXT NOT NULL, beacon_ids_json TEXT NOT NULL DEFAULT '[]',
-            created_by TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('OPEN', 'CLOSED')),
+            created_by TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('OPEN', 'CLOSED', 'COMPLETED')),
             expires_at TEXT, current_nonce TEXT NOT NULL, nonce_expires_at TEXT NOT NULL,
             ble_nonce TEXT NOT NULL DEFAULT '', ble_nonce_expires_at TEXT NOT NULL DEFAULT '',
             session_nonce TEXT NOT NULL DEFAULT '',
@@ -332,6 +332,16 @@ class SyncEspBatchInput(BaseModel):
     session_nonce: str = Field(min_length=16, max_length=128)
     esp_batch_sig: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
     detections: list[EspReverseBeaconDetection]
+
+
+class CompleteSessionInput(BaseModel):
+    session_id: Optional[str] = Field(default=None, min_length=4, max_length=100)
+    room_code: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    started_at: Optional[str] = Field(default=None, min_length=10, max_length=40)
+    session_nonce: Optional[str] = Field(default=None, min_length=16, max_length=128)
+    esp_batch_sig: Optional[str] = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
+    beacons_mask: Optional[int] = Field(default=None, ge=0, le=255)
+    detections: list[EspReverseBeaconDetection] = Field(default_factory=list)
 
 
 class ReverseBleCheckInInput(BaseModel):
@@ -1032,6 +1042,65 @@ def _sync_v2_rls(conn, backend):
             ensure_col(table_name, "ble_nonce", "TEXT NOT NULL DEFAULT ''")
             ensure_col(table_name, "ble_nonce_expires_at", "TEXT NOT NULL DEFAULT ''")
             ensure_col(table_name, "session_nonce", "TEXT NOT NULL DEFAULT ''")
+            if use_postgres:
+                def _upgrade_session_status_pg():
+                    row = db_exec(
+                        conn,
+                        """
+                        SELECT conname, pg_get_constraintdef(oid) AS def
+                        FROM pg_constraint
+                        WHERE conrelid = 'attendance_v2_sessions'::regclass AND contype = 'c'
+                        """,
+                    ).fetchall()
+                    for constraint in row:
+                        if "status" in str(constraint.get("def") or "") and "COMPLETED" not in str(constraint.get("def") or ""):
+                            conname = constraint["conname"]
+                            db_exec(conn, f'ALTER TABLE attendance_v2_sessions DROP CONSTRAINT "{conname}"')
+                            db_exec(
+                                conn,
+                                "ALTER TABLE attendance_v2_sessions ADD CONSTRAINT attendance_v2_sessions_status_check CHECK (status IN ('OPEN', 'CLOSED', 'COMPLETED'))",
+                            )
+                            break
+
+                _exec_v2_non_critical_callable(
+                    conn,
+                    backend,
+                    _upgrade_session_status_pg,
+                    "attendance_v2_sessions.status_check",
+                )
+            else:
+                def _upgrade_session_status_sqlite():
+                    row = db_exec(
+                        conn,
+                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'attendance_v2_sessions'",
+                    ).fetchone()
+                    ddl_sql = str(row["sql"] or "") if row else ""
+                    if ddl_sql and "COMPLETED" not in ddl_sql:
+                        db_exec(conn, "ALTER TABLE attendance_v2_sessions RENAME TO attendance_v2_sessions_old")
+                        db_exec(conn, TABLES["attendance_v2_sessions"])
+                        db_exec(
+                            conn,
+                            """
+                            INSERT INTO attendance_v2_sessions
+                                (college_id, tenant_id, id, scope, course_id, department, year, division,
+                                 wing_name, hostel_block, beacon_id, beacon_ids_json, created_by, status,
+                                 expires_at, current_nonce, nonce_expires_at, ble_nonce, ble_nonce_expires_at,
+                                 session_nonce, created_at, closed_at)
+                            SELECT college_id, tenant_id, id, scope, course_id, department, year, division,
+                                   wing_name, hostel_block, beacon_id, beacon_ids_json, created_by, status,
+                                   expires_at, current_nonce, nonce_expires_at, ble_nonce, ble_nonce_expires_at,
+                                   session_nonce, created_at, closed_at
+                            FROM attendance_v2_sessions_old
+                            """,
+                        )
+                        db_exec(conn, "DROP TABLE attendance_v2_sessions_old")
+
+                _exec_v2_non_critical_callable(
+                    conn,
+                    backend,
+                    _upgrade_session_status_sqlite,
+                    "attendance_v2_sessions.sqlite_status_check",
+                )
         elif table_name == "attendance_v2_student_devices":
             ensure_col(table_name, "ble_secret_enc", "TEXT NOT NULL DEFAULT ''")
         elif table_name == "attendance_v2_enrollment_windows":
@@ -1222,7 +1291,7 @@ def _session_roster(conn, backend, session):
     return result
 
 
-def _close_session(conn, backend, session):
+def _close_session(conn, backend, session, final_status="CLOSED"):
     db_exec = backend["db_exec"]
     now = _now_text()
     for student in _session_roster(conn, backend, session):
@@ -1240,13 +1309,21 @@ def _close_session(conn, backend, session):
                     student["student_id"], student["roll_no"], now,
                 ),
             )
-    db_exec(
-        conn,
-        "UPDATE attendance_v2_sessions SET status = 'CLOSED', closed_at = ? WHERE college_id = ? AND id = ? AND status = 'OPEN'",
-        (now, backend["ACTIVE_COLLEGE_ID"].get(), session["id"]),
-    )
-    session["status"] = "CLOSED"
-    session["closed_at"] = now
+    if final_status == "COMPLETED":
+        db_exec(
+            conn,
+            "UPDATE attendance_v2_sessions SET status = 'COMPLETED', closed_at = COALESCE(closed_at, ?) WHERE college_id = ? AND id = ?",
+            (now, backend["ACTIVE_COLLEGE_ID"].get(), session["id"]),
+        )
+    else:
+        db_exec(
+            conn,
+            "UPDATE attendance_v2_sessions SET status = 'CLOSED', closed_at = ? WHERE college_id = ? AND id = ? AND status = 'OPEN'",
+            (now, backend["ACTIVE_COLLEGE_ID"].get(), session["id"]),
+        )
+    session["status"] = final_status
+    if not session.get("closed_at"):
+        session["closed_at"] = now
     return session
 
 
@@ -2239,8 +2316,8 @@ def start_session(body: SessionInput, request: Request):
     actor = _require_roles(request, "Faculty", "Warden", "Dean")
     scope = _validate_scope(body.scope)
     _require_feature(request, "class_attendance" if scope == "CLASS" else "hostel_attendance")
-    if body.duration_minutes not in {None, 2, 3, 5}:
-        raise HTTPException(status_code=400, detail="Session duration must be 2, 3, 5 minutes, or manual stop.")
+    if body.duration_minutes not in {None, 2, 3, 5, 10}:
+        raise HTTPException(status_code=400, detail="Session duration must be 2, 3, 5, 10 minutes, or manual stop.")
     if scope == "CLASS" and str(actor["role"]).upper() not in {"FACULTY", "DEAN"}:
         raise HTTPException(status_code=403, detail="Only Faculty or the Dean can start a class session.")
     class_group = {
@@ -3104,6 +3181,145 @@ def _valid_reverse_beacon_ble_proof(conn, backend, college_id, student, session,
     return hmac.compare_digest(expected_proof, proof)
 
 
+def _upsert_esp_reverse_detections(
+    conn,
+    backend,
+    college_id: str,
+    session: dict,
+    detections: list[EspReverseBeaconDetection],
+    *,
+    require_device_sig: bool = False,
+) -> dict:
+    session_start = _parse_time(session.get("created_at"))
+    session_end_candidates = [
+        parsed for parsed in (
+            _parse_time(session.get("expires_at")),
+            _parse_time(session.get("closed_at")),
+        ) if parsed
+    ]
+    session_end = min(session_end_candidates) if session_end_candidates else None
+    now = _now()
+    roster = _session_roster(conn, backend, session)
+    by_student = {
+        str(item.get("student_id") or "").strip().upper(): item
+        for item in roster if item.get("student_id")
+    }
+    by_roll = {
+        str(item.get("roll_no") or "").strip().upper(): item
+        for item in roster if item.get("roll_no")
+    }
+    by_ble_roll_id = {}
+    for item in roster:
+        roll_raw = item.get("roll_no") or item.get("roll_number") or item.get("student_id")
+        try:
+            ble_roll_id = _compute_ble_roll_id(
+                roll_raw,
+                explicit_ble_roll_id=item.get("ble_roll_id"),
+            )
+        except HTTPException:
+            continue
+        by_ble_roll_id[ble_roll_id] = item
+    synced_count = 0
+    skipped_count = 0
+    already_present_count = 0
+    seen_student_ids = set()
+    for detection in detections:
+        student = None
+        student_id = str(detection.student_id or "").strip().upper()
+        roll_no = str(detection.roll_no or "").strip().upper()
+        student_by_id = by_student.get(student_id) if student_id else None
+        student_by_roll = by_roll.get(roll_no) if roll_no else None
+        student_by_ble_roll = by_ble_roll_id.get(detection.ble_roll_id) if detection.ble_roll_id else None
+        if student_id and roll_no:
+            if (
+                not student_by_id
+                or not student_by_roll
+                or str(student_by_id.get("student_id") or "").upper()
+                != str(student_by_roll.get("student_id") or "").upper()
+            ):
+                student = None
+            else:
+                student = student_by_id
+        else:
+            student = student_by_id or student_by_roll or student_by_ble_roll
+        captured_at = _parse_time(detection.captured_at)
+        has_required_device_sig = bool(str(detection.device_sig or "").strip()) or not require_device_sig
+        if (
+            detection.rssi < -80
+            or not student
+            or not student.get("student_id")
+            or not captured_at
+            or not session_start
+            or captured_at < session_start
+            or captured_at > now + timedelta(minutes=5)
+            or (session_end and captured_at > session_end)
+            or not has_required_device_sig
+            or not _valid_reverse_beacon_ble_proof(
+                conn, backend, college_id, student, session, detection
+            )
+            or not _valid_reverse_beacon_device_signature(conn, backend, student, session, detection)
+        ):
+            skipped_count += 1
+            continue
+        normalized_student_id = str(student["student_id"]).strip().upper()
+        if normalized_student_id in seen_student_ids:
+            already_present_count += 1
+            continue
+        seen_student_ids.add(normalized_student_id)
+        existing = backend["db_exec"](
+            conn,
+            """
+            SELECT status, method FROM attendance_v2_records
+            WHERE college_id = ? AND session_id = ? AND UPPER(student_id) = ?
+            """,
+            (college_id, session["id"], normalized_student_id),
+        ).fetchone()
+        if existing and str(existing["status"]).upper() == "PRESENT":
+            already_present_count += 1
+            continue
+        if existing and existing["method"] == "MANUAL_OVERRIDE":
+            skipped_count += 1
+            continue
+        if existing:
+            backend["db_exec"](
+                conn,
+                """
+                UPDATE attendance_v2_records
+                SET status = 'PRESENT', method = 'ESP_REVERSE_BEACON',
+                    measured_rssi = ?, marked_at = ?
+                WHERE college_id = ? AND session_id = ? AND UPPER(student_id) = ?
+                """,
+                (
+                    detection.rssi, detection.captured_at.strip(),
+                    college_id, session["id"], normalized_student_id,
+                ),
+            )
+            synced_count += 1
+            continue
+        inserted = backend["db_exec"](
+            conn,
+            """
+            INSERT INTO attendance_v2_records
+                (college_id, id, session_id, student_id, roll_no, status, method, measured_rssi, marked_at)
+            VALUES (?, ?, ?, ?, ?, 'PRESENT', 'ESP_REVERSE_BEACON', ?, ?)
+            ON CONFLICT (session_id, student_id) DO NOTHING
+            """,
+            (
+                college_id, _new_id("REC"), session["id"], student["student_id"],
+                student["roll_no"], detection.rssi, detection.captured_at.strip(),
+            ),
+        )
+        if inserted.rowcount == 1:
+            synced_count += 1
+        else:
+            already_present_count += 1
+    return {
+        "synced_count": synced_count,
+        "skipped_count": skipped_count,
+        "already_present_count": already_present_count,
+    }
+
+
 @router.post("/faculty/sync-esp-batch")
 def sync_esp_reverse_beacon_batch(body: SyncEspBatchInput, request: Request):
     actor = _require_roles(request, "Faculty", "Dean")
@@ -3142,134 +3358,119 @@ def sync_esp_reverse_beacon_batch(body: SyncEspBatchInput, request: Request):
         if not hmac.compare_digest(expected_signature, body.esp_batch_sig.lower()):
             raise HTTPException(status_code=403, detail="The ESP32 batch signature is invalid.")
 
-        session_start = _parse_time(session.get("created_at"))
-        session_end_candidates = [
-            parsed for parsed in (
-                _parse_time(session.get("expires_at")),
-                _parse_time(session.get("closed_at")),
-            ) if parsed
-        ]
-        session_end = min(session_end_candidates) if session_end_candidates else None
-        now = _now()
-        roster = _session_roster(conn, backend, session)
-        by_student = {
-            str(item.get("student_id") or "").strip().upper(): item
-            for item in roster if item.get("student_id")
-        }
-        by_roll = {
-            str(item.get("roll_no") or "").strip().upper(): item
-            for item in roster if item.get("roll_no")
-        }
-        by_ble_roll_id = {}
-        for item in roster:
-            roll_raw = item.get("roll_no") or item.get("roll_number") or item.get("student_id")
-            try:
-                ble_roll_id = _compute_ble_roll_id(
-                    roll_raw,
-                    explicit_ble_roll_id=item.get("ble_roll_id"),
-                )
-            except HTTPException:
-                continue
-            by_ble_roll_id[ble_roll_id] = item
-        synced_count = 0
-        skipped_count = 0
-        already_present_count = 0
-        seen_student_ids = set()
-        for detection in body.detections:
-            student = None
-            student_id = str(detection.student_id or "").strip().upper()
-            roll_no = str(detection.roll_no or "").strip().upper()
-            student_by_id = by_student.get(student_id) if student_id else None
-            student_by_roll = by_roll.get(roll_no) if roll_no else None
-            student_by_ble_roll = by_ble_roll_id.get(detection.ble_roll_id) if detection.ble_roll_id else None
-            if student_id and roll_no:
-                if (
-                    not student_by_id
-                    or not student_by_roll
-                    or str(student_by_id.get("student_id") or "").upper()
-                    != str(student_by_roll.get("student_id") or "").upper()
-                ):
-                    student = None
-                else:
-                    student = student_by_id
-            else:
-                student = student_by_id or student_by_roll or student_by_ble_roll
-            captured_at = _parse_time(detection.captured_at)
-            if (
-                detection.rssi < -80
-                or not student
-                or not student.get("student_id")
-                or not captured_at
-                or not session_start
-                or captured_at < session_start
-                or captured_at > now + timedelta(minutes=5)
-                or (session_end and captured_at > session_end)
-                or not _valid_reverse_beacon_ble_proof(
-                    conn, backend, college_id, student, session, detection
-                )
-                or not _valid_reverse_beacon_device_signature(conn, backend, student, session, detection)
-            ):
-                skipped_count += 1
-                continue
-            normalized_student_id = str(student["student_id"]).strip().upper()
-            if normalized_student_id in seen_student_ids:
-                already_present_count += 1
-                continue
-            seen_student_ids.add(normalized_student_id)
-            existing = backend["db_exec"](
-                conn,
-                """
-                SELECT status, method FROM attendance_v2_records
-                WHERE college_id = ? AND session_id = ? AND UPPER(student_id) = ?
-                """,
-                (college_id, session["id"], normalized_student_id),
-            ).fetchone()
-            if existing and str(existing["status"]).upper() == "PRESENT":
-                already_present_count += 1
-                continue
-            if existing and existing["method"] == "MANUAL_OVERRIDE":
-                skipped_count += 1
-                continue
-            if existing:
-                backend["db_exec"](
-                    conn,
-                    """
-                    UPDATE attendance_v2_records
-                    SET status = 'PRESENT', method = 'ESP_REVERSE_BEACON',
-                        measured_rssi = ?, marked_at = ?
-                    WHERE college_id = ? AND session_id = ? AND UPPER(student_id) = ?
-                    """,
-                    (
-                        detection.rssi, detection.captured_at.strip(),
-                        college_id, session["id"], normalized_student_id,
-                    ),
-                )
-                synced_count += 1
-                continue
-            inserted = backend["db_exec"](
-                conn,
-                """
-                INSERT INTO attendance_v2_records
-                    (college_id, id, session_id, student_id, roll_no, status, method, measured_rssi, marked_at)
-                VALUES (?, ?, ?, ?, ?, 'PRESENT', 'ESP_REVERSE_BEACON', ?, ?)
-                ON CONFLICT (session_id, student_id) DO NOTHING
-                """,
-                (
-                    college_id, _new_id("REC"), session["id"], student["student_id"],
-                    student["roll_no"], detection.rssi, detection.captured_at.strip(),
-                ),
-            )
-            if inserted.rowcount == 1:
-                synced_count += 1
-            else:
-                already_present_count += 1
+        counts = _upsert_esp_reverse_detections(
+            conn, backend, college_id, session, body.detections, require_device_sig=False
+        )
         conn.commit()
         _invalidate_v2_read_cache(backend, college_id, "v2_sessions", "v2_student_sessions")
         return {
-            "synced_count": synced_count,
-            "skipped_count": skipped_count,
-            "already_present_count": already_present_count,
+            **counts,
             "session_id": session["id"],
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+@reverse_ble_router.post("/sessions/{session_id}/complete")
+def complete_reverse_beacon_session(
+    session_id: str,
+    body: CompleteSessionInput,
+    request: Request,
+    background_tasks: BackgroundTasks,
+):
+    actor = _require_roles(request, "Faculty", "Dean")
+    _require_feature(request, "class_attendance")
+    if body.session_id and body.session_id != session_id:
+        raise HTTPException(status_code=422, detail="The payload session_id does not match the URL.")
+    if len(body.detections) > 200:
+        raise HTTPException(status_code=400, detail="A batch must contain at most 200 attendance detections.")
+
+    backend = request.app.state.attendance_v2_backend
+    college_id = backend["ACTIVE_COLLEGE_ID"].get()
+    conn = backend["get_conn"]()
+    try:
+        session = _get_session(conn, backend, session_id)
+        if session["scope"] != "CLASS":
+            raise HTTPException(status_code=400, detail="Only class attendance sessions can be completed via this route.")
+        if (
+            str(actor["role"]).upper() != "DEAN"
+            and str(session["created_by"]).upper() != str(actor["user_id"]).upper()
+        ):
+            raise HTTPException(status_code=403, detail="Only the session owner or Dean can complete this session.")
+
+        beacon = _beacon(conn, backend, session["beacon_id"], "CLASS")
+        if body.room_code:
+            room_code_matches = (
+                str(beacon["name"]).casefold() == body.room_code.strip().casefold()
+                or str(beacon["beacon_code"]).casefold() == body.room_code.strip().casefold()
+            )
+            if not room_code_matches:
+                raise HTTPException(status_code=403, detail="The room code does not match this attendance session.")
+
+        if body.session_nonce and str(session.get("session_nonce") or "") != body.session_nonce:
+            raise HTTPException(status_code=403, detail="The session nonce does not match this attendance session.")
+
+        if body.esp_batch_sig:
+            if not body.session_nonce:
+                raise HTTPException(status_code=403, detail="The session nonce is required to verify the batch signature.")
+            effective_room_code = (body.room_code or str(beacon["name"])).strip()
+            room_secret = _ensure_room_secret(conn, backend, beacon)
+            expected_signature = _reverse_beacon_batch_signature(
+                room_secret, effective_room_code, body.session_nonce, body.detections
+            )
+            if not hmac.compare_digest(expected_signature, body.esp_batch_sig.lower()):
+                raise HTTPException(status_code=403, detail="The ESP32 batch signature is invalid.")
+
+        was_completed = str(session.get("status") or "").upper() == "COMPLETED"
+        counts = {"synced_count": 0, "skipped_count": 0, "already_present_count": 0}
+        if body.detections:
+            counts = _upsert_esp_reverse_detections(
+                conn,
+                backend,
+                college_id,
+                session,
+                body.detections,
+                require_device_sig=not bool(body.esp_batch_sig),
+            )
+
+        _close_session(conn, backend, session, final_status="COMPLETED")
+        report = _report_data(conn, backend, session)
+        summary_rows = backend["db_exec"](
+            conn,
+            """
+            SELECT status, COUNT(*) AS count
+            FROM attendance_v2_records
+            WHERE college_id = ? AND session_id = ?
+            GROUP BY status
+            """,
+            (college_id, session_id),
+        ).fetchall()
+        counts_by_status = {str(row["status"]).upper(): int(row["count"]) for row in summary_rows}
+        present_count = counts_by_status.get("PRESENT", 0)
+        absent_count = counts_by_status.get("ABSENT", 0)
+        conn.commit()
+        _invalidate_esp32_cache(backend, college_id)
+        _invalidate_v2_read_cache(backend, college_id, "v2_sessions", "v2_student_sessions")
+        email_queued = bool(
+            not was_completed and report and report.get("report_email_verified") and report.get("report_email")
+        )
+        if email_queued:
+            background_tasks.add_task(_email_report_safely, report)
+        return {
+            "success": True,
+            "idempotent": was_completed,
+            "session_id": session_id,
+            "status": "COMPLETED",
+            "present_count": present_count,
+            "absent_count": absent_count,
+            **counts,
+            "beacons_mask": body.beacons_mask,
+            "report_available": bool(report),
+            "report_queued": email_queued,
+            "report_email_verified": bool(report and report.get("report_email_verified")),
         }
     except Exception:
         conn.rollback()

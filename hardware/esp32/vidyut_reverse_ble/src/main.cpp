@@ -1314,6 +1314,7 @@ String serializeReverseBatch(const std::map<uint32_t, AttendanceRecord> &snapsho
   response["esp_batch_sig"] = signature;
   response["room_code"] = roomCode;
   response["session_nonce"] = sessionNonce;
+  response["beacons_mask"] = session.beaconsMask;
   String output;
   serializeJson(response, output);
   return output;
@@ -1335,6 +1336,22 @@ void sendReverseControl(const char *status, const char *error = nullptr,
   controlCharacteristic->setValue(output);
   if (!controlCharacteristic->indicate()) {
     controlCharacteristic->notify();
+  }
+}
+
+void emitChainStatusNotification() {
+  if (!controlCharacteristic || !bleServer || bleServer->getConnectedCount() == 0) {
+    return;
+  }
+  JsonDocument eventDoc;
+  eventDoc["event"] = "CHAIN_STATUS";
+  eventDoc["session_id"] = session.id;
+  eventDoc["beacons_mask"] = session.beaconsMask;
+  String output;
+  serializeJson(eventDoc, output);
+  controlCharacteristic->setValue(output);
+  if (!controlCharacteristic->notify()) {
+    controlCharacteristic->indicate();
   }
 }
 
@@ -1531,6 +1548,12 @@ void prepareReverseBatch(const JsonDocument &command) {
     sendReverseControl("ERROR", "The requested reverse-beacon session is not active.");
     return;
   }
+  if ((command["stop_chain"] | false) && session.active) {
+    stopScanner();
+    session.active = false;
+    chainStartRetriesRemaining = 0;
+    propagateChainStop(session.id, 1);
+  }
   pendingDumpRecords = recordSnapshot();
   pendingDumpSignature = "";
   pendingDumpJson = serializeReverseBatch(
@@ -1620,6 +1643,16 @@ void processReverseControlMessage(const String &message) {
   const String action = command["cmd"] | "";
   if (action == "ACTIVATE_SESSION") {
     activateReverseSession(command);
+  } else if (action == "STOP_SESSION") {
+    if (session.id.isEmpty() || String(command["session_id"] | "") != session.id) {
+      sendReverseControl("ERROR", "The requested reverse-beacon session is not active.");
+      return;
+    }
+    stopScanner();
+    session.active = false;
+    chainStartRetriesRemaining = 0;
+    propagateChainStop(session.id, 1);
+    sendReverseControl("OK", nullptr, 0, "", session.id);
   } else if (action == "DUMP_BATCH") {
     prepareReverseBatch(command);
   } else if (action == "CONTINUE_BATCH") {
@@ -2126,10 +2159,14 @@ void handleEspNowPacket(const EspNowRxItem &rx) {
     } else if (kNodeRole == 1) {
       const uint8_t ackRole = pkt.body.ack.ackRole;
       if (ackRole >= 1 && ackRole <= 3) {
+        const uint8_t prevMask = session.beaconsMask;
         session.beaconsMask |= static_cast<uint8_t>(1U << (ackRole - 1U));
         Serial.printf("[CHAIN] CHAIN_ACK from Beacon %u; beacons_mask=0x%02x\n",
             static_cast<unsigned>(ackRole),
             static_cast<unsigned>(session.beaconsMask));
+        if (session.beaconsMask != prevMask) {
+          emitChainStatusNotification();
+        }
       }
     }
     return;

@@ -8,6 +8,7 @@
   "background_color": "#FAFAFB",
   "theme_color": "#FFFFFF",
   "orientation": "portrait-primary",
+  "prefer_related_applications": false,
   "icons": [
     {
       "src": "/vidyut-os-mark.svg",

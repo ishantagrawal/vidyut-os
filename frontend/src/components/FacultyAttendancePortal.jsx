@@ -1,12 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { motion } from 'framer-motion';
-import { CloudUpload, RefreshCw, WifiOff } from 'lucide-react';
+import { CheckCircle2, Radio, RefreshCw, WifiOff } from 'lucide-react';
 import { apiFetch } from '../api';
-import { enqueueOfflineMutation, getOfflineQueueCount, replayOfflineQueue } from '../utils/offlineQueue';
+import { getOfflineQueueCount, replayOfflineQueue } from '../utils/offlineQueue';
 import {
   acknowledgeReverseBeaconBatch,
+  addClassroomBleListener,
   scanClassroomBeacons,
+  startBatchReadyListener,
+  stopBatchReadyListener,
   writeReverseBeaconActivation,
   readReverseBeaconBatch,
 } from '../utils/classroomBle';
@@ -14,7 +17,48 @@ import { Button, Card, StatusPill } from './ui/DesignSystem';
 import { FacultyAttendanceReports } from './AttendanceOnlyPortals';
 
 const FACULTY_QUERY_INTERVAL_MS = 4000;
-const SYNC_BATCH_PATH = '/api/attendance-v2/faculty/sync-esp-batch';
+const SESSION_DURATION_MINUTES = 10;
+const PENDING_ATT_PREFIX = 'pending_att_';
+
+function countActiveBeacons(mask) {
+  const normalized = (Number(mask) || 0) & 0x07;
+  if (normalized === 0) return 1;
+  let count = 0;
+  for (let bit = 0; bit < 3; bit += 1) {
+    if ((normalized & (1 << bit)) !== 0) count += 1;
+  }
+  return count;
+}
+
+function formatCountdown(totalSeconds) {
+  const safe = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const mins = String(Math.floor(safe / 60)).padStart(2, '0');
+  const secs = String(safe % 60).padStart(2, '0');
+  return `${mins}:${secs}`;
+}
+
+function listPendingAttendancePayloads() {
+  const items = [];
+  try {
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith(PENDING_ATT_PREFIX)) continue;
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      try {
+        const payload = JSON.parse(raw);
+        if (payload && typeof payload === 'object') {
+          items.push({ key, sessionId: key.slice(PENDING_ATT_PREFIX.length), payload });
+        }
+      } catch {
+        // Ignore corrupted entries rather than blocking other pending submissions.
+      }
+    }
+  } catch {
+    // localStorage unavailable.
+  }
+  return items;
+}
 
 function buildRoomActivationPayload(source) {
   if (!source || typeof source !== 'object') return null;
@@ -112,6 +156,11 @@ export default function FacultyAttendancePortal({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [offlineQueueCount, setOfflineQueueCount] = useState(0);
+  const [pendingCompletionsCount, setPendingCompletionsCount] = useState(() => listPendingAttendancePayloads().length);
+  const [beaconsMask, setBeaconsMask] = useState(1);
+  const [remainingSeconds, setRemainingSeconds] = useState(SESSION_DURATION_MINUTES * 60);
+  const autoCompletedSessionsRef = useRef(new Set());
+  const completingSessionRef = useRef(false);
 
   const queryKey = useMemo(
     () => ['faculty', 'attendance-v2', facultyId, apiUrl],
@@ -233,11 +282,72 @@ export default function FacultyAttendancePortal({
 
   const refreshQueueCount = useCallback(async () => {
     setOfflineQueueCount(await getOfflineQueueCount());
+    setPendingCompletionsCount(listPendingAttendancePayloads().length);
   }, []);
+
+  const submitCompletionPayload = useCallback(async (sessionId, payload) => {
+    const response = await apiFetch(
+      `${apiUrl}/api/attendance/sessions/${encodeURIComponent(sessionId)}/complete`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        suppressNetworkErrorBanner: true,
+      },
+    );
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = new Error(result.detail || `Attendance completion failed (${response.status}).`);
+      error.status = response.status;
+      throw error;
+    }
+    return result;
+  }, [apiUrl]);
+
+  const flushPendingCompletions = useCallback(async () => {
+    if (!apiUrl || navigator.onLine === false) return 0;
+    const pendingItems = listPendingAttendancePayloads();
+    if (!pendingItems.length) {
+      setPendingCompletionsCount(0);
+      return 0;
+    }
+    let flushedCount = 0;
+    for (const item of pendingItems) {
+      const targetSessionId = item.payload?.session_id || item.sessionId;
+      if (!targetSessionId) continue;
+      try {
+        await submitCompletionPayload(targetSessionId, item.payload);
+        localStorage.removeItem(item.key);
+        flushedCount += 1;
+      } catch (err) {
+        if (err?.status && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429) {
+          localStorage.removeItem(item.key);
+        }
+      }
+    }
+    setPendingCompletionsCount(listPendingAttendancePayloads().length);
+    if (flushedCount > 0) {
+      await queryClient.invalidateQueries({ queryKey });
+      await refetch();
+      setNotice(`Auto-submitted ${flushedCount} pending offline attendance session${flushedCount === 1 ? '' : 's'}.`);
+    }
+    return flushedCount;
+  }, [apiUrl, queryClient, queryKey, refetch, submitCompletionPayload]);
 
   useEffect(() => {
     void refreshQueueCount();
-  }, [refreshQueueCount]);
+    if (navigator.onLine !== false) {
+      void flushPendingCompletions();
+    }
+    const handleOnline = () => {
+      void replayOfflineQueue().then(() => refreshQueueCount());
+      void flushPendingCompletions();
+    };
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [flushPendingCompletions, refreshQueueCount]);
 
   const startSession = async () => {
     if (!selectedCourse || !selectedBeacon || !selectedNode?.deviceAddress) {
@@ -265,7 +375,7 @@ export default function FacultyAttendancePortal({
             year: selectedGroup.year,
             division: selectedGroup.division,
           } : {}),
-          duration_minutes: 5,
+          duration_minutes: SESSION_DURATION_MINUTES,
         }),
       });
       const responseData = await response.json().catch(() => ({}));
@@ -304,11 +414,13 @@ export default function FacultyAttendancePortal({
         throw new Error('The server did not return a complete signed room activation.');
       }
       startedSession = signedActivation;
-      await writeReverseBeaconActivation({
+      const activationResult = await writeReverseBeaconActivation({
         deviceAddress: selectedNode.deviceAddress,
         activationPayload: bleActivationPayload,
         minRssi: -80,
       });
+      setBeaconsMask(Number(activationResult?.beacons_mask || 1));
+      setRemainingSeconds(SESSION_DURATION_MINUTES * 60);
       setActiveSession({
         ...signedActivation,
         sessionId,
@@ -319,7 +431,7 @@ export default function FacultyAttendancePortal({
         deviceAddress: selectedNode.deviceAddress,
         startedAt: Date.parse(signedActivation.started_at || new Date().toISOString()),
       });
-      setNotice(`Attendance started in ${signedActivation.room_code}.`);
+      setNotice(`Attendance started in ${signedActivation.room_code} (10-minute session).`);
       await queryClient.invalidateQueries({ queryKey });
     } catch (startError) {
       if (startedSession?.id) {
@@ -344,7 +456,7 @@ export default function FacultyAttendancePortal({
     }
   };
 
-  const syncRoomBatch = async () => {
+  const endAndSubmitNow = useCallback(async ({ stopChain = true, trigger = 'manual' } = {}) => {
     const sessionId = effectiveSession?.sessionId || effectiveSession?.session_id || effectiveSession?.id;
     const roomCode = effectiveSession?.room_code || effectiveSession?.roomId;
     const sessionNonce = effectiveSession?.session_nonce;
@@ -352,7 +464,10 @@ export default function FacultyAttendancePortal({
       setError('The active session is missing its signed room activation. Refresh the session and try again.');
       return;
     }
-    setLoading('sync');
+    if (completingSessionRef.current) return;
+    completingSessionRef.current = true;
+    autoCompletedSessionsRef.current.add(sessionId);
+    setLoading('submit');
     setError('');
     setNotice('');
     try {
@@ -362,11 +477,11 @@ export default function FacultyAttendancePortal({
         sessionId,
         sessionNonce,
         minRssi: -80,
+        stopChain,
       });
-      if (!Array.isArray(batch.detections) || !batch.detections.length) {
-        setNotice('No verified student detections are waiting in this room.');
-        return;
-      }
+      const resolvedMask = Number(batch.beacons_mask ?? beaconsMask ?? 1);
+      setBeaconsMask(resolvedMask);
+      const detections = Array.isArray(batch.detections) ? batch.detections : [];
       const payload = {
         session_id: sessionId,
         room_code: roomCode,
@@ -375,16 +490,15 @@ export default function FacultyAttendancePortal({
           : undefined,
         session_nonce: sessionNonce,
         esp_batch_sig: batch.esp_batch_sig,
-        detections: batch.detections,
+        beacons_mask: resolvedMask,
+        detections,
       };
-      const body = JSON.stringify(payload);
-      const enqueue = async () => {
-        await enqueueOfflineMutation({
-          url: `${apiUrl}${SYNC_BATCH_PATH}`,
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body,
-        });
+
+      // Always persist pulled batch locally before attempting network submission.
+      localStorage.setItem(`${PENDING_ATT_PREFIX}${sessionId}`, JSON.stringify(payload));
+      setPendingCompletionsCount(listPendingAttendancePayloads().length);
+
+      try {
         await acknowledgeReverseBeaconBatch({
           deviceAddress,
           sessionId,
@@ -392,56 +506,160 @@ export default function FacultyAttendancePortal({
           batchAckSig: batch.esp_batch_sig,
           minRssi: -80,
         });
-        await refreshQueueCount();
+      } catch {
+        // Ignore if beacon already disconnected; payload is safely persisted in localStorage.
+      }
+
+      await stopBatchReadyListener().catch(() => {});
+
+      const clearSessionUi = () => {
+        if (effectiveSession?.course_id) setCourseId(effectiveSession.course_id);
+        if (effectiveSession?.beacon_id) setBeaconId(effectiveSession.beacon_id);
+        if (effectiveSession?.department && effectiveSession?.year && effectiveSession?.division) {
+          setGroupKey(`${effectiveSession.department}|${effectiveSession.year}|${effectiveSession.division}`);
+        }
+        setActiveSession(null);
+        queryClient.setQueryData(queryKey, (current) => current && ({
+          ...current,
+          sessions: (current.sessions || []).filter(
+            (item) => (item.session_id || item.id) !== sessionId,
+          ),
+        }));
       };
 
       if (navigator.onLine === false) {
-        await enqueue();
-        setNotice(`Saved ${batch.detections.length} detections on this phone for sync when online.`);
+        clearSessionUi();
+        setNotice(
+          `Saved ${detections.length} detection${detections.length === 1 ? '' : 's'} offline. Will auto-submit when internet returns.`,
+        );
         return;
       }
-      let response;
+
       try {
-        response = await apiFetch(`${apiUrl}${SYNC_BATCH_PATH}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body,
-          suppressNetworkErrorBanner: true,
-        });
+        const result = await submitCompletionPayload(sessionId, payload);
+        localStorage.removeItem(`${PENDING_ATT_PREFIX}${sessionId}`);
+        setPendingCompletionsCount(listPendingAttendancePayloads().length);
+        clearSessionUi();
+        await queryClient.invalidateQueries({ queryKey });
+        await refetch();
+        const present = Number(result.present_count ?? 0);
+        const absent = Number(result.absent_count ?? 0);
+        setNotice(
+          `${trigger === 'auto' ? 'Session auto-submitted' : 'Attendance submitted'}: ${present} present, ${absent} absent.`,
+        );
       } catch (networkError) {
-        if (!(networkError instanceof TypeError) && navigator.onLine !== false) throw networkError;
-        await enqueue();
-        setNotice(`Saved ${batch.detections.length} detections on this phone for sync when online.`);
-        return;
-      }
-      const result = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        if (response.status >= 500) {
-          await enqueue();
-          setNotice(`Server unavailable. Saved ${batch.detections.length} detections for retry.`);
+        const isRetriable = navigator.onLine === false
+          || networkError instanceof TypeError
+          || (networkError?.status && networkError.status >= 500);
+        if (isRetriable) {
+          clearSessionUi();
+          setNotice(
+            `Saved ${detections.length} detection${detections.length === 1 ? '' : 's'} locally. Will auto-submit when internet returns.`,
+          );
           return;
         }
-        throw new Error(result.detail || `Batch sync failed (${response.status}).`);
+        throw networkError;
       }
-      await acknowledgeReverseBeaconBatch({
-        deviceAddress,
-        sessionId,
-        sessionNonce,
-        batchAckSig: batch.esp_batch_sig,
-        minRssi: -80,
-      });
-      await refreshQueueCount();
-      await queryClient.invalidateQueries({ queryKey });
-      await refetch();
-      setNotice(
-        `Synced ${result.synced_count} students; ${result.already_present_count} already present; ${result.skipped_count} skipped.`,
-      );
-    } catch (syncError) {
-      setError(syncError.message || 'Room batch sync failed.');
+    } catch (submitError) {
+      if (trigger !== 'manual') {
+        autoCompletedSessionsRef.current.delete(sessionId);
+      }
+      setError(submitError.message || 'Could not pull and submit classroom attendance.');
     } finally {
+      completingSessionRef.current = false;
       setLoading('');
     }
-  };
+  }, [
+    beaconsMask,
+    effectiveSession,
+    queryClient,
+    queryKey,
+    refetch,
+    resolveRoomDeviceAddress,
+    submitCompletionPayload,
+  ]);
+
+  useEffect(() => {
+    const sessionId = effectiveSession?.sessionId || effectiveSession?.session_id || effectiveSession?.id;
+    if (!sessionId) {
+      setRemainingSeconds(SESSION_DURATION_MINUTES * 60);
+      return undefined;
+    }
+
+    const computeRemaining = () => {
+      const expiresMs = effectiveSession?.expires_at ? Date.parse(effectiveSession.expires_at) : NaN;
+      const fallbackEndMs = (
+        effectiveSession?.startedAt
+        || (effectiveSession?.started_at ? Date.parse(effectiveSession.started_at) : Date.now())
+      ) + SESSION_DURATION_MINUTES * 60 * 1000;
+      const targetMs = Number.isFinite(expiresMs) ? expiresMs : fallbackEndMs;
+      return Math.max(0, Math.ceil((targetMs - Date.now()) / 1000));
+    };
+
+    const initial = computeRemaining();
+    setRemainingSeconds(initial);
+    if (initial === 0 && !autoCompletedSessionsRef.current.has(sessionId)) {
+      void endAndSubmitNow({ stopChain: true, trigger: 'auto' });
+    }
+
+    const timer = window.setInterval(() => {
+      const next = computeRemaining();
+      setRemainingSeconds(next);
+      if (next <= 0 && !autoCompletedSessionsRef.current.has(sessionId)) {
+        window.clearInterval(timer);
+        void endAndSubmitNow({ stopChain: true, trigger: 'auto' });
+      }
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, [effectiveSession, endAndSubmitNow]);
+
+  useEffect(() => {
+    const sessionId = effectiveSession?.sessionId || effectiveSession?.session_id || effectiveSession?.id;
+    if (!sessionId) return undefined;
+
+    let batchReadyHandle = null;
+    let chainStatusHandle = null;
+    let cancelled = false;
+
+    const attachListeners = async () => {
+      batchReadyHandle = await addClassroomBleListener('batchReady', (event) => {
+        if (cancelled) return;
+        if (event?.session_id && event.session_id !== sessionId) return;
+        if (event?.beacons_mask != null) {
+          setBeaconsMask(Number(event.beacons_mask));
+        }
+        if (!autoCompletedSessionsRef.current.has(sessionId)) {
+          void endAndSubmitNow({ stopChain: false, trigger: 'auto' });
+        }
+      });
+      chainStatusHandle = await addClassroomBleListener('chainStatus', (event) => {
+        if (cancelled) return;
+        if (event?.session_id && event.session_id !== sessionId) return;
+        if (event?.beacons_mask != null) {
+          setBeaconsMask(Number(event.beacons_mask));
+        }
+      });
+      if (effectiveSession?.deviceAddress) {
+        const status = await startBatchReadyListener({
+          deviceAddress: effectiveSession.deviceAddress,
+          minRssi: -80,
+        }).catch(() => null);
+        if (!cancelled && status?.beacons_mask != null) {
+          setBeaconsMask(Number(status.beacons_mask));
+        }
+      }
+    };
+
+    void attachListeners();
+
+    return () => {
+      cancelled = true;
+      void batchReadyHandle?.remove?.();
+      void chainStatusHandle?.remove?.();
+      void stopBatchReadyListener().catch(() => {});
+    };
+  }, [effectiveSession, endAndSubmitNow]);
 
   const resendRoomActivation = async () => {
     const sessionId = effectiveSession?.sessionId || effectiveSession?.session_id || effectiveSession?.id;
@@ -479,43 +697,11 @@ export default function FacultyAttendancePortal({
     }
   };
 
-  const closeSession = async () => {
-    const sessionId = effectiveSession?.sessionId || effectiveSession?.session_id || effectiveSession?.id;
-    if (!sessionId) return;
-    setLoading('close');
-    setError('');
-    try {
-      const response = await apiFetch(
-        `${apiUrl}/api/attendance-v2/sessions/${encodeURIComponent(sessionId)}/close`,
-        { method: 'POST' },
-      );
-      const result = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(result.detail || `Could not close the session (${response.status}).`);
-      if (effectiveSession?.course_id) setCourseId(effectiveSession.course_id);
-      if (effectiveSession?.beacon_id) setBeaconId(effectiveSession.beacon_id);
-      if (effectiveSession?.department && effectiveSession?.year && effectiveSession?.division) {
-        setGroupKey(`${effectiveSession.department}|${effectiveSession.year}|${effectiveSession.division}`);
-      }
-      setActiveSession(null);
-      queryClient.setQueryData(queryKey, (current) => current && ({
-        ...current,
-        sessions: (current.sessions || []).filter(
-          (session) => (session.session_id || session.id) !== sessionId,
-        ),
-      }));
-      setNotice(`Attendance session closed. ${Number(result.present_count || 0)} present.`);
-      await queryClient.invalidateQueries({ queryKey });
-    } catch (closeError) {
-      setError(closeError.message || 'Could not close the attendance session.');
-    } finally {
-      setLoading('');
-    }
-  };
-
   const openSessionForRoom = sessions.find((session) => (
     (session.session_id || session.id) === (effectiveSession?.sessionId || effectiveSession?.id)
   ));
   const presentCount = Number(openSessionForRoom?.present_count ?? effectiveSession?.present_count ?? 0);
+  const activeBeaconCount = countActiveBeacons(beaconsMask);
   const effectiveRoomName = effectiveSession?.room_code || effectiveSession?.roomId || selectedBeacon?.name;
 
   return (
@@ -672,14 +858,26 @@ export default function FacultyAttendancePortal({
           </>
         ) : (
           <div className="mt-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4">
-            <div className="flex min-w-0 items-center justify-between gap-3">
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
               <span className="inline-flex min-w-0 items-center gap-2 text-sm font-semibold text-emerald-700 dark:text-emerald-300">
                 <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-500" />
                 <span className="truncate">LIVE · {effectiveRoomName}</span>
+                <span className="rounded-md bg-emerald-500/15 px-1.5 py-0.5 font-mono text-xs">
+                  {formatCountdown(remainingSeconds)}
+                </span>
               </span>
-              <StatusPill className="shrink-0 whitespace-nowrap" tone="success">
-                Present: {presentCount}
-              </StatusPill>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <StatusPill
+                  className="whitespace-nowrap"
+                  tone={activeBeaconCount === 3 ? 'success' : 'warning'}
+                >
+                  <Radio className="mr-1 inline h-3 w-3" />
+                  {activeBeaconCount}/3 Beacons Active
+                </StatusPill>
+                <StatusPill className="whitespace-nowrap" tone="success">
+                  Present: {presentCount}
+                </StatusPill>
+              </div>
             </div>
             <p className="mt-4 text-sm font-semibold text-[var(--text-primary)]">
               {effectiveSession.courseCode || effectiveSession.course_code || 'Attendance'}
@@ -694,11 +892,11 @@ export default function FacultyAttendancePortal({
             <Button
               type="button"
               className="mt-4 w-full"
-              onClick={syncRoomBatch}
+              onClick={() => void endAndSubmitNow({ stopChain: true, trigger: 'manual' })}
               disabled={loading !== ''}
             >
-              <CloudUpload className="mr-2 h-4 w-4" />
-              {loading === 'sync' ? 'Syncing room batch…' : 'Sync Room Batch'}
+              <CheckCircle2 className="mr-2 h-4 w-4" />
+              {loading === 'submit' ? 'Ending & Submitting…' : 'End & Submit Now'}
             </Button>
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
               <button
@@ -709,28 +907,24 @@ export default function FacultyAttendancePortal({
               >
                 {loading === 'activation' ? 'Re-sending…' : 'Re-send Room Activation'}
               </button>
-              <Button
-                type="button"
-                variant="secondary"
-                onClick={closeSession}
-                disabled={loading !== ''}
-              >
-                {loading === 'close' ? 'Closing…' : 'Close Session'}
-              </Button>
+              <span className="text-[11px] text-[var(--text-secondary)]">
+                Auto-submits at 00:00
+              </span>
             </div>
           </div>
         )}
-        {offlineQueueCount > 0 && (
+        {(offlineQueueCount + pendingCompletionsCount) > 0 && (
           <div className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs">
             <span className="inline-flex items-center gap-2 text-amber-800 dark:text-amber-300">
               <WifiOff className="h-4 w-4" />
-              {offlineQueueCount} batch{offlineQueueCount === 1 ? '' : 'es'} waiting to sync
+              {offlineQueueCount + pendingCompletionsCount} session{(offlineQueueCount + pendingCompletionsCount) === 1 ? '' : 's'} waiting to sync
             </span>
             <Button
               type="button"
               variant="secondary"
               onClick={async () => {
                 await replayOfflineQueue();
+                await flushPendingCompletions();
                 await refreshQueueCount();
                 await refetch();
               }}

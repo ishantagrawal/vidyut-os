@@ -525,3 +525,172 @@ def test_faculty_active_sessions_and_reports_tolerate_deleted_beacon(reverse_bea
     )
     assert report is not None
     assert report["beacon_name"] == "BEACON-1"
+
+
+def test_complete_session_marks_remaining_absent_and_is_idempotent(reverse_beacon, monkeypatch):
+    raw_connection, request, created_at, now = reverse_beacon
+    raw_connection.execute(
+        "INSERT INTO users (college_id, user_id, role, full_name) VALUES (?, 'STU-102', 'Student', 'Student Two')",
+        (COLLEGE_ID,),
+    )
+    raw_connection.execute(
+        """
+        INSERT INTO attendance_v2_course_enrollments
+            (college_id, tenant_id, id, course_id, student_id, roll_no, student_name, created_at)
+        VALUES (?, ?, 'ENROLLMENT-2', 'COURSE-1', 'STU-102', '102', 'Student Two', ?)
+        """,
+        (COLLEGE_ID, COLLEGE_ID, created_at),
+    )
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    public_key = private_key.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    raw_connection.execute(
+        """
+        INSERT INTO attendance_v2_student_devices
+            (college_id, student_id, webauthn_credential_id, public_key_cbor,
+             reference_face_embedding_enc, ble_secret_enc, locked_at, approved_by)
+        VALUES (?, ?, 'KEY-1', ?, 'encrypted-reference', '', ?, 'FAC-1')
+        """,
+        (
+            COLLEGE_ID, STUDENT_ID, base64.b64encode(public_key).decode("ascii"),
+            now.isoformat(timespec="seconds"),
+        ),
+    )
+    raw_connection.commit()
+    monkeypatch.setattr(attendance_v2, "_report_data", lambda *_args: None)
+
+    detection = _detection(now)
+    message = "|".join((
+        SESSION_ID,
+        "session-nonce-for-testing",
+        STUDENT_ID,
+        ROLL_NO,
+        str(detection.rssi),
+        detection.captured_at,
+    ))
+    signature = private_key.sign(message.encode("utf-8"), ec.ECDSA(hashes.SHA256()))
+    detection.device_sig = base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii")
+
+    body = attendance_v2.CompleteSessionInput(
+        session_id=SESSION_ID,
+        room_code=ROOM_CODE,
+        session_nonce="session-nonce-for-testing",
+        esp_batch_sig=attendance_v2._reverse_beacon_batch_signature(
+            ROOM_SECRET, ROOM_CODE, "session-nonce-for-testing", [detection]
+        ),
+        beacons_mask=7,
+        detections=[detection],
+    )
+
+    first = attendance_v2.complete_reverse_beacon_session(
+        SESSION_ID, body, request, BackgroundTasks()
+    )
+    assert first["success"] is True
+    assert first["idempotent"] is False
+    assert first["status"] == "COMPLETED"
+    assert first["present_count"] == 1
+    assert first["absent_count"] == 1
+    assert first["beacons_mask"] == 7
+
+    # Offline retry must remain idempotent and never create duplicate rows.
+    second = attendance_v2.complete_reverse_beacon_session(
+        SESSION_ID, body, request, BackgroundTasks()
+    )
+    assert second["success"] is True
+    assert second["idempotent"] is True
+    assert second["status"] == "COMPLETED"
+    assert second["present_count"] == 1
+    assert second["absent_count"] == 1
+    assert raw_connection.execute(
+        "SELECT COUNT(*) FROM attendance_v2_records WHERE session_id = ?",
+        (SESSION_ID,),
+    ).fetchone()[0] == 2
+    assert raw_connection.execute(
+        "SELECT status FROM attendance_v2_sessions WHERE id = ?",
+        (SESSION_ID,),
+    ).fetchone()[0] == "COMPLETED"
+
+
+def test_complete_session_enforces_faculty_ownership_and_ecdsa_signature(reverse_beacon, monkeypatch):
+    raw_connection, request, _created_at, now = reverse_beacon
+    monkeypatch.setattr(attendance_v2, "_report_data", lambda *_args: None)
+
+    other_faculty_request = Request({
+        "type": "http",
+        "method": "POST",
+        "path": f"/api/attendance/sessions/{SESSION_ID}/complete",
+        "headers": [],
+        "query_string": b"",
+        "app": request.app,
+    })
+    other_faculty_request.state.college_id = COLLEGE_ID
+    other_faculty_request.state.user = {"user_id": "FAC-OTHER", "role": "Faculty"}
+    other_faculty_request.state.tenant = {"modules": {"class_attendance": True}}
+
+    empty_body = attendance_v2.CompleteSessionInput(session_id=SESSION_ID)
+    with pytest.raises(HTTPException) as owner_err:
+        attendance_v2.complete_reverse_beacon_session(
+            SESSION_ID, empty_body, other_faculty_request, BackgroundTasks()
+        )
+    assert owner_err.value.status_code == 403
+
+    # Detection without esp_batch_sig and with invalid/missing ECDSA signature must not mark PRESENT.
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    public_key = private_key.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    raw_connection.execute(
+        """
+        INSERT INTO attendance_v2_student_devices
+            (college_id, student_id, webauthn_credential_id, public_key_cbor,
+             reference_face_embedding_enc, ble_secret_enc, locked_at, approved_by)
+        VALUES (?, ?, 'KEY-1', ?, 'encrypted-reference', '', ?, 'FAC-1')
+        """,
+        (
+            COLLEGE_ID, STUDENT_ID, base64.b64encode(public_key).decode("ascii"),
+            now.isoformat(timespec="seconds"),
+        ),
+    )
+    raw_connection.commit()
+
+    bad_det = _detection(now)
+    bad_det.device_sig = base64.urlsafe_b64encode(b"bad-sig" * 8).rstrip(b"=").decode("ascii")
+    bad_body = attendance_v2.CompleteSessionInput(
+        session_id=SESSION_ID,
+        room_code=ROOM_CODE,
+        session_nonce="session-nonce-for-testing",
+        detections=[bad_det],
+    )
+    result = attendance_v2.complete_reverse_beacon_session(
+        SESSION_ID, bad_body, request, BackgroundTasks()
+    )
+    assert result["status"] == "COMPLETED"
+    assert result["present_count"] == 0
+    assert result["absent_count"] == 1
+    assert result["skipped_count"] == 1
+
+
+def test_start_session_supports_10_minute_duration(reverse_beacon):
+    raw_connection, request, _created_at, _now = reverse_beacon
+    raw_connection.execute(
+        "DELETE FROM attendance_v2_sessions WHERE college_id = ? AND id = ?",
+        (COLLEGE_ID, SESSION_ID),
+    )
+    raw_connection.commit()
+    response = attendance_v2.start_session(
+        attendance_v2.SessionInput(
+            scope="CLASS",
+            beacon_id="BEACON-1",
+            course_id="COURSE-1",
+            duration_minutes=10,
+        ),
+        request,
+    )
+    assert response["status"] == "OPEN"
+    assert response["expires_at"]
+    started = attendance_v2._parse_time(response["started_at"])
+    expires = attendance_v2._parse_time(response["expires_at"])
+    assert int((expires - started).total_seconds()) == 600

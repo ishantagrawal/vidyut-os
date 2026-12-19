@@ -84,6 +84,9 @@ public class ClassroomBlePlugin extends Plugin {
     private static final ParcelUuid SERVICE_DATA_564F = ParcelUuid.fromString("0000564f-0000-1000-8000-00805f9b34fb");
     private static final UUID CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Object sessionMonitorLock = new Object();
+    private BluetoothGatt sessionMonitorGatt;
+    private String sessionMonitorAddress = "";
 
     @PluginMethod
     public void scanClassroomBeacons(PluginCall call) {
@@ -314,6 +317,95 @@ public class ClassroomBlePlugin extends Plugin {
         executeGatt(call, "timesync");
     }
 
+    @PluginMethod
+    public void startBatchReadyListener(PluginCall call) {
+        if (!ensurePermissions(call, "startBatchListenerAfterPermission")) return;
+        executeGatt(call, "reverse_listen");
+    }
+
+    @PluginMethod
+    public void stopBatchReadyListener(PluginCall call) {
+        closeSessionMonitorGatt();
+        JSObject result = new JSObject();
+        result.put("stopped", true);
+        call.resolve(result);
+    }
+
+    @PermissionCallback
+    private void startBatchListenerAfterPermission(PluginCall call) {
+        if (!hasPermissions()) {
+            rejectMissingPermissions(call);
+            return;
+        }
+        executeGatt(call, "reverse_listen");
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        closeSessionMonitorGatt();
+        super.handleOnDestroy();
+    }
+
+    private void closeSessionMonitorGatt() {
+        BluetoothGatt toClose;
+        synchronized (sessionMonitorLock) {
+            toClose = sessionMonitorGatt;
+            sessionMonitorGatt = null;
+            sessionMonitorAddress = "";
+        }
+        if (toClose != null) {
+            try {
+                toClose.disconnect();
+                toClose.close();
+            } catch (SecurityException ignored) {
+                android.util.Log.w("ClassroomBle", "BLE disconnect permission was revoked.");
+            }
+        }
+    }
+
+    private void handOffSessionMonitor(String address, BluetoothGatt gatt) {
+        BluetoothGatt previous;
+        synchronized (sessionMonitorLock) {
+            previous = sessionMonitorGatt;
+            sessionMonitorGatt = gatt;
+            sessionMonitorAddress = address == null ? "" : address;
+        }
+        if (previous != null && previous != gatt) {
+            try {
+                previous.disconnect();
+                previous.close();
+            } catch (SecurityException ignored) {
+                android.util.Log.w("ClassroomBle", "BLE disconnect permission was revoked.");
+            }
+        }
+    }
+
+    private void handleControlEventJson(String deviceAddress, String rawText) {
+        if (rawText == null || !rawText.startsWith("{")) return;
+        try {
+            JSONObject json = new JSONObject(rawText);
+            String eventName = json.optString("event", "");
+            if ("BATCH_READY".equals(eventName)) {
+                JSObject payload = new JSObject();
+                payload.put("event", "BATCH_READY");
+                payload.put("session_id", json.optString("session_id", ""));
+                payload.put("beacons_mask", json.optInt("beacons_mask", 1));
+                payload.put("record_count", json.optInt("record_count", 0));
+                payload.put("deviceAddress", deviceAddress == null ? "" : deviceAddress);
+                notifyListeners("batchReady", payload);
+            } else if ("CHAIN_STATUS".equals(eventName)) {
+                JSObject payload = new JSObject();
+                payload.put("event", "CHAIN_STATUS");
+                payload.put("session_id", json.optString("session_id", ""));
+                payload.put("beacons_mask", json.optInt("beacons_mask", 1));
+                payload.put("deviceAddress", deviceAddress == null ? "" : deviceAddress);
+                notifyListeners("chainStatus", payload);
+            }
+        } catch (JSONException ignored) {
+            // Non-event control payload handled by normal indication latch.
+        }
+    }
+
     @PermissionCallback
     private void syncClockAfterPermission(PluginCall call) {
         if (!hasPermissions()) {
@@ -472,11 +564,15 @@ public class ClassroomBlePlugin extends Plugin {
     private void executeGatt(PluginCall call, String operation) {
         new Thread(() -> {
             BluetoothGatt gatt = null;
+            boolean keepGattOpen = false;
             try {
                 BluetoothLeScanner scanner = getScanner(call);
                 if (scanner == null) return;
                 String address = call.getString("deviceAddress", "");
                 if (address.isEmpty()) throw new IllegalArgumentException("deviceAddress is required.");
+                if (operation.startsWith("reverse_")) {
+                    closeSessionMonitorGatt();
+                }
                 int minimumRssi = call.getInt(
                     "minRssi",
                     ("checkin".equals(operation) || operation.startsWith("reverse_")) ? -80 : -68
@@ -490,7 +586,17 @@ public class ClassroomBlePlugin extends Plugin {
                 BluetoothAdapter adapter = manager == null ? null : manager.getAdapter();
                 if (adapter == null) throw new IllegalStateException("Bluetooth adapter is unavailable.");
                 BluetoothDevice device = adapter.getRemoteDevice(address);
-                GattState state = new GattState(operation);
+                GattState state = new GattState(operation, value -> {
+                    String cleaned = decodeUtf8Trimmed(value);
+                    handleControlEventJson(address, cleaned);
+                }, () -> {
+                    synchronized (sessionMonitorLock) {
+                        if (sessionMonitorGatt != null && address.equals(sessionMonitorAddress)) {
+                            sessionMonitorGatt = null;
+                            sessionMonitorAddress = "";
+                        }
+                    }
+                });
                 gatt = device.connectGatt(getContext(), false, state, BluetoothDevice.TRANSPORT_LE);
                 state.gatt = gatt;
                 if (!state.connected.await(12, TimeUnit.SECONDS) || !state.connectionReady) {
@@ -525,7 +631,9 @@ public class ClassroomBlePlugin extends Plugin {
                 } else if ("admin".equals(operation)) {
                     performAdminCommand(call, gatt, state, effectiveRssi);
                 } else if ("reverse_activate".equals(operation)) {
-                    performReverseActivation(call, gatt, state, effectiveRssi);
+                    keepGattOpen = performReverseActivation(call, address, gatt, state, effectiveRssi);
+                } else if ("reverse_listen".equals(operation)) {
+                    keepGattOpen = performReverseListen(call, address, gatt, state);
                 } else if ("reverse_dump".equals(operation)) {
                     performReverseBatchDump(call, gatt, state, effectiveRssi);
                 } else if ("reverse_ack".equals(operation)) {
@@ -536,7 +644,7 @@ public class ClassroomBlePlugin extends Plugin {
             } catch (Exception error) {
                 call.reject(error.getMessage() == null ? "Classroom BLE operation failed." : error.getMessage(), error);
             } finally {
-                if (gatt != null) {
+                if (gatt != null && !keepGattOpen) {
                     try {
                         gatt.disconnect();
                         gatt.close();
@@ -635,7 +743,7 @@ public class ClassroomBlePlugin extends Plugin {
         call.resolve(result);
     }
 
-    private void performReverseActivation(PluginCall call, BluetoothGatt gatt, GattState state, int rssi) throws Exception {
+    private boolean performReverseActivation(PluginCall call, String address, BluetoothGatt gatt, GattState state, int rssi) throws Exception {
         String activationPayload = call.getString("activationPayload", "");
         if (activationPayload.isEmpty() || activationPayload.getBytes(StandardCharsets.UTF_8).length > 2048) {
             throw new IllegalArgumentException("A signed reverse-beacon activation payload is required.");
@@ -699,17 +807,54 @@ public class ClassroomBlePlugin extends Plugin {
                 "error", "The room ESP32 rejected the signed activation."
             ));
         }
+        handOffSessionMonitor(address, gatt);
         JSObject result = new JSObject();
         result.put("confirmed", true);
         result.put("session_id", sessionId);
         result.put("room_code", command.optString("room_code"));
+        result.put("beacons_mask", acknowledgement.optInt("beacons_mask", 1));
         result.put("rssi", rssi);
         call.resolve(result);
+        return true;
+    }
+
+    private boolean performReverseListen(PluginCall call, String address, BluetoothGatt gatt, GattState state) throws Exception {
+        BluetoothGattCharacteristic control = requiredCharacteristic(gatt, CTRL_UUID);
+        enableIndications(gatt, control, state);
+        state.indication = new CountDownLatch(1);
+        state.indicationValue = null;
+        JSONObject statusCmd = new JSONObject();
+        statusCmd.put("cmd", "GET_STATUS");
+        writePayloadChunked(
+            gatt, control,
+            (statusCmd.toString() + "\n").getBytes(StandardCharsets.UTF_8),
+            state
+        );
+        int beaconsMask = 1;
+        if (state.indication.await(5, TimeUnit.SECONDS) && state.indicationValue != null) {
+            try {
+                JSONObject statusResp = parseEspJsonResponse(
+                    state.indicationValue,
+                    "status",
+                    "verify the classroom ESP32 is running"
+                );
+                beaconsMask = statusResp.optInt("beacons_mask", 1);
+            } catch (Exception ignored) {
+                // Keep default mask if status response was malformed.
+            }
+        }
+        handOffSessionMonitor(address, gatt);
+        JSObject result = new JSObject();
+        result.put("listening", true);
+        result.put("beacons_mask", beaconsMask);
+        call.resolve(result);
+        return true;
     }
 
     private void performReverseBatchDump(PluginCall call, BluetoothGatt gatt, GattState state, int rssi) throws Exception {
         String sessionId = call.getString("sessionId", "");
         String sessionNonce = call.getString("sessionNonce", "");
+        boolean stopChain = Boolean.TRUE.equals(call.getBoolean("stopChain", false));
         if (sessionId.isEmpty() || sessionNonce.isEmpty()) {
             throw new IllegalArgumentException("The active session ID and nonce are required.");
         }
@@ -727,6 +872,9 @@ public class ClassroomBlePlugin extends Plugin {
         command.put("cmd", "DUMP_BATCH");
         command.put("session_id", sessionId);
         command.put("session_nonce", sessionNonce);
+        if (stopChain) {
+            command.put("stop_chain", true);
+        }
         writePayloadChunked(
             gatt, control,
             (command.toString() + "\n").getBytes(StandardCharsets.UTF_8),
@@ -786,8 +934,12 @@ public class ClassroomBlePlugin extends Plugin {
                 || !sessionNonce.equals(batch.optString("session_nonce"))) {
             throw new IllegalStateException("The received ESP32 batch did not match its signed transfer header.");
         }
+        int beaconsMask = batch.has("beacons_mask")
+            ? batch.optInt("beacons_mask", 1)
+            : header.optInt("beacons_mask", 1);
         JSObject result = new JSObject();
         result.put("batchJson", batchJson);
+        result.put("beacons_mask", beaconsMask);
         result.put("rssi", rssi);
         call.resolve(result);
     }
@@ -1074,8 +1226,14 @@ public class ClassroomBlePlugin extends Plugin {
         return result.toString();
     }
 
+    private interface ControlEventConsumer {
+        void onControlEvent(byte[] value);
+    }
+
     private static class GattState extends BluetoothGattCallback {
         final String operation;
+        final ControlEventConsumer controlEventConsumer;
+        final Runnable onDisconnectCallback;
         final CountDownLatch connected = new CountDownLatch(1);
         final CountDownLatch servicesReady = new CountDownLatch(1);
         final CountDownLatch mtuReady = new CountDownLatch(1);
@@ -1094,7 +1252,15 @@ public class ClassroomBlePlugin extends Plugin {
         volatile BluetoothGatt gatt;
         volatile int negotiatedMtu = 23;
 
-        GattState(String operation) { this.operation = operation; }
+        GattState(String operation) {
+            this(operation, null, null);
+        }
+
+        GattState(String operation, ControlEventConsumer controlEventConsumer, Runnable onDisconnectCallback) {
+            this.operation = operation;
+            this.controlEventConsumer = controlEventConsumer;
+            this.onDisconnectCallback = onDisconnectCallback;
+        }
 
         @Override
         public void onConnectionStateChange(BluetoothGatt callbackGatt, int status, int newState) {
@@ -1107,6 +1273,9 @@ public class ClassroomBlePlugin extends Plugin {
                 writeReady.countDown();
                 indication.countDown();
                 dumpComplete.countDown();
+                if (onDisconnectCallback != null) {
+                    onDisconnectCallback.run();
+                }
             } else if (connectionReady) {
                 connected.countDown();
             }
@@ -1161,6 +1330,15 @@ public class ClassroomBlePlugin extends Plugin {
                     if (dumpExpected == 0) dumpComplete.countDown();
                     synchronized (dump) {
                         if (dump.size() / 64 >= dumpExpected) dumpComplete.countDown();
+                    }
+                }
+                if (CTRL_UUID.equals(uuid) && value != null && value.length > 0) {
+                    String text = new String(value, StandardCharsets.UTF_8).replace("\u0000", "").trim();
+                    if (text.startsWith("{") && text.contains("\"event\"")) {
+                        if (controlEventConsumer != null) {
+                            controlEventConsumer.onControlEvent(value.clone());
+                        }
+                        return;
                     }
                 }
                 indicationValue = value.clone();
