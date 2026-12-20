@@ -1,11 +1,10 @@
-const CACHE_NAME = 'vidyut-shell-v2';
+const CACHE_NAME = 'vidyut-shell-v3';
 const SHELL_URLS = [
   '/',
   '/app',
   '/index.html',
   '/manifest.json',
   '/vidyut-os-mark.svg',
-  '/campusverify-mark.svg',
   '/favicon.svg',
 ];
 
