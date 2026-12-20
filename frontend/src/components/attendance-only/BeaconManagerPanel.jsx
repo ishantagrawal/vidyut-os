@@ -97,7 +97,7 @@ export function BeaconManager({ apiUrl, scope, refreshTrigger = 0 }) {
   return (
     <section className="av-panel">
       <h2>{scope === 'CLASS' ? 'Room Beacons' : 'Hostel Beacons'}</h2>
-      <p className="av-subtitle">Beacon names are display labels in Vidyut OS. Use the unified ESP32 Flash &amp; Provisioning panel below to provision hardware over USB in a single step.</p>
+      <p className="av-subtitle">Register display names here, then flash and provision boards via USB below.</p>
       {error && (
         <div className="av-error av-inline-error" role="alert">
           <span>{error}</span>

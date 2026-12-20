@@ -1461,7 +1461,7 @@
   display: flex;
   flex-direction: column;
   gap: 0;
-  padding: 0 0 calc(100px + env(safe-area-inset-bottom));
+  padding: 0 0 12px;
   min-height: 0;
 }
 
@@ -1706,15 +1706,15 @@
 }
 
 .av-start-dock {
-  position: fixed;
-  right: 0;
-  bottom: 0;
-  left: 0;
+  position: sticky;
+  bottom: 16px;
   z-index: var(--z-dock);
-  padding: 12px 20px calc(14px + env(safe-area-inset-bottom));
+  margin-top: 16px;
+  padding: 12px 14px;
   background: var(--vidyut-dock-bg);
   backdrop-filter: blur(16px);
-  border-top: 1px solid var(--av-line);
+  border: 1px solid var(--av-line);
+  border-radius: var(--radius-lg);
 }
 
 .av-start-dock .av-start-button,
@@ -2424,6 +2424,10 @@
   .av-rollover-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+
+  .av-start-dock {
+    bottom: calc(74px + env(safe-area-inset-bottom));
+  }
 }
 
 @media (max-width: 760px) {
@@ -2527,6 +2531,16 @@
 
   .av-min-pill {
     margin-left: auto;
+  }
+}
+
+@media (max-width: 480px) {
+  .av-start-meta-row {
+    grid-template-columns: 1fr;
+  }
+
+  .av-roll-matrix {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 

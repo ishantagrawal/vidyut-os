@@ -14,6 +14,7 @@ import {
   readReverseBeaconBatch,
 } from '../utils/classroomBle';
 import { Button, Card, StatusPill } from './ui/DesignSystem';
+import { ListRowSkeleton } from './SkeletonLoader';
 import { FacultyAttendanceReports } from './AttendanceOnlyPortals';
 
 const FACULTY_QUERY_INTERVAL_MS = 4000;
@@ -826,11 +827,11 @@ export default function FacultyAttendancePortal({
                   ))}
                 </select>
               </label>
-              <div className="box-border w-full max-w-full min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
+              <div className="w-full max-w-full min-w-0 border-t border-[var(--border-subtle)] pt-3">
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0 flex-1">
                     <p className="text-xs font-semibold text-[var(--text-primary)]">Room ESP32</p>
-                    <p className="mt-1 break-words text-[11px] text-[var(--text-secondary)]">
+                    <p className="mt-1 break-words text-[11px] tabular-nums text-[var(--text-secondary)]">
                       {selectedNode ? `${selectedNode.room_id} · ${selectedNode.rssi ?? 'Signal available'} dBm` : 'Scan for the selected room device.'}
                     </p>
                   </div>
@@ -857,24 +858,24 @@ export default function FacultyAttendancePortal({
             </Button>
           </>
         ) : (
-          <div className="mt-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4">
+          <div className="mt-4 border-t border-[var(--border-subtle)] pt-4">
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-              <span className="inline-flex min-w-0 items-center gap-2 text-sm font-semibold text-emerald-700 dark:text-emerald-300">
+              <span className="inline-flex min-w-0 items-center gap-2 text-sm font-semibold text-[var(--status-ok-text)]">
                 <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-500" />
                 <span className="truncate">LIVE · {effectiveRoomName}</span>
-                <span className="rounded-md bg-emerald-500/15 px-1.5 py-0.5 font-mono text-xs">
+                <span className="rounded-md bg-[var(--status-ok-bg)] px-1.5 py-0.5 font-mono text-xs tabular-nums">
                   {formatCountdown(remainingSeconds)}
                 </span>
               </span>
               <div className="flex shrink-0 flex-wrap items-center gap-2">
                 <StatusPill
-                  className="whitespace-nowrap"
+                  className="whitespace-nowrap tabular-nums"
                   tone={activeBeaconCount === 3 ? 'success' : 'warning'}
                 >
                   <Radio className="mr-1 inline h-3 w-3" />
                   {activeBeaconCount}/3 Beacons Active
                 </StatusPill>
-                <StatusPill className="whitespace-nowrap" tone="success">
+                <StatusPill className="whitespace-nowrap tabular-nums" tone="success">
                   Present: {presentCount}
                 </StatusPill>
               </div>
@@ -914,8 +915,8 @@ export default function FacultyAttendancePortal({
           </div>
         )}
         {(offlineQueueCount + pendingCompletionsCount) > 0 && (
-          <div className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs">
-            <span className="inline-flex items-center gap-2 text-amber-800 dark:text-amber-300">
+          <div className="mt-3 flex items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] p-3 text-xs">
+            <span className="inline-flex items-center gap-2 tabular-nums text-[var(--status-warn-text)]">
               <WifiOff className="h-4 w-4" />
               {offlineQueueCount + pendingCompletionsCount} session{(offlineQueueCount + pendingCompletionsCount) === 1 ? '' : 's'} waiting to sync
             </span>
@@ -942,18 +943,18 @@ export default function FacultyAttendancePortal({
       {activeTab === 'subjects' && (
         <Card className="ptm-card w-full max-w-full min-w-0 box-border rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
           <h2 className="ptm-section-title">Subjects</h2>
-          <div className="mt-3 grid gap-2">
+          <div className="mt-3 divide-y divide-[var(--border-subtle)] border-t border-[var(--border-subtle)]">
             {assignedCourses.map((course) => (
               <div
                 key={course.id}
-                className="flex min-w-0 flex-col gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 sm:flex-row sm:items-center sm:justify-between"
+                className="flex min-w-0 flex-col gap-1 py-3 sm:flex-row sm:items-center sm:justify-between"
               >
                 <span className="font-semibold text-[var(--text-primary)]">{course.code}</span>
                 <span className="min-w-0 break-words text-sm text-[var(--text-secondary)]">{course.title}</span>
               </div>
             ))}
             {!assignedCourses.length && !initialLoading && (
-              <p className="text-sm text-[var(--text-secondary)]">
+              <p className="py-3 text-sm text-[var(--text-secondary)]">
                 No courses assigned to your faculty account yet. Ask Dean/Admin to assign a course and room.
               </p>
             )}
@@ -975,11 +976,7 @@ export default function FacultyAttendancePortal({
       )}
 
       {activeTab === 'reports' && <FacultyAttendanceReports apiUrl={apiUrl} showEmailSettings={!adminView} />}
-      {(initialLoading || retryingSetup) && (
-        <p className="text-xs text-[var(--text-secondary)]" role="status">
-          Loading attendance setup…
-        </p>
-      )}
+      {(initialLoading || retryingSetup) && <ListRowSkeleton count={3} />}
     </motion.div>
   );
 }

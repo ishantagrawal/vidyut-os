@@ -19,6 +19,7 @@ import { isEventCompleted } from '../eventUtils';
 import { GridCardSkeleton } from './SkeletonLoader';
 import usePortalBackNavigation from '../hooks/usePortalBackNavigation';
 import { safeExternalUrl } from '../utils/html';
+import { StatusPill } from './ui/DesignSystem';
 
 export default function ClubPortal({ user, apiUrl }) {
   const safeUser = user || {};
@@ -322,12 +323,12 @@ export default function ClubPortal({ user, apiUrl }) {
   return (
     <div className="ptm-shell-layout">
       <aside className="ptm-sidebar-desktop">
-        <button className={`ptm-side-btn ${page === 'home' ? 'active' : ''}`} onClick={() => setPage('home')}><span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}><Home size={16} /> Club Home</span></button>
-        <button className={`ptm-side-btn ${page === 'profile' ? 'active' : ''}`} onClick={() => setPage('profile')}><span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}><Pencil size={16} /> Club Profile &amp; Info</span></button>
-        <button className={`ptm-side-btn ${page === 'members' ? 'active' : ''}`} onClick={() => setPage('members')}><span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}><Users size={16} /> Committee ({clubInfo.members?.length || 0})</span></button>
-        <button className={`ptm-side-btn ${page === 'gallery' ? 'active' : ''}`} onClick={() => setPage('gallery')}><span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}><Image size={16} /> Media &amp; Drive Links</span></button>
-        <button className={`ptm-side-btn ${page === 'events' ? 'active' : ''}`} onClick={() => setPage('events')}><span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}><Ticket size={16} /> Events ({events.length})</span></button>
-        <button className={`ptm-side-btn ${page === 'notices' ? 'active' : ''}`} onClick={() => setPage('notices')}><span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}><Megaphone size={16} /> Notice Board ({notices.length})</span></button>
+        <button className={`ptm-side-btn ${page === 'home' ? 'active' : ''}`} onClick={() => setPage('home')}><span className="inline-flex items-center gap-2"><Home size={16} /> Club Home</span></button>
+        <button className={`ptm-side-btn ${page === 'profile' ? 'active' : ''}`} onClick={() => setPage('profile')}><span className="inline-flex items-center gap-2"><Pencil size={16} /> Club Profile &amp; Info</span></button>
+        <button className={`ptm-side-btn ${page === 'members' ? 'active' : ''}`} onClick={() => setPage('members')}><span className="inline-flex items-center gap-2 tabular-nums"><Users size={16} /> Committee ({clubInfo.members?.length || 0})</span></button>
+        <button className={`ptm-side-btn ${page === 'gallery' ? 'active' : ''}`} onClick={() => setPage('gallery')}><span className="inline-flex items-center gap-2"><Image size={16} /> Media &amp; Drive Links</span></button>
+        <button className={`ptm-side-btn ${page === 'events' ? 'active' : ''}`} onClick={() => setPage('events')}><span className="inline-flex items-center gap-2 tabular-nums"><Ticket size={16} /> Events ({events.length})</span></button>
+        <button className={`ptm-side-btn ${page === 'notices' ? 'active' : ''}`} onClick={() => setPage('notices')}><span className="inline-flex items-center gap-2 tabular-nums"><Megaphone size={16} /> Notice Board ({notices.length})</span></button>
       </aside>
 
       <div className="ptm-page-wrap pb-28">
@@ -341,18 +342,18 @@ export default function ClubPortal({ user, apiUrl }) {
               <div>
                 <div className="ptm-mini-grid">
                   <div className="ptm-mini-card" onClick={() => setPage('events')}>
-                    <div className="ptm-row-between"><span style={{ fontWeight: 700, color: '#6B7280', fontSize: '12px' }}>Events Proposed</span><Ticket size={18} color="#002970" /></div>
-                    <div style={{ fontSize: '24px', fontWeight: 800, color: '#002970', marginTop: '4px' }}>{events.length}</div>
+                    <div className="ptm-row-between"><span className="font-bold text-[var(--vidyut-muted)] text-xs">Events Proposed</span><Ticket size={18} className="text-[var(--vidyut-accent-text)]" /></div>
+                    <div className="text-2xl font-extrabold text-[var(--vidyut-accent-text)] mt-1 tabular-nums">{events.length}</div>
                     <button className="ptm-mini-btn">Manage Events →</button>
                   </div>
                   <div className="ptm-mini-card" onClick={() => setPage('members')}>
-                    <div className="ptm-row-between"><span style={{ fontWeight: 700, color: '#6B7280', fontSize: '12px' }}>Committee</span><Users size={18} color="#111827" /></div>
-                    <div style={{ fontSize: '24px', fontWeight: 800, color: '#111827', marginTop: '4px' }}>{clubInfo.members?.length || 0} Members</div>
+                    <div className="ptm-row-between"><span className="font-bold text-[var(--vidyut-muted)] text-xs">Committee</span><Users size={18} className="text-[var(--vidyut-ink)]" /></div>
+                    <div className="text-2xl font-extrabold text-[var(--vidyut-ink)] mt-1 tabular-nums">{clubInfo.members?.length || 0} Members</div>
                     <button className="ptm-mini-btn">View Roster →</button>
                   </div>
                   <div className="ptm-mini-card" onClick={() => setPage('notices')}>
-                    <div className="ptm-row-between"><span style={{ fontWeight: 700, color: '#6B7280', fontSize: '12px' }}>Notices Sent</span><Megaphone size={18} color="#0284C7" /></div>
-                    <div style={{ fontSize: '24px', fontWeight: 800, color: '#0284C7', marginTop: '4px' }}>{notices.length}</div>
+                    <div className="ptm-row-between"><span className="font-bold text-[var(--vidyut-muted)] text-xs">Notices Sent</span><Megaphone size={18} className="text-[var(--vidyut-primary)]" /></div>
+                    <div className="text-2xl font-extrabold text-[var(--vidyut-primary)] mt-1 tabular-nums">{notices.length}</div>
                     <button className="ptm-mini-btn">View Notices →</button>
                   </div>
                 </div>
@@ -406,7 +407,7 @@ export default function ClubPortal({ user, apiUrl }) {
                   <h1 className="ptm-page-title">Committee Members Roster</h1>
                 </div>
                 <div className="ptm-card">
-                  <form onSubmit={handleAddMember} className="ptm-form-stack" style={{ marginBottom: '20px' }}>
+                  <form onSubmit={handleAddMember} className="ptm-form-stack mb-5">
                     <div className="ptm-section-title">+ Add Committee Member</div>
                     <input type="text" className="ptm-input" placeholder="Full Name" value={mName} onChange={(e) => setMName(e.target.value)} required />
                     <input type="text" className="ptm-input" placeholder="Roll No (e.g. U26CE011)" value={mRoll} onChange={(e) => setMRoll(e.target.value)} required />
@@ -415,7 +416,7 @@ export default function ClubPortal({ user, apiUrl }) {
                     <button type="submit" className="ptm-btn-primary">Add Member</button>
                   </form>
 
-                  <div className="ptm-section-title">Current Roster ({clubInfo.members?.length || 0})</div>
+                  <div className="ptm-section-title tabular-nums">Current Roster ({clubInfo.members?.length || 0})</div>
                   <div className="ptm-list">
                     {(!clubInfo.members || clubInfo.members.length === 0) ? (
                       <div className="ptm-list-sub">No committee members added yet.</div>
@@ -424,10 +425,10 @@ export default function ClubPortal({ user, apiUrl }) {
                         <div key={idx} className="ptm-list-row">
                           <div className="ptm-avatar-pastel">{(m.name || 'MB').slice(0, 2)}</div>
                           <div className="ptm-list-main">
-                            <div className="ptm-list-title">{m.name} ({m.roll})</div>
-                            <div className="ptm-list-sub">{m.position} • 📞 {m.phone || 'N/A'}</div>
+                            <div className="ptm-list-title tabular-nums">{m.name} ({m.roll})</div>
+                            <div className="ptm-list-sub tabular-nums">{m.position} • 📞 {m.phone || 'N/A'}</div>
                           </div>
-                          <button type="button" className="ptm-btn-danger" style={{ width: 'auto', padding: '6px 12px', fontSize: '11px' }} onClick={() => handleRemoveMember(idx)}>
+                          <button type="button" className="ptm-btn-danger !w-auto px-3 py-1.5 text-[11px]" onClick={() => handleRemoveMember(idx)}>
                             🗑️ Remove
                           </button>
                         </div>
@@ -445,7 +446,7 @@ export default function ClubPortal({ user, apiUrl }) {
                   <h1 className="ptm-page-title">Club Media & Drive Archives</h1>
                 </div>
                 <div className="ptm-card">
-                  <form onSubmit={handleAddGallery} className="ptm-form-stack" style={{ marginBottom: '20px' }}>
+                  <form onSubmit={handleAddGallery} className="ptm-form-stack mb-5">
                     <div className="ptm-section-title">+ Add Google Drive / Media Link</div>
                     <select className="ptm-input" value={gType} onChange={(e) => setGType(e.target.value)}>
                       <option value="Drive Folder">Google Drive Folder</option>
@@ -469,10 +470,10 @@ export default function ClubPortal({ user, apiUrl }) {
                             <div className="ptm-avatar-pastel"><Image size={18} /></div>
                             <div className="ptm-list-main">
                               <div className="ptm-list-title">{g.caption}</div>
-                              <div className="ptm-list-sub">{g.media_type} • {g.timestamp}</div>
+                              <div className="ptm-list-sub tabular-nums">{g.media_type} • {g.timestamp}</div>
                             </div>
                             {safeMediaUrl && (
-                              <a href={safeMediaUrl} target="_blank" rel="noopener noreferrer" className="ptm-btn-secondary" style={{ textDecoration: 'none', width: 'auto', padding: '6px 12px', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <a href={safeMediaUrl} target="_blank" rel="noopener noreferrer" className="ptm-btn-secondary no-underline !w-auto px-3 py-1.5 inline-flex items-center gap-1">
                                 Open <ExternalLink size={13} />
                               </a>
                             )}
@@ -490,7 +491,7 @@ export default function ClubPortal({ user, apiUrl }) {
                 <div className="ptm-drill-header">
                   <button className="ptm-back-btn" onClick={() => setPage('home')}>←</button>
                   <div className="ptm-row-between">
-                    <h1 className="ptm-page-title">Event Requisitions ({events.length})</h1>
+                    <h1 className="ptm-page-title tabular-nums">Event Requisitions ({events.length})</h1>
                     <button className="ptm-btn-secondary" onClick={() => setPage('new_event')}>+ Propose Event</button>
                   </div>
                 </div>
@@ -507,34 +508,36 @@ export default function ClubPortal({ user, apiUrl }) {
                           <div className="ptm-avatar-pastel"><Ticket size={18} /></div>
                           <div className="ptm-list-main">
                             <div className="ptm-list-title">{ev.title}</div>
-                            <div className="ptm-list-sub" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><MapPin size={13} /> {ev.venue}</span>
-                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Calendar size={13} /> {ev.date} ({ev.start_time} - {ev.end_time})</span>
+                            <div className="ptm-list-sub flex items-center gap-2 flex-wrap tabular-nums">
+                              <span className="inline-flex items-center gap-1"><MapPin size={13} /> {ev.venue}</span>
+                              <span className="inline-flex items-center gap-1"><Calendar size={13} /> {ev.date} ({ev.start_time} - {ev.end_time})</span>
                             </div>
-                            <span className="ptm-tag-pill" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Users size={12} /> {ev.rsvps?.length || 0} RSVPs • {ev.status}</span>
+                            <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                              <span className="ptm-tag-pill inline-flex items-center gap-1 tabular-nums"><Users size={12} /> {ev.rsvps?.length || 0} RSVPs</span>
+                              <StatusPill tone={ev.status === 'Approved' ? 'success' : ev.status === 'Disapproved' ? 'neutral' : 'warning'}>{ev.status}</StatusPill>
+                            </div>
                             {feedbackSummary ? (
                               <div className="ptm-event-feedback-summary">
-                                <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Star size={13} /> {feedbackSummary.average}/5</strong>
-                                <span>{feedbackSummary.feedbacks.length} anonymous reviews</span>
+                                <strong className="inline-flex items-center gap-1 tabular-nums"><Star size={13} /> {feedbackSummary.average}/5</strong>
+                                <span className="tabular-nums">{feedbackSummary.feedbacks.length} anonymous reviews</span>
                                 {feedbackSummary.feedbacks.map((feedback, index) => (
                                   <p key={`${ev.event_id}-review-${index}`}>“{feedback.review}”</p>
                                 ))}
                               </div>
                             ) : (
-                              <div className="ptm-list-sub">Feedback summary will appear after students submit reviews.</div>
+                              <div className="ptm-list-sub">Feedback appears after student reviews.</div>
                             )}
                           </div>
                           <div className="ptm-event-organizer-actions">
                             <button
                               type="button"
-                              className="ptm-btn-secondary"
-                              style={{ width: 'auto', padding: '6px 12px', fontSize: '11px', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                              className="ptm-btn-secondary !w-auto px-3 py-1.5 text-[11px] inline-flex items-center gap-1"
                               onClick={() => handleOpenEventPhotos(ev)}
                               disabled={!eventCompleted}
                             >
                               <Image size={13} /> {eventCompleted ? 'Manage photos' : 'Photos after event'}
                             </button>
-                            <button type="button" className="ptm-btn-danger" style={{ width: 'auto', padding: '6px 12px', fontSize: '11px', display: 'inline-flex', alignItems: 'center', gap: 4 }} onClick={() => handleDeleteEvent(ev.event_id)}>
+                            <button type="button" className="ptm-btn-danger !w-auto px-3 py-1.5 text-[11px] inline-flex items-center gap-1" onClick={() => handleDeleteEvent(ev.event_id)}>
                               <Trash2 size={13} /> Delete
                             </button>
                           </div>
@@ -552,7 +555,7 @@ export default function ClubPortal({ user, apiUrl }) {
                 <div className="ptm-drill-header">
                   <button className="ptm-back-btn" onClick={() => setPage('events')}>←</button>
                   <h1 className="ptm-page-title">{selectedPhotoEvent.title} photos</h1>
-                  <p className="ptm-page-sub">Publish a Google Drive album link for students. Set link access to “Anyone with the link” in Google Drive so they can open it.</p>
+                  <p className="ptm-page-sub">Publish a Google Drive album link (&ldquo;Anyone with the link&rdquo; enabled).</p>
                 </div>
                 <div className="ptm-card">
                   <form onSubmit={handleAddEventPhotoAlbum} className="ptm-form-stack">
@@ -595,10 +598,10 @@ export default function ClubPortal({ user, apiUrl }) {
                             <div className="ptm-avatar-pastel"><Image size={18} /></div>
                             <div className="ptm-list-main">
                               <div className="ptm-list-title">{album.caption}</div>
-                              <div className="ptm-list-sub">{new Date(album.created_at).toLocaleDateString()}</div>
+                              <div className="ptm-list-sub tabular-nums">{new Date(album.created_at).toLocaleDateString()}</div>
                             </div>
                             {safeAlbumUrl && (
-                              <a href={safeAlbumUrl} target="_blank" rel="noopener noreferrer" className="ptm-btn-secondary" style={{ textDecoration: 'none' }}>Open ↗</a>
+                              <a href={safeAlbumUrl} target="_blank" rel="noopener noreferrer" className="ptm-btn-secondary no-underline">Open ↗</a>
                             )}
                           </div>
                         );
@@ -644,7 +647,7 @@ export default function ClubPortal({ user, apiUrl }) {
                 <div className="ptm-drill-header">
                   <button className="ptm-back-btn" onClick={() => setPage('home')}>←</button>
                   <div className="ptm-row-between">
-                    <h1 className="ptm-page-title">Notice Board ({notices.length})</h1>
+                    <h1 className="ptm-page-title tabular-nums">Notice Board ({notices.length})</h1>
                     <button className="ptm-btn-secondary" onClick={() => setPage('new_notice')}>+ Publish Notice</button>
                   </div>
                 </div>
@@ -659,9 +662,9 @@ export default function ClubPortal({ user, apiUrl }) {
                           <div className="ptm-list-main">
                             <div className="ptm-list-title">{n.title}</div>
                             <div className="ptm-list-sub">{n.message}</div>
-                            <span className="ptm-tag-pill">{n.status} • {n.target_year} ({n.target_branch})</span>
+                            <span className="ptm-tag-pill tabular-nums">{n.status} • {n.target_year} ({n.target_branch})</span>
                           </div>
-                          <button type="button" className="ptm-btn-danger" style={{ width: 'auto', padding: '6px 12px', fontSize: '11px', display: 'inline-flex', alignItems: 'center', gap: 4 }} onClick={() => handleDeleteNotice(n.notice_id)}>
+                          <button type="button" className="ptm-btn-danger !w-auto px-3 py-1.5 text-[11px] inline-flex items-center gap-1" onClick={() => handleDeleteNotice(n.notice_id)}>
                             <Trash2 size={13} /> Delete
                           </button>
                         </div>

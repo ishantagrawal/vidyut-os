@@ -121,7 +121,7 @@ export function StudentDeviceCertificateDrawer({ open, onOpenChange, safeUser })
           <div className="p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] space-y-2 text-[11px]">
             <div className="flex justify-between gap-2">
               <span className="text-[var(--text-secondary)]">Student Identity</span>
-              <span className="font-mono font-semibold text-[var(--text-primary)]">{safeUser.user_id} · {safeUser.full_name}</span>
+              <span className="font-mono font-semibold tabular-nums text-[var(--text-primary)]">{safeUser.user_id} · {safeUser.full_name}</span>
             </div>
             <div className="flex justify-between gap-2">
               <span className="text-[var(--text-secondary)]">Hostel / Wing</span>
@@ -143,7 +143,7 @@ export function StudentDeviceCertificateDrawer({ open, onOpenChange, safeUser })
           <DrawerClose asChild>
             <button
               type="button"
-              className="w-full min-h-[44px] rounded-xl bg-[#0F172A] dark:bg-emerald-500 text-white dark:text-slate-950 font-semibold text-xs"
+              className="w-full min-h-[var(--ctl-md)] rounded-[var(--radius-md)] bg-[var(--vidyut-primary)] text-[var(--accent-primary-ink)] font-semibold text-xs"
             >
               Done
             </button>

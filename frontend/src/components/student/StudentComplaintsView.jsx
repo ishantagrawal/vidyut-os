@@ -129,7 +129,7 @@ export function StudentComplaintsSection({
 
                 <button
                   type="submit"
-                  className="w-full min-h-[44px] rounded-xl bg-[#0F172A] dark:bg-emerald-500 text-white dark:text-slate-950 font-semibold text-sm disabled:opacity-55"
+                  className="w-full min-h-[var(--ctl-md)] rounded-[var(--radius-md)] bg-[var(--vidyut-primary)] text-[var(--accent-primary-ink)] font-semibold text-sm disabled:opacity-55"
                   disabled={submitting}
                 >
                   {submitting ? 'Submitting…' : 'Submit'}
@@ -183,10 +183,10 @@ export function StudentComplaintsSection({
                       const resolved = isResolved(ticket);
                       const inProgress = isInProgress(ticket);
                       const pillClass = resolved
-                        ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                        ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok-text)]'
                         : inProgress
-                          ? 'bg-indigo-500/10 text-indigo-700 dark:text-indigo-400'
-                          : 'bg-amber-500/10 text-amber-700 dark:text-amber-400';
+                          ? 'bg-[var(--status-info-bg)] text-[var(--status-info-text)]'
+                          : 'bg-[var(--status-warn-bg)] text-[var(--status-warn-text)]';
 
                       return (
                         <div
@@ -199,7 +199,7 @@ export function StudentComplaintsSection({
                         >
                           <div className="flex w-full items-center justify-between gap-2">
                             <div className="flex min-w-0 items-center gap-1.5 truncate">
-                              <span className="text-xs font-medium text-[var(--text-primary)]">#{ticket.ticket_id}</span>
+                              <span className="text-xs font-medium tabular-nums text-[var(--text-primary)]">#{ticket.ticket_id}</span>
                               <span className="truncate text-xs text-[var(--text-secondary)]">· {ticket.routed_to || ticket.category}</span>
                             </div>
                             <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${pillClass}`}>
@@ -208,7 +208,7 @@ export function StudentComplaintsSection({
                           </div>
                           <p className="text-sm font-medium leading-snug text-[var(--text-primary)]">{ticket.summary}</p>
                           <div className="flex w-full items-center justify-between text-[11px] text-[var(--text-secondary)]">
-                            <span>Logged {ticket.created_at}</span>
+                            <span className="tabular-nums">Logged {ticket.created_at}</span>
                             <div className="flex items-center gap-2">
                               {['SUBMITTED', 'Pending'].includes(ticket.status) && !ticket.syncing && (
                                 <button
@@ -238,7 +238,7 @@ export function StudentComplaintsSection({
       {showGrievances && page === 'ticket_detail' && selectedTicket && (
         <div>
           <div className="mb-3">
-            <span className="ptm-tag-pill">#{selectedTicket.ticket_id}</span>
+            <span className="ptm-tag-pill tabular-nums">#{selectedTicket.ticket_id}</span>
           </div>
           <div className="ptm-card">
             <p>{selectedTicket.description}</p>
@@ -264,7 +264,7 @@ export function StudentTicketDrawer({
     <Drawer open={Boolean(ticketDrawerItem)} onOpenChange={(open) => { if (!open) onClose(); }}>
       <DrawerContent>
         <DrawerHeader>
-          <DrawerTitle>#{ticketDrawerItem?.ticket_id} · {ticketDrawerItem?.routed_to || ticketDrawerItem?.category}</DrawerTitle>
+          <DrawerTitle className="tabular-nums">#{ticketDrawerItem?.ticket_id} · {ticketDrawerItem?.routed_to || ticketDrawerItem?.category}</DrawerTitle>
           <DrawerDescription>{ticketDrawerItem?.summary}</DrawerDescription>
         </DrawerHeader>
         {ticketDrawerItem && (

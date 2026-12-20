@@ -11,6 +11,7 @@ import {
   Users,
 } from 'lucide-react';
 import { safeExternalUrl } from '../../utils/html';
+import { StatusPill } from '../ui/DesignSystem';
 
 export default function DeanClubsView({
   showCampusLife,
@@ -51,7 +52,7 @@ export default function DeanClubsView({
           <div className="ptm-drill-header">
             <button className="ptm-back-btn" onClick={() => setPage('home')}>←</button>
             <div className="ptm-row-between">
-              <h1 className="ptm-page-title">Official Student Clubs ({clubs.length})</h1>
+              <h1 className="ptm-page-title tabular-nums">Official Student Clubs ({clubs.length})</h1>
               <button className="ptm-btn-secondary" onClick={() => setPage('create_club')}>+ Add Club</button>
             </div>
           </div>
@@ -59,11 +60,10 @@ export default function DeanClubsView({
           <div className="ptm-card">
             <input
               type="text"
-              className="ptm-input"
+              className="ptm-input mb-3.5 rounded-full"
               placeholder="Search club by name, code, or faculty advisor..."
               value={clubSearch}
               onChange={(e) => setClubSearch(e.target.value)}
-              style={{ marginBottom: '14px', borderRadius: '999px' }}
             />
 
             <div className="ptm-list">
@@ -77,7 +77,7 @@ export default function DeanClubsView({
                     setPage('club_detail');
                   }}
                 >
-                  <div className="ptm-avatar-pastel" style={{ background: '#E0F2FE', color: '#002970' }}>
+                  <div className="ptm-avatar-pastel bg-[var(--status-info-bg)] text-[var(--status-info-text)]">
                     {(c.club_id || 'CL').slice(0, 2)}
                   </div>
                   <div className="ptm-list-main">
@@ -118,11 +118,11 @@ export default function DeanClubsView({
               </button>
               <button className="ptm-icon-tile" onClick={() => setClubSubView('members')}>
                 <div className="ptm-icon-circle"><Users size={20} /></div>
-                <span className="ptm-icon-label">Committee ({selectedClub.members?.length || 0})</span>
+                <span className="ptm-icon-label tabular-nums">Committee ({selectedClub.members?.length || 0})</span>
               </button>
               <button className="ptm-icon-tile" onClick={() => setClubSubView('gallery')}>
                 <div className="ptm-icon-circle"><Image size={20} /></div>
-                <span className="ptm-icon-label">Media Links ({selectedClub.gallery?.length || 0})</span>
+                <span className="ptm-icon-label tabular-nums">Media Links ({selectedClub.gallery?.length || 0})</span>
               </button>
               <button className="ptm-icon-tile" onClick={() => setClubSubView('info')}>
                 <div className="ptm-icon-circle"><Info size={20} /></div>
@@ -145,21 +145,15 @@ export default function DeanClubsView({
                         <div className="ptm-avatar-pastel"><Calendar size={18} /></div>
                         <div className="ptm-list-main">
                           <div className="ptm-list-title">{ev.title}</div>
-                          <div className="ptm-list-sub" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><MapPin size={13} /> {ev.venue}</span>
-                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Calendar size={13} /> {ev.date} ({ev.start_time} - {ev.end_time})</span>
+                          <div className="ptm-list-sub flex items-center gap-2 flex-wrap tabular-nums">
+                            <span className="inline-flex items-center gap-1"><MapPin size={13} /> {ev.venue}</span>
+                            <span className="inline-flex items-center gap-1"><Calendar size={13} /> {ev.date} ({ev.start_time} - {ev.end_time})</span>
                           </div>
-                          <span className="ptm-tag-pill" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Users size={12} /> {ev.rsvps?.length || 0} RSVPs</span>
+                          <span className="ptm-tag-pill inline-flex items-center gap-1 tabular-nums"><Users size={12} /> {ev.rsvps?.length || 0} RSVPs</span>
                         </div>
-                        <span
-                          className="ptm-status-badge"
-                          style={{
-                            background: ev.status === 'Approved' ? '#DCFCE7' : '#FEF3C7',
-                            color: ev.status === 'Approved' ? '#15803D' : '#B45309'
-                          }}
-                        >
+                        <StatusPill tone={ev.status === 'Approved' ? 'success' : 'warning'}>
                           {ev.status} ›
-                        </span>
+                        </StatusPill>
                       </div>
                     ))
                 )}
@@ -179,7 +173,7 @@ export default function DeanClubsView({
                       <div className="ptm-avatar-pastel">{(m.name || 'MB').slice(0, 2)}</div>
                       <div className="ptm-list-main">
                         <div className="ptm-list-title">{m.name}</div>
-                        <div className="ptm-list-sub">Roll No: {m.roll}</div>
+                        <div className="ptm-list-sub tabular-nums">Roll No: {m.roll}</div>
                       </div>
                       <span className="ptm-tag-pill">{m.position}</span>
                     </div>
@@ -203,15 +197,14 @@ export default function DeanClubsView({
                         <div className="ptm-avatar-pastel"><Image size={18} /></div>
                         <div className="ptm-list-main">
                           <div className="ptm-list-title">{g.caption}</div>
-                          <div className="ptm-list-sub">{g.timestamp}</div>
+                          <div className="ptm-list-sub tabular-nums">{g.timestamp}</div>
                         </div>
                         {safeMediaUrl && (
                           <a
                             href={safeMediaUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="ptm-btn-secondary"
-                            style={{ textDecoration: 'none', width: 'auto', padding: '6px 12px' }}
+                            className="ptm-btn-secondary !w-auto px-3 py-1.5 no-underline"
                           >
                             Open Drive ↗
                           </a>
@@ -345,12 +338,12 @@ export default function DeanClubsView({
           </div>
 
           <div className="ptm-card">
-            <div className="ptm-row-between" style={{ marginBottom: '14px' }}>
-              <button className="ptm-btn-secondary" onClick={() => changeMonth(-1)} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <div className="ptm-row-between mb-3.5">
+              <button className="ptm-btn-secondary inline-flex items-center gap-1" onClick={() => changeMonth(-1)}>
                 <ChevronLeft size={15} /> Prev
               </button>
-              <h3 style={{ margin: 0 }}>{monthNames[calMonth]} {calYear}</h3>
-              <button className="ptm-btn-secondary" onClick={() => changeMonth(1)} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <h3 className="m-0 tabular-nums">{monthNames[calMonth]} {calYear}</h3>
+              <button className="ptm-btn-secondary inline-flex items-center gap-1" onClick={() => changeMonth(1)}>
                 Next <ChevronRight size={15} />
               </button>
             </div>
@@ -375,7 +368,7 @@ export default function DeanClubsView({
                     aria-pressed={selectedDateStr === dateStr}
                     onClick={() => setSelectedDateStr(dateStr)}
                   >
-                    <span className="ptm-cal-daynum">{dayNum}</span>
+                    <span className="ptm-cal-daynum tabular-nums">{dayNum}</span>
                     {dayEvents.length > 0 && (
                       <div className="ptm-cal-event-chip">{dayEvents[0].title}</div>
                     )}
@@ -386,7 +379,7 @@ export default function DeanClubsView({
           </div>
 
           <div className="ptm-card">
-            <div className="ptm-section-title">Scheduled Events on {selectedDateStr}</div>
+            <div className="ptm-section-title tabular-nums">Scheduled Events on {selectedDateStr}</div>
             {events.filter((e) => e.date === selectedDateStr).length === 0 ? (
               <div className="ptm-list-sub">No events scheduled on this date.</div>
             ) : (
@@ -398,9 +391,9 @@ export default function DeanClubsView({
                       <div className="ptm-avatar-pastel"><Ticket size={18} /></div>
                       <div className="ptm-list-main">
                         <div className="ptm-list-title">{ev.title} ({ev.club_id})</div>
-                        <div className="ptm-list-sub" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><MapPin size={13} /> {ev.venue}</span>
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Clock size={13} /> {ev.start_time} - {ev.end_time}</span>
+                        <div className="ptm-list-sub flex items-center gap-2 flex-wrap tabular-nums">
+                          <span className="inline-flex items-center gap-1"><MapPin size={13} /> {ev.venue}</span>
+                          <span className="inline-flex items-center gap-1"><Clock size={13} /> {ev.start_time} - {ev.end_time}</span>
                           <span>• {ev.status}</span>
                         </div>
                       </div>

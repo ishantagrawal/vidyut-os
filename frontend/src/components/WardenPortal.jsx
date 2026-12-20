@@ -7,6 +7,7 @@ import { WardenAttendance as WardenAttendanceV2 } from './AttendanceOnlyPortals'
 import { ListRowSkeleton } from './SkeletonLoader';
 import usePortalBackNavigation from '../hooks/usePortalBackNavigation';
 import { escapeHtml } from '../utils/html';
+import { StatusPill } from './ui/DesignSystem';
 
 async function readResponse(response, fallback = 'Request failed') {
   const data = await response.json().catch(() => ({}));
@@ -505,12 +506,21 @@ export default function WardenPortal({ user, apiUrl, modules }) {
                       {hostelWings.map((wing) => <option key={wing} value={wing}>{wing}</option>)}
                     </select>
                   </label>
-                  <div className="ptm-mini-grid">
-                    <div className="ptm-mini-card"><div className="ptm-list-sub">Present</div><div className="ptm-list-title">{attendanceSummary.present}</div></div>
-                    <div className="ptm-mini-card"><div className="ptm-list-sub">On Approved Leave</div><div className="ptm-list-title">{attendanceSummary.leave}</div></div>
-                    <div className="ptm-mini-card"><div className="ptm-list-sub">Absent / Not marked</div><div className="ptm-list-title">{attendanceSummary.absent}</div></div>
+                  <div className="mt-3 grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-[var(--vidyut-border)] rounded-[var(--radius-md)] border border-[var(--vidyut-border)] bg-[var(--vidyut-subtle)]">
+                    <div className="p-3">
+                      <div className="ptm-list-sub">Present</div>
+                      <div className="ptm-list-title tabular-nums mt-0.5">{attendanceSummary.present}</div>
+                    </div>
+                    <div className="p-3">
+                      <div className="ptm-list-sub">On Approved Leave</div>
+                      <div className="ptm-list-title tabular-nums mt-0.5">{attendanceSummary.leave}</div>
+                    </div>
+                    <div className="p-3">
+                      <div className="ptm-list-sub">Absent / Not marked</div>
+                      <div className="ptm-list-title tabular-nums mt-0.5">{attendanceSummary.absent}</div>
+                    </div>
                   </div>
-                  <p className="ptm-list-sub">This tenant-scoped summary refreshes every 30 seconds while this page is open.</p>
+                  <p className="ptm-list-sub mt-2.5">Refreshes every 30 seconds while open.</p>
                 </div>
               </div>
             )}
@@ -525,10 +535,10 @@ export default function WardenPortal({ user, apiUrl, modules }) {
                 <div className="ptm-mini-grid">
                   <div className="ptm-mini-card" onClick={() => setPage('directory')}>
                     <div className="ptm-row-between">
-                      <span style={{ fontSize: '11.5px', fontWeight: 700, color: '#6B7280' }}>{hostelBlock} Residents</span>
+                      <span className="text-[11.5px] font-bold text-[var(--vidyut-muted)]">{hostelBlock} Residents</span>
                       <span>🎓</span>
                     </div>
-                    <div style={{ fontSize: '22px', fontWeight: 800, color: '#002970', marginTop: '4px' }}>{students.length} Students</div>
+                    <div className="mt-1 text-[22px] font-extrabold tabular-nums text-[var(--vidyut-accent-text)]">{students.length} Students</div>
                     <button className="ptm-mini-btn">Manage Directory →</button>
                   </div>
 
@@ -536,29 +546,29 @@ export default function WardenPortal({ user, apiUrl, modules }) {
                     <>
                       <div className="ptm-mini-card" onClick={() => setPage('complaints')}>
                         <div className="ptm-row-between">
-                          <span style={{ fontSize: '11.5px', fontWeight: 700, color: '#6B7280' }}>Active Grievances</span>
+                          <span className="text-[11.5px] font-bold text-[var(--vidyut-muted)]">Active Grievances</span>
                           <span>🛠️</span>
                         </div>
-                        <div style={{ fontSize: '22px', fontWeight: 800, color: '#D97706', marginTop: '4px' }}>{pendingCount} Open</div>
-                        <button className="ptm-mini-btn">View All ({complaints.length}) →</button>
+                        <div className="mt-1 text-[22px] font-extrabold tabular-nums text-[var(--status-warn-text)]">{pendingCount} Open</div>
+                        <button className="ptm-mini-btn tabular-nums">View All ({complaints.length}) →</button>
                       </div>
 
                       <div className="ptm-mini-card" onClick={() => setPage('register')}>
                         <div className="ptm-row-between">
-                          <span style={{ fontSize: '11.5px', fontWeight: 700, color: '#6B7280' }}>Physical Audit PDF</span>
+                          <span className="text-[11.5px] font-bold text-[var(--vidyut-muted)]">Physical Audit PDF</span>
                           <span>📋</span>
                         </div>
-                        <div style={{ fontSize: '20px', fontWeight: 800, color: '#111827', marginTop: '4px' }}>Print Register</div>
+                        <div className="mt-1 text-[20px] font-extrabold text-[var(--vidyut-ink)]">Print Register</div>
                         <button className="ptm-mini-btn">Export Landscape PDF →</button>
                       </div>
                     </>
                   )}
                   <div className="ptm-mini-card" onClick={() => setPage('profile_requests')}>
                     <div className="ptm-row-between">
-                      <span style={{ fontSize: '11.5px', fontWeight: 700, color: '#6B7280' }}>Profile Changes</span>
+                      <span className="text-[11.5px] font-bold text-[var(--vidyut-muted)]">Profile Changes</span>
                       <span>🪪</span>
                     </div>
-                    <div style={{ fontSize: '22px', fontWeight: 800, color: profileRequestCount ? '#D97706' : '#002970', marginTop: '4px' }}>{profileRequestCount} Pending</div>
+                    <div className={`mt-1 text-[22px] font-extrabold tabular-nums ${profileRequestCount ? 'text-[var(--status-warn-text)]' : 'text-[var(--vidyut-accent-text)]'}`}>{profileRequestCount} Pending</div>
                     <button className="ptm-mini-btn">Review student requests →</button>
                   </div>
                 </div>
@@ -647,31 +657,30 @@ export default function WardenPortal({ user, apiUrl, modules }) {
                 <div className="ptm-drill-header">
                   <button className="ptm-back-btn" onClick={() => setPage('home')}>←</button>
                   <h1 className="ptm-page-title">{hostelBlock} Student Directory</h1>
-                  <p className="ptm-page-sub">Tap "✏️ Edit" on any student to change their Room, Wing, or transfer them to another Hostel Bhawan.</p>
+                  <p className="ptm-page-sub">Select Edit to update room, wing, or hostel assignment.</p>
                 </div>
 
                 <div className="ptm-card">
                   <input
                     type="text"
-                    className="ptm-input"
+                    className="ptm-input mb-3.5 rounded-full"
                     placeholder="🔍 Search by Roll No, Name, or Room..."
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    style={{ marginBottom: '14px', borderRadius: '999px' }}
                   />
 
                   {filteredStudents.length === 0 ? (
-                    <div className="ptm-list-sub" style={{ textAlign: 'center', padding: '20px' }}>No matching students found.</div>
+                    <div className="ptm-list-sub p-5 text-center">No matching students found.</div>
                   ) : (
                     <div className="ptm-list">
                       {filteredStudents.map((st) => (
                         <div key={st.user_id} className="ptm-list-row">
-                          <div className="ptm-avatar-pastel" style={{ background: '#E0F2FE', color: '#002970' }}>
+                          <div className="ptm-avatar-pastel bg-[var(--status-info-bg)] text-[var(--status-info-text)]">
                             {(st.full_name || 'ST').slice(0, 2).toUpperCase()}
                           </div>
                           <div className="ptm-list-main">
-                            <div className="ptm-list-title">{st.full_name} ({st.user_id})</div>
-                            <div className="ptm-list-sub">
+                            <div className="ptm-list-title tabular-nums">{st.full_name} ({st.user_id})</div>
+                            <div className="ptm-list-sub tabular-nums">
                               🚪 {st.wing || 'Wing'} • Room {st.room || '-'} • {st.year || '1st Year'} • {st.department || 'Department not set'} • 📞 {st.phone || 'N/A'}
                             </div>
                             <div className="ptm-list-sub">
@@ -680,17 +689,16 @@ export default function WardenPortal({ user, apiUrl, modules }) {
                                 : `Status: ${st.biometric_status || 'Unenrolled'}`}
                             </div>
                           </div>
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', justifyContent: 'flex-end', maxWidth: '100%' }}>
+                          <div className="flex flex-wrap gap-2 justify-end max-w-full">
                             <button
                               type="button"
-                              className="ptm-btn-secondary"
-                              style={{ width: 'auto', padding: '7px 14px', fontSize: '12px' }}
+                              className="ptm-btn-secondary !w-auto px-3.5 py-[7px] text-xs"
                               onClick={() => handleResetStudentDevice(st)}
                               disabled={resettingDeviceUserId === st.user_id}
                             >
                               {resettingDeviceUserId === st.user_id ? 'Resetting…' : 'Reset Device Binding'}
                             </button>
-                            <button type="button" className="ptm-btn-secondary" style={{ width: 'auto', padding: '7px 14px', fontSize: '12px' }} onClick={() => handleOpenEditStudent(st)}>Edit</button>
+                            <button type="button" className="ptm-btn-secondary !w-auto px-3.5 py-[7px] text-xs" onClick={() => handleOpenEditStudent(st)}>Edit</button>
                           </div>
                         </div>
                       ))}
@@ -845,9 +853,9 @@ export default function WardenPortal({ user, apiUrl, modules }) {
               <div>
                 <div className="ptm-drill-header">
                   <button className="ptm-back-btn" onClick={() => setPage('home')}>←</button>
-                  <h1 className="ptm-page-title">{hostelBlock} Grievances ({visibleComplaints.length})</h1>
+                  <h1 className="ptm-page-title tabular-nums">{hostelBlock} Grievances ({visibleComplaints.length})</h1>
                 </div>
-                <div className="ptm-card" style={{ marginBottom: '12px' }}>
+                <div className="ptm-card mb-3">
                   <div className="ptm-grid-2">
                     <div>
                       <label className="ptm-label">Filter by Wing</label>
@@ -890,20 +898,20 @@ export default function WardenPortal({ user, apiUrl, modules }) {
                           <div className="ptm-avatar-pastel">🛠️</div>
                           <div className="ptm-list-main">
                             <div className="ptm-list-title">{c.summary}</div>
-                            <div className="ptm-list-sub">
+                            <div className="ptm-list-sub tabular-nums">
                               {c.ticket_id} • {c.wing || 'Wing N/A'} Room {c.room} • {c.student_name || c.student_id}
                             </div>
-                            <span className="ptm-tag-pill">{c.routed_to} • {c.created_at}</span>
+                            <span className="ptm-tag-pill tabular-nums">{c.routed_to} • {c.created_at}</span>
                           </div>
-                          <span
-                            className="ptm-status-badge"
-                            style={{
-                              background: isDone ? '#DCFCE7' : isWorking ? '#E0E7FF' : '#FEF3C7',
-                              color: isDone ? '#15803D' : isWorking ? '#3730A3' : '#B45309',
-                            }}
-                          >
-                            {c.status} ›
-                          </span>
+                          {isDone ? (
+                            <StatusPill tone="success">{c.status} ›</StatusPill>
+                          ) : isWorking ? (
+                            <span className="ptm-status-badge bg-[var(--status-info-bg)] text-[var(--status-info-text)] border border-[var(--status-info-border)]">
+                              {c.status} ›
+                            </span>
+                          ) : (
+                            <StatusPill tone="warning">{c.status} ›</StatusPill>
+                          )}
                         </div>
                         );
                       })}
@@ -922,26 +930,25 @@ export default function WardenPortal({ user, apiUrl, modules }) {
               <div>
                 <div className="ptm-drill-header">
                   <button className="ptm-back-btn" onClick={() => setPage('complaints')}>←</button>
-                  <span className="ptm-tag-pill">{selectedTicket.ticket_id} • {selectedTicket.wing} Room {selectedTicket.room}</span>
+                  <span className="ptm-tag-pill tabular-nums">{selectedTicket.ticket_id} • {selectedTicket.wing} Room {selectedTicket.room}</span>
                   <h1 className="ptm-page-title">{selectedTicket.summary}</h1>
                 </div>
                 <div className="ptm-card">
-                  <p style={{ marginBottom: '12px' }}>{selectedTicket.description}</p>
-                  <div className="ptm-list-sub" style={{ marginBottom: '8px' }}>
+                  <p className="mb-3">{selectedTicket.description}</p>
+                  <div className="ptm-list-sub mb-2">
                     <strong>Status:</strong> {selectedTicket.status}
                   </div>
-                  <div className="ptm-list-sub" style={{ marginBottom: '14px' }}>
+                  <div className="ptm-list-sub mb-3.5 tabular-nums">
                     <strong>Student:</strong> {selectedTicket.student_name || selectedTicket.student_id} • 📞 {selectedTicket.student_phone || 'N/A'}
                   </div>
                   {!isResolvedTicket && (
                     <>
                       <textarea
                         rows="2"
-                        className="ptm-input"
+                        className="ptm-input mb-3"
                         placeholder="Add Warden / Maintenance Supervisor action remark..."
                         value={wardenRemark}
                         onChange={(e) => setWardenRemark(e.target.value)}
-                        style={{ marginBottom: '12px' }}
                       />
                       <div className="ptm-grid-2">
                         {!isInProgressTicket && (
@@ -965,11 +972,11 @@ export default function WardenPortal({ user, apiUrl, modules }) {
                 <div className="ptm-drill-header">
                   <span className="ptm-tag-pill">{hostelBlock} • PHYSICAL REGISTER</span>
                   <h1 className="ptm-page-title">Hostel Complaint Register</h1>
-                  <p className="ptm-page-sub">Filter maintenance requests by wing and category, then export a print-ready landscape register.</p>
+                  <p className="ptm-page-sub">Filter by wing and category to export a landscape PDF.</p>
                 </div>
 
                 <div className="ptm-card">
-                  <div className="ptm-grid-2" style={{ marginBottom: '14px' }}>
+                  <div className="ptm-grid-2 mb-3.5">
                     <div>
                       <label className="ptm-label">Wing</label>
                       <select className="ptm-input" value={regWing} onChange={(e) => setRegWing(e.target.value)}>
@@ -990,34 +997,34 @@ export default function WardenPortal({ user, apiUrl, modules }) {
                     </div>
                   </div>
 
-                  <button className="ptm-btn-primary" onClick={handlePrintRegister}>
+                  <button className="ptm-btn-primary tabular-nums" onClick={handlePrintRegister}>
                     📥 Download Register PDF ({filteredRegister.length})
                   </button>
                 </div>
 
-                <div className="ptm-card" style={{ overflowX: 'auto' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12.5px' }}>
+                <div className="ptm-card overflow-x-auto">
+                  <table className="w-full border-collapse text-[12.5px]">
                     <thead>
-                      <tr style={{ borderBottom: '2px solid #E5E7EB', textAlign: 'left' }}>
-                        <th style={{ padding: '10px 8px' }}>Ticket / Date</th>
-                        <th style={{ padding: '10px 8px' }}>Wing / Room</th>
-                        <th style={{ padding: '10px 8px' }}>Student</th>
-                        <th style={{ padding: '10px 8px' }}>Mobile</th>
-                        <th style={{ padding: '10px 8px' }}>Category</th>
-                        <th style={{ padding: '10px 8px' }}>Complaint / Action</th>
-                        <th style={{ padding: '10px 8px' }}>Status</th>
+                      <tr className="border-b-2 border-[var(--vidyut-border)] text-left">
+                        <th className="px-2 py-2.5">Ticket / Date</th>
+                        <th className="px-2 py-2.5">Wing / Room</th>
+                        <th className="px-2 py-2.5">Student</th>
+                        <th className="px-2 py-2.5">Mobile</th>
+                        <th className="px-2 py-2.5">Category</th>
+                        <th className="px-2 py-2.5">Complaint / Action</th>
+                        <th className="px-2 py-2.5">Status</th>
                       </tr>
                     </thead>
                     <tbody>
                       {filteredRegister.map((c) => (
-                        <tr key={c.ticket_id} style={{ borderBottom: '1px solid #F1F5F9' }}>
-                          <td style={{ padding: '10px 8px' }}><strong>{c.ticket_id}</strong><br/><span style={{ fontSize: '11px', color: '#6B7280' }}>{c.created_at}</span></td>
-                          <td style={{ padding: '10px 8px' }}>{c.wing}<br/>{c.room}</td>
-                          <td style={{ padding: '10px 8px' }}>{c.student_name || c.student_id}</td>
-                          <td style={{ padding: '10px 8px' }}>{c.student_phone || '-'}</td>
-                          <td style={{ padding: '10px 8px' }}>{c.routed_to || c.category}</td>
-                          <td style={{ padding: '10px 8px' }}><strong>{c.summary}</strong><br/>{c.description}</td>
-                          <td style={{ padding: '10px 8px' }}>{c.status}</td>
+                        <tr key={c.ticket_id} className="border-b border-[var(--vidyut-border)]">
+                          <td className="px-2 py-2.5 tabular-nums"><strong>{c.ticket_id}</strong><br/><span className="text-[11px] text-[var(--vidyut-muted)]">{c.created_at}</span></td>
+                          <td className="px-2 py-2.5 tabular-nums">{c.wing}<br/>{c.room}</td>
+                          <td className="px-2 py-2.5">{c.student_name || c.student_id}</td>
+                          <td className="px-2 py-2.5 tabular-nums">{c.student_phone || '-'}</td>
+                          <td className="px-2 py-2.5">{c.routed_to || c.category}</td>
+                          <td className="px-2 py-2.5"><strong>{c.summary}</strong><br/>{c.description}</td>
+                          <td className="px-2 py-2.5">{c.status}</td>
                         </tr>
                       ))}
                     </tbody>

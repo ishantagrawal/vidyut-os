@@ -96,7 +96,7 @@ export default function DeanHomeView({
             </div>
             {fundRows.length ? fundRows.map((row) => (
               <div className="ptm-dean-fund-row" key={row.clubId}>
-                <div className="ptm-row-between"><strong>{row.clubName}</strong><span>₹{row.amount.toLocaleString('en-IN')}</span></div>
+                <div className="ptm-row-between"><strong>{row.clubName}</strong><span className="tabular-nums">₹{row.amount.toLocaleString('en-IN')}</span></div>
                 <div className="ptm-dean-fund-track"><span style={{ width: `${(row.amount / maxApprovedFunds) * 100}%` }} /></div>
               </div>
             )) : <p className="ptm-empty-state">No approved event budgets recorded yet.</p>}

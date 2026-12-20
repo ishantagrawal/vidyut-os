@@ -33,7 +33,7 @@ export default function DeanOperationsView({
           <div className="ptm-drill-header">
             <button className="ptm-back-btn" onClick={() => setPage('home')}>←</button>
             <h1 className="ptm-page-title">Central Institute Maintenance Wings</h1>
-            <p className="ptm-page-sub">Central wings serve all configured hostels ({hostels.length}).</p>
+            <p className="ptm-page-sub tabular-nums">Central wings serve all configured hostels ({hostels.length}).</p>
           </div>
 
           <div className="ptm-card">
@@ -75,14 +75,14 @@ export default function DeanOperationsView({
           </div>
 
           <div className="ptm-card">
-            <div className="ptm-section-title">Active Central Departments ({centralDepts.length})</div>
+            <div className="ptm-section-title tabular-nums">Active Central Departments ({centralDepts.length})</div>
             <div className="ptm-list">
               {centralDepts.map((d) => (
                 <div key={d.id} className="ptm-list-row">
                   <div className="ptm-avatar-pastel">{d.icon || '⚡'}</div>
                   <div className="ptm-list-main">
                     <div className="ptm-list-title">{d.title}</div>
-                    <div className="ptm-list-sub">ID: {d.id} • Scope: All configured hostels ({hostels.length})</div>
+                    <div className="ptm-list-sub tabular-nums">ID: {d.id} • Scope: All configured hostels ({hostels.length})</div>
                   </div>
                 </div>
               ))}
@@ -112,7 +112,7 @@ export default function DeanOperationsView({
               </label>
               <button type="submit" className="ptm-btn-primary">Save Hostel Configuration</button>
             </form>
-            <div className="ptm-list" style={{ marginTop: '14px' }}>
+            <div className="ptm-list mt-3.5">
               {hostels.map((hostel) => (
                 <div className="ptm-list-row" key={hostel.hostel_id}>
                   <div className="ptm-avatar-pastel">🏢</div>
@@ -188,7 +188,7 @@ export default function DeanOperationsView({
                   <div className="ptm-avatar-pastel">🏢</div>
                   <div className="ptm-list-main">
                     <div className="ptm-list-title">{h.name}</div>
-                    <div className="ptm-list-sub">
+                    <div className="ptm-list-sub tabular-nums">
                       {(h.wings || []).length} wings
                       {h.warden_id && <> • Warden account: <strong>{h.warden_id}</strong></>}
                       {h.warden_email && <> • ✉️ {h.warden_email}</>}
@@ -209,7 +209,7 @@ export default function DeanOperationsView({
           </div>
           <div className="ptm-card">
             <div className="ptm-section-title">Add authorized gate staff</div>
-            <p className="ptm-list-sub">Only listed security accounts can validate student outpass QR codes. Set the account password in Staff account access after adding it.</p>
+            <p className="ptm-list-sub">Only listed security accounts can verify gate outpasses; set passwords in Staff accounts.</p>
             <form onSubmit={handleSaveGateSecurity} className="ptm-form-stack">
               <div className="ptm-grid-2">
                 <label className="ptm-label">Staff account ID
@@ -231,7 +231,7 @@ export default function DeanOperationsView({
             </form>
           </div>
           <div className="ptm-card">
-            <div className="ptm-section-title">Authorized staff ({gateSecurityStaff.length})</div>
+            <div className="ptm-section-title tabular-nums">Authorized staff ({gateSecurityStaff.length})</div>
             {gateSecurityStaff.length === 0 ? (
               <div className="ptm-list-sub">No gate security accounts configured.</div>
             ) : (
@@ -241,7 +241,7 @@ export default function DeanOperationsView({
                     <div className="ptm-avatar-pastel"><Shield size={18} /></div>
                     <div className="ptm-list-main">
                       <div className="ptm-list-title">{staff.full_name} ({staff.user_id})</div>
-                      <div className="ptm-list-sub">{staff.email}{staff.phone ? ` · ${staff.phone}` : ''}</div>
+                      <div className="ptm-list-sub tabular-nums">{staff.email}{staff.phone ? ` · ${staff.phone}` : ''}</div>
                     </div>
                   </div>
                 ))}

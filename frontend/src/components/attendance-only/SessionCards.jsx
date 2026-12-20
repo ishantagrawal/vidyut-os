@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { extractErrorMessage } from '../../utils/errorParser.ts';
 import { Button, Icon } from '../ui/DesignSystem';
+import { ListRowSkeleton } from '../SkeletonLoader';
 import {
   Drawer,
   DrawerClose,
@@ -195,7 +196,7 @@ export function SessionCards({ apiUrl, sessions, onClose, onOverride }) {
 
             <div className="av-live-audit-wrap">
               <button type="button" className="av-secondary av-audit-btn" onClick={() => void loadAudit(session)}>
-                {auditLoading[session.id] ? 'Loading audit…' : auditOpen[session.id] ? 'Hide audit trail' : 'View audit trail'}
+                {auditOpen[session.id] ? 'Hide audit trail' : 'View audit trail'}
               </button>
               {auditErrors[session.id] && <p className="av-error" role="alert">{auditErrors[session.id]}</p>}
             </div>
@@ -209,14 +210,20 @@ export function SessionCards({ apiUrl, sessions, onClose, onOverride }) {
                   <DrawerDescription>Manual overrides and timestamps recorded for this session.</DrawerDescription>
                 </DrawerHeader>
                 <div className="av-history-list" aria-live="polite">
-                  {(auditRows[session.id] || []).map((entry) => (
-                    <div className="av-history-row" key={entry.id}>
-                      <span><strong>{entry.roll_no || entry.student_id}</strong> · {entry.previous_status || 'Unmarked'} → {entry.new_status}</span>
-                      <span>{entry.actor_name || entry.actor_id}</span>
-                      <small className="tabular-nums">{entry.reason} · {new Date(entry.created_at).toLocaleString()}</small>
-                    </div>
-                  ))}
-                  {auditRows[session.id]?.length === 0 && <p className="av-empty">No manual attendance changes have been recorded.</p>}
+                  {auditLoading[session.id] ? (
+                    <ListRowSkeleton count={3} />
+                  ) : (
+                    <>
+                      {(auditRows[session.id] || []).map((entry) => (
+                        <div className="av-history-row" key={entry.id}>
+                          <span><strong>{entry.roll_no || entry.student_id}</strong> · {entry.previous_status || 'Unmarked'} → {entry.new_status}</span>
+                          <span>{entry.actor_name || entry.actor_id}</span>
+                          <small className="tabular-nums">{entry.reason} · {new Date(entry.created_at).toLocaleString()}</small>
+                        </div>
+                      ))}
+                      {auditRows[session.id]?.length === 0 && <p className="av-empty">No manual attendance changes have been recorded.</p>}
+                    </>
+                  )}
                 </div>
                 <div className="mt-4">
                   <DrawerClose asChild>

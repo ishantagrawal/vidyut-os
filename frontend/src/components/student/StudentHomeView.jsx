@@ -54,20 +54,16 @@ export default function StudentHomeView({
             type="button"
             onClick={onOpenProfileInCampus}
             aria-label="Open profile"
-            className="w-10 h-10 rounded-full bg-gradient-to-br from-emerald-500 via-teal-600 to-slate-900 p-[1.5px] shadow-xs shrink-0 active:scale-95 transition-transform"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--vidyut-border)] bg-[var(--vidyut-subtle)] text-xs font-bold tracking-tight text-[var(--vidyut-ink)] transition-transform active:scale-95"
           >
-            <div className="w-full h-full rounded-full bg-white dark:bg-[#111827] flex items-center justify-center">
-              <span className="text-xs font-bold tracking-tight text-[var(--text-primary)]">
-                {(safeUser.full_name || 'ST').split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase()}
-              </span>
-            </div>
+            {(safeUser.full_name || 'ST').split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase()}
           </button>
           <div className="min-w-0">
             <p className="text-[11px] font-medium text-[var(--text-secondary)] leading-tight">{greeting},</p>
             <h1 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)] leading-tight mt-0.5 truncate">
               {safeUser.full_name || studentName}
             </h1>
-            <div className="mt-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#F1F5F9] dark:bg-[#1E293B] border border-[#E2E8F0] dark:border-[#1E293B]">
+            <div className="mt-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[var(--vidyut-subtle)] border border-[var(--vidyut-border)]">
               <span className="text-[10px] font-mono font-medium text-[var(--text-secondary)] tabular-nums">
                 {safeUser.user_id || 'STUDENT'}
               </span>
@@ -100,21 +96,16 @@ export default function StudentHomeView({
       </div>
 
       {/* Hero Attendance Action Card */}
-      <section className="ptm-attendance-hero relative overflow-hidden rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-[#1E293B] p-4">
-        <div
-          className={`pointer-events-none absolute -top-12 -right-12 w-40 h-40 rounded-full blur-2xl transition-colors duration-300 ${
-            heroModePref === 'offline' ? 'bg-amber-500/10 dark:bg-amber-500/15' : 'bg-emerald-500/10 dark:bg-emerald-500/15'
-          }`}
-        />
-        <div className="flex items-center justify-between gap-2 relative z-10">
+      <section className="ptm-attendance-hero rounded-[var(--radius-lg)] bg-[var(--vidyut-surface)] border border-[var(--vidyut-border)] p-4">
+        <div className="flex items-center justify-between gap-2">
           <button
             type="button"
             onClick={onToggleHeroMode}
             title="Toggle Online vs Offline BLE Mode"
             className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-full border text-[11px] font-medium active:scale-95 transition-all ${
               heroModePref === 'offline'
-                ? 'bg-amber-500/10 border-amber-500/25 text-amber-700 dark:text-amber-400'
-                : 'bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-400'
+                ? 'bg-[var(--status-warn-bg)] border-[var(--status-warn-border)] text-[var(--status-warn-text)]'
+                : 'bg-[var(--status-ok-bg)] border-[var(--status-ok-border)] text-[var(--status-ok-text)]'
             }`}
           >
             <span className="relative flex h-2 w-2">
@@ -129,7 +120,7 @@ export default function StudentHomeView({
 
         </div>
 
-        <div className="mt-1 relative z-10">
+        <div className="mt-1">
           <p className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-secondary)]">
             {latestHomeSession ? 'Detected Nearby Session' : 'Classroom Check-In'}
           </p>
@@ -145,11 +136,11 @@ export default function StudentHomeView({
           </p>
         </div>
 
-        <div className="grid grid-cols-12 gap-2.5 relative z-10">
+        <div className="flex flex-wrap gap-2.5">
           <button
             type="button"
             onClick={() => onNavigatePage('classroom_ble')}
-            className="col-span-8 h-11 rounded-xl bg-[#0F172A] dark:bg-emerald-500 text-white dark:text-slate-950 font-semibold text-xs flex items-center justify-center gap-2 shadow-xs hover:opacity-95 active:scale-[0.98] transition-all px-2"
+            className="flex-[1.6_1_190px] min-h-[var(--ctl-md)] rounded-[var(--radius-md)] bg-[var(--vidyut-primary)] text-[var(--accent-primary-ink)] font-semibold text-xs flex items-center justify-center gap-2 hover:opacity-95 active:scale-[0.98] transition-all px-3 whitespace-nowrap"
           >
             <BluetoothConnected className="w-4 h-4 shrink-0" />
             <span>Classroom Check-In (BLE)</span>
@@ -157,19 +148,19 @@ export default function StudentHomeView({
           <button
             type="button"
             onClick={() => onNavigatePage(showAttendanceV2 ? 'attendance_v2' : showAttendance ? 'attendance' : 'classroom_ble')}
-            className="col-span-4 h-11 rounded-xl bg-[#F1F5F9] dark:bg-[#1E293B] border border-[#E2E8F0] dark:border-[#1E293B] text-[#0F172A] dark:text-[#F8FAFC] font-medium text-xs flex items-center justify-center hover:opacity-90 active:scale-[0.98] transition-all px-2"
+            className="flex-[1_1_108px] min-h-[var(--ctl-md)] rounded-[var(--radius-md)] bg-[var(--vidyut-subtle)] border border-[var(--vidyut-border)] text-[var(--vidyut-ink)] font-medium text-xs flex items-center justify-center hover:opacity-90 active:scale-[0.98] transition-all px-3 whitespace-nowrap"
           >
             View History
           </button>
         </div>
       </section>
 
-      {/* 3-Column Summary Metric Cards (Symmetric Equal-Height Grid) */}
-      <div className="grid grid-cols-3 gap-3">
+      {/* 3-Column Summary Metric Cards (Responsive Grid) */}
+      <div className="grid grid-cols-2 min-[380px]:grid-cols-3 gap-2.5">
         <button
           type="button"
           onClick={() => onNavigatePage('classroom_ble')}
-          className="text-left rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-[#1E293B] p-3 flex flex-col justify-between h-[104px] hover:border-slate-300 dark:hover:border-slate-700 active:scale-[0.98] transition-all"
+          className="min-w-0 text-left rounded-[var(--radius-lg)] bg-[var(--vidyut-surface)] border border-[var(--vidyut-border)] p-3 flex flex-col justify-between min-h-[100px] hover:border-[var(--vidyut-border-input)] active:scale-[0.98] transition-all"
         >
           <span className="text-[11px] font-medium text-[var(--text-secondary)] leading-tight">Class</span>
           <span className="text-lg font-bold tracking-tight text-[var(--text-primary)] tabular-nums">
@@ -177,10 +168,10 @@ export default function StudentHomeView({
           </span>
           <span className={`inline-flex items-center self-start max-w-full px-1.5 py-0.5 rounded-md text-[10px] font-semibold tabular-nums whitespace-normal break-words leading-tight ${
             openClassSessions.length > 0 || (classAttendancePercent !== null && classAttendancePercent >= 75)
-              ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+              ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok-text)]'
               : classAttendancePercent !== null
-              ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
-              : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
+              ? 'bg-[var(--status-danger-bg)] text-[var(--status-danger-text)]'
+              : 'bg-[var(--vidyut-subtle)] text-[var(--text-secondary)]'
           }`}>
             {openClassSessions.length > 0
               ? `${openClassSessions[0].course_code || openClassSessions[0].course_title || 'Class'} live now`
@@ -190,12 +181,12 @@ export default function StudentHomeView({
           </span>
         </button>
 
-        <div className="rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-[#1E293B] p-3 flex flex-col justify-between h-[104px]">
+        <div className="min-w-0 rounded-[var(--radius-lg)] bg-[var(--vidyut-surface)] border border-[var(--vidyut-border)] p-3 flex flex-col justify-between min-h-[100px]">
           <span className="text-[11px] font-medium text-[var(--text-secondary)] leading-tight">Hostel</span>
           <span className="text-lg font-bold tracking-tight text-[var(--text-primary)] tabular-nums">
             {latestHostelStatus === 'PRESENT' ? 'In' : '—'}
           </span>
-          <span className="inline-flex items-center self-start px-1.5 py-0.5 rounded-md bg-indigo-500/10 text-indigo-700 dark:text-indigo-400 text-[10px] font-semibold truncate max-w-full">
+          <span className="inline-flex items-center self-start px-1.5 py-0.5 rounded-md bg-[var(--status-info-bg)] text-[var(--status-info-text)] text-[10px] font-semibold truncate max-w-full">
             {homeHostelHistory?.wing_name || formatWingLabel(safeUser.wing, 'Not assigned')}
           </span>
         </div>
@@ -203,7 +194,7 @@ export default function StudentHomeView({
         <button
           type="button"
           onClick={() => onNavigatePage(showOutpass && !isDayScholar ? 'leave_pass' : 'my_complaints')}
-          className="text-left rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-[#1E293B] p-3 flex flex-col justify-between h-[104px] hover:border-slate-300 dark:hover:border-slate-700 active:scale-[0.98] transition-all"
+          className="col-span-2 min-[380px]:col-span-1 min-w-0 text-left rounded-[var(--radius-lg)] bg-[var(--vidyut-surface)] border border-[var(--vidyut-border)] p-3 flex flex-col justify-between min-h-[100px] hover:border-[var(--vidyut-border-input)] active:scale-[0.98] transition-all"
         >
           <span className="text-[11px] font-medium text-[var(--text-secondary)] leading-tight">Requests</span>
           <span className="text-lg font-bold tracking-tight text-[var(--text-primary)] tabular-nums">
@@ -266,10 +257,10 @@ export default function StudentHomeView({
                   key={event.event_id}
                   type="button"
                   onClick={() => onSelectEvent(event)}
-                  className="text-left rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-[#1E293B] p-3.5 flex flex-col gap-2 hover:border-slate-300 dark:hover:border-slate-700 active:scale-[0.99] transition-all"
+                  className="text-left rounded-[var(--radius-lg)] bg-[var(--vidyut-surface)] border border-[var(--vidyut-border)] p-3.5 flex flex-col gap-2 hover:border-[var(--vidyut-border-input)] active:scale-[0.99] transition-all"
                 >
                   <div className="w-full flex items-center justify-between gap-2">
-                    <span className="px-2 py-0.5 rounded-full bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 text-[10px] font-semibold">
+                    <span className="px-2 py-0.5 rounded-full bg-[var(--status-info-bg)] text-[var(--status-info-text)] text-[10px] font-semibold">
                       {event.club_id || 'Event'}
                     </span>
                     <span className="text-[11px] text-[var(--text-secondary)] tabular-nums truncate">
@@ -281,7 +272,7 @@ export default function StudentHomeView({
                     <span className="flex items-center gap-1.5 tabular-nums">
                       <Users className="w-3.5 h-3.5" /> {event.rsvps?.length || 0} students RSVP&apos;d
                     </span>
-                    <span className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400">
+                    <span className="inline-flex items-center gap-1 font-medium text-[var(--status-ok-text)]">
                       Details <ChevronRight size={14} strokeWidth={1.75} />
                     </span>
                   </div>
@@ -292,9 +283,9 @@ export default function StudentHomeView({
                   key={notice.notice_id}
                   type="button"
                   onClick={() => onSelectNotice(notice)}
-                  className="text-left rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-[#1E293B] p-3.5 flex flex-col gap-2 hover:border-slate-300 dark:hover:border-slate-700 active:scale-[0.99] transition-all"
+                  className="text-left rounded-[var(--radius-lg)] bg-[var(--vidyut-surface)] border border-[var(--vidyut-border)] p-3.5 flex flex-col gap-2 hover:border-[var(--vidyut-border-input)] active:scale-[0.99] transition-all"
                 >
-                  <span className="self-start px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-700 dark:text-amber-400 text-[10px] font-semibold">
+                  <span className="self-start px-2 py-0.5 rounded-full bg-[var(--status-warn-bg)] text-[var(--status-warn-text)] text-[10px] font-semibold">
                     {notice.club_id || 'Notice'}
                   </span>
                   <h3 className="text-sm font-semibold text-[var(--text-primary)] leading-snug">{notice.title}</h3>
@@ -305,7 +296,7 @@ export default function StudentHomeView({
               ))}
             </>
           ) : (
-            <div className="rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-[#1E293B] p-3.5 text-xs text-[var(--text-secondary)]">
+            <div className="rounded-[var(--radius-lg)] bg-[var(--vidyut-surface)] border border-[var(--vidyut-border)] p-3.5 text-xs text-[var(--text-secondary)]">
               No upcoming events are published yet.
             </div>
           )}
@@ -314,7 +305,7 @@ export default function StudentHomeView({
             <button
               type="button"
               onClick={() => onNavigatePage('notices')}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-medium text-[var(--text-primary)]"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-[var(--radius-md)] bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-medium text-[var(--text-primary)] tabular-nums"
             >
               <Megaphone className="w-3.5 h-3.5 text-amber-500" />
               <span>Notice board ({notices.length})</span>

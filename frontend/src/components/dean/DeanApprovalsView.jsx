@@ -16,6 +16,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { safeExternalUrl } from '../../utils/html';
+import { StatusPill } from '../ui/DesignSystem';
 
 export default function DeanApprovalsView({
   showCampusLife,
@@ -47,13 +48,13 @@ export default function DeanApprovalsView({
         <div>
           <div className="ptm-drill-header">
             <button className="ptm-back-btn" onClick={() => setPage('home')}>←</button>
-            <h1 className="ptm-page-title">Pending Event Requisitions ({pendingEvents.length})</h1>
-            <p className="ptm-page-sub">Click any event to inspect its full requisition dossier and automated time-clash audit.</p>
+            <h1 className="ptm-page-title tabular-nums">Pending Event Requisitions ({pendingEvents.length})</h1>
+            <p className="ptm-page-sub">Inspect event requisitions and time-clash audits.</p>
           </div>
 
           <div className="ptm-card">
             {pendingEvents.length === 0 ? (
-              <div className="ptm-list-sub" style={{ textAlign: 'center', padding: '24px' }}>
+              <div className="ptm-list-sub p-6 text-center">
                 All pending club event proposals have been reviewed.
               </div>
             ) : (
@@ -65,27 +66,16 @@ export default function DeanApprovalsView({
                       <div className="ptm-avatar-pastel"><Clock size={18} /></div>
                       <div className="ptm-list-main">
                         <div className="ptm-list-title">{ev.title}</div>
-                        <div className="ptm-list-sub" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <div className="ptm-list-sub flex items-center gap-2 flex-wrap tabular-nums">
                           <strong>{ev.club_id}</strong>
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><MapPin size={13} /> {ev.venue}</span>
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Calendar size={13} /> {ev.date} ({ev.start_time} - {ev.end_time})</span>
+                          <span className="inline-flex items-center gap-1"><MapPin size={13} /> {ev.venue}</span>
+                          <span className="inline-flex items-center gap-1"><Calendar size={13} /> {ev.date} ({ev.start_time} - {ev.end_time})</span>
                         </div>
-                        <span
-                          className="ptm-tag-pill"
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 4,
-                            background: audit.clash ? '#FEF3C7' : '#DCFCE7',
-                            color: audit.clash ? '#92400E' : '#166534'
-                          }}
-                        >
+                        <StatusPill tone={audit.clash ? 'warning' : 'success'} className="mt-1 inline-flex items-center gap-1">
                           {audit.clash ? <><AlertCircle size={12} /> Time Overlap Detected</> : <><CheckCircle2 size={12} /> Slot Clear</>}
-                        </span>
+                        </StatusPill>
                       </div>
-                      <span className="ptm-status-badge" style={{ background: '#FEF3C7', color: '#B45309' }}>
-                        Open Dossier ›
-                      </span>
+                      <StatusPill tone="warning">Open Dossier ›</StatusPill>
                     </div>
                   );
                 })}
@@ -103,30 +93,27 @@ export default function DeanApprovalsView({
                     <div className="ptm-avatar-pastel"><Ticket size={18} /></div>
                     <div className="ptm-list-main">
                       <div className="ptm-list-title">{ev.title}</div>
-                      <div className="ptm-list-sub" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <div className="ptm-list-sub flex items-center gap-2 flex-wrap tabular-nums">
                         <span>{ev.club_id}</span>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><MapPin size={13} /> {ev.venue}</span>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Calendar size={13} /> {ev.date}</span>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Users size={13} /> {ev.rsvps?.length || 0} Attending</span>
+                        <span className="inline-flex items-center gap-1"><MapPin size={13} /> {ev.venue}</span>
+                        <span className="inline-flex items-center gap-1"><Calendar size={13} /> {ev.date}</span>
+                        <span className="inline-flex items-center gap-1"><Users size={13} /> {ev.rsvps?.length || 0} Attending</span>
                       </div>
                     </div>
                     <button
                       type="button"
-                      className="ptm-btn-danger"
-                      style={{ width: 'auto', padding: '6px 12px', fontSize: '11px', marginRight: '8px', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                      className="ptm-btn-danger !w-auto px-3 py-1.5 text-[11px] mr-2 inline-flex items-center gap-1"
                       onClick={(e) => handleDeleteEvent(ev.event_id, e)}
                     >
                       <Trash2 size={13} /> Delete
                     </button>
-                    <span
-                      className="ptm-status-badge"
-                      style={{
-                        background: ev.status === 'Approved' ? '#DCFCE7' : '#FEE2E2',
-                        color: ev.status === 'Approved' ? '#15803D' : '#B91C1C'
-                      }}
-                    >
-                      {ev.status} ›
-                    </span>
+                    {ev.status === 'Approved' ? (
+                      <StatusPill tone="success">{ev.status} ›</StatusPill>
+                    ) : (
+                      <span className="ptm-status-badge bg-[var(--status-danger-bg)] text-[var(--status-danger-text)] border border-[var(--status-danger-border)]">
+                        {ev.status} ›
+                      </span>
+                    )}
                   </div>
                 ))}
             </div>
@@ -141,17 +128,17 @@ export default function DeanApprovalsView({
         <div>
           <div className="ptm-drill-header">
             <button className="ptm-back-btn" onClick={() => setPage(previousPage || 'event_approvals')}>←</button>
-            <span className="ptm-tag-pill">{selectedEvent.event_id} • {selectedEvent.status}</span>
+            <span className="ptm-tag-pill tabular-nums">{selectedEvent.event_id} • {selectedEvent.status}</span>
             <h1 className="ptm-page-title">{selectedEvent.title}</h1>
             <p className="ptm-page-sub">Submitted by {selectedEvent.club_id}</p>
           </div>
 
           {selectedEvent.image_url && (
-            <div className="ptm-card" style={{ padding: '12px', overflow: 'hidden' }}>
+            <div className="ptm-card p-3 overflow-hidden">
               <img
                 src={selectedEvent.image_url}
                 alt={selectedEvent.title}
-                style={{ width: '100%', maxHeight: '320px', objectFit: 'cover', borderRadius: '12px' }}
+                className="w-full max-h-80 object-cover rounded-[var(--radius-md)]"
                 onError={(e) => {
                   e.target.style.display = 'none';
                 }}
@@ -161,7 +148,7 @@ export default function DeanApprovalsView({
 
           <div className="ptm-card">
             <div className="ptm-section-title">Event Requisition Dossier</div>
-            <p style={{ whiteSpace: 'pre-line', color: '#1F2937', marginBottom: '14px', lineHeight: 1.55 }}>
+            <p className="whitespace-pre-line text-[var(--vidyut-ink)] mb-3.5 leading-relaxed">
               {selectedEvent.description}
             </p>
 
@@ -169,16 +156,11 @@ export default function DeanApprovalsView({
               const audit = checkTimeClash(selectedEvent);
               return (
                 <div
-                  style={{
-                    background: audit.clash ? '#FEF3C7' : '#DCFCE7',
-                    border: `1px solid ${audit.clash ? '#FCD34D' : '#86EFAC'}`,
-                    color: audit.clash ? '#92400E' : '#166534',
-                    padding: '12px 14px',
-                    borderRadius: '10px',
-                    fontWeight: 700,
-                    fontSize: '13px',
-                    marginBottom: '16px'
-                  }}
+                  className={`px-3.5 py-3 rounded-[var(--radius-md)] border font-bold text-[13px] mb-4 ${
+                    audit.clash
+                      ? 'bg-[var(--status-warn-bg)] border-[var(--status-warn-border)] text-[var(--status-warn-text)]'
+                      : 'bg-[var(--status-ok-bg)] border-[var(--status-ok-border)] text-[var(--status-ok-text)]'
+                  }`}
                 >
                   {audit.text}
                 </div>
@@ -188,56 +170,55 @@ export default function DeanApprovalsView({
             <div className="ptm-list">
               <div className="ptm-list-row">
                 <div className="ptm-list-main">
-                  <div className="ptm-list-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><MapPin size={15} color="#002970" /> Venue</div>
+                  <div className="ptm-list-title flex items-center gap-1.5"><MapPin size={15} className="text-[var(--vidyut-accent-text)]" /> Venue</div>
                   <div className="ptm-list-sub">{selectedEvent.venue}</div>
                 </div>
               </div>
               <div className="ptm-list-row">
                 <div className="ptm-list-main">
-                  <div className="ptm-list-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Calendar size={15} color="#002970" /> Date &amp; Timing</div>
-                  <div className="ptm-list-sub">
+                  <div className="ptm-list-title flex items-center gap-1.5"><Calendar size={15} className="text-[var(--vidyut-accent-text)]" /> Date &amp; Timing</div>
+                  <div className="ptm-list-sub tabular-nums">
                     {selectedEvent.date} ({selectedEvent.start_time} to {selectedEvent.end_time})
                   </div>
                 </div>
               </div>
               <div className="ptm-list-row">
                 <div className="ptm-list-main">
-                  <div className="ptm-list-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Wallet size={15} color="#002970" /> Estimated Budget &amp; Funding</div>
-                  <div className="ptm-list-sub">
+                  <div className="ptm-list-title flex items-center gap-1.5"><Wallet size={15} className="text-[var(--vidyut-accent-text)]" /> Estimated Budget &amp; Funding</div>
+                  <div className="ptm-list-sub tabular-nums">
                     Budget: {selectedEvent.budget || 'Not Specified'} • Source: {selectedEvent.funding_source || 'Institute / Self'}
                   </div>
                 </div>
               </div>
               <div className="ptm-list-row">
                 <div className="ptm-list-main">
-                  <div className="ptm-list-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Mic size={15} color="#002970" /> Chief Guest / Speakers</div>
+                  <div className="ptm-list-title flex items-center gap-1.5"><Mic size={15} className="text-[var(--vidyut-accent-text)]" /> Chief Guest / Speakers</div>
                   <div className="ptm-list-sub">{selectedEvent.chief_guest || 'None'}</div>
                 </div>
               </div>
               <div className="ptm-list-row">
                 <div className="ptm-list-main">
-                  <div className="ptm-list-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Users size={15} color="#002970" /> Expected Crowd &amp; Live RSVPs</div>
-                  <div className="ptm-list-sub">
+                  <div className="ptm-list-title flex items-center gap-1.5"><Users size={15} className="text-[var(--vidyut-accent-text)]" /> Expected Crowd &amp; Live RSVPs</div>
+                  <div className="ptm-list-sub tabular-nums">
                     Expected: {selectedEvent.expected_attendance || '100+'} • Confirmed Student RSVPs: {selectedEvent.rsvps?.length || 0}
                   </div>
                 </div>
               </div>
               <div className="ptm-list-row">
                 <div className="ptm-list-main">
-                  <div className="ptm-list-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Wrench size={15} color="#002970" /> Logistics &amp; Permissions Needed</div>
+                  <div className="ptm-list-title flex items-center gap-1.5"><Wrench size={15} className="text-[var(--vidyut-accent-text)]" /> Logistics &amp; Permissions Needed</div>
                   <div className="ptm-list-sub">{selectedEvent.logistics_needs || selectedEvent.logistics || 'Standard Venue Setup'}</div>
                 </div>
               </div>
             </div>
 
-            <div className="ptm-form-stack" style={{ marginTop: '14px' }}>
+            <div className="ptm-form-stack mt-3.5">
               {safeExternalUrl(selectedEvent.image_url) && (
                 <a
                   href={safeExternalUrl(selectedEvent.image_url)}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="ptm-btn-secondary"
-                  style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, textDecoration: 'none' }}
+                  className="ptm-btn-secondary inline-flex items-center justify-center gap-1.5 no-underline"
                 >
                   <Image size={15} /> Open Event Poster / Google Drive Attachment <ExternalLink size={14} />
                 </a>
@@ -247,15 +228,14 @@ export default function DeanApprovalsView({
                   href={safeExternalUrl(selectedEvent.registration_link)}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="ptm-btn-secondary"
-                  style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, textDecoration: 'none' }}
+                  className="ptm-btn-secondary inline-flex items-center justify-center gap-1.5 no-underline"
                 >
                   <ExternalLink size={15} /> View Registration / Google Form Link
                 </a>
               )}
             </div>
 
-            <div className="ptm-grid-2" style={{ marginTop: '18px' }}>
+            <div className="ptm-grid-2 mt-[18px]">
               <button
                 className="ptm-btn-primary"
                 onClick={() => handleApproveEvent(selectedEvent.event_id, 'Approved')}
@@ -272,8 +252,7 @@ export default function DeanApprovalsView({
 
             <button
               type="button"
-              className="ptm-btn-danger"
-              style={{ marginTop: '10px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
+              className="ptm-btn-danger mt-2.5 inline-flex items-center justify-center gap-1.5"
               onClick={(e) => handleDeleteEvent(selectedEvent.event_id, e)}
             >
               <Trash2 size={15} /> Permanently Delete Event from Portal
@@ -289,7 +268,7 @@ export default function DeanApprovalsView({
         <div>
           <div className="ptm-drill-header">
             <button className="ptm-back-btn" onClick={() => setPage('home')}>←</button>
-            <h1 className="ptm-page-title">Campus Notice Approvals ({pendingNotices.length} Pending)</h1>
+            <h1 className="ptm-page-title tabular-nums">Campus Notice Approvals ({pendingNotices.length} Pending)</h1>
           </div>
 
           <div className="ptm-card">
@@ -316,8 +295,7 @@ export default function DeanApprovalsView({
                     </div>
                     <button
                       type="button"
-                      className="ptm-btn-primary"
-                      style={{ width: 'auto', padding: '6px 14px', fontSize: '12px' }}
+                      className="ptm-btn-primary !w-auto px-3.5 py-1.5 text-xs"
                       onClick={(e) => {
                         e.stopPropagation();
                         handleApproveNotice(n.notice_id, 'Approved');
@@ -332,7 +310,7 @@ export default function DeanApprovalsView({
           </div>
 
           <div className="ptm-card">
-            <div className="ptm-section-title">Published Campus Notices ({notices.length})</div>
+            <div className="ptm-section-title tabular-nums">Published Campus Notices ({notices.length})</div>
             <div className="ptm-list">
               {notices.map((n) => (
                 <div
@@ -346,14 +324,13 @@ export default function DeanApprovalsView({
                   <div className="ptm-avatar-pastel"><Megaphone size={18} /></div>
                   <div className="ptm-list-main">
                     <div className="ptm-list-title">{n.title}</div>
-                    <div className="ptm-list-sub">
+                    <div className="ptm-list-sub tabular-nums">
                       {n.club_id} • {n.status} • {n.created_at}
                     </div>
                   </div>
                   <button
                     type="button"
-                    className="ptm-btn-danger"
-                    style={{ width: 'auto', padding: '6px 12px', fontSize: '11px' }}
+                    className="ptm-btn-danger !w-auto px-3 py-1.5 text-[11px]"
                     onClick={(e) => handleDeleteNotice(n.notice_id, e)}
                   >
                     🗑️ Delete
@@ -373,8 +350,8 @@ export default function DeanApprovalsView({
             <h1 className="ptm-page-title">{selectedNotice.title}</h1>
           </div>
           <div className="ptm-card">
-            <p style={{ whiteSpace: 'pre-line', marginBottom: '14px' }}>{selectedNotice.message}</p>
-            <div className="ptm-list-sub" style={{ marginBottom: '14px' }}>
+            <p className="whitespace-pre-line mb-3.5">{selectedNotice.message}</p>
+            <div className="ptm-list-sub mb-3.5">
               🎯 <strong>Target Audience:</strong> {selectedNotice.target_year} • {selectedNotice.target_branch}
             </div>
             <div className="ptm-grid-2">

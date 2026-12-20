@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../api';
 import { getCached, setCached } from '../cache';
 import { ListRowSkeleton } from './SkeletonLoader';
+import { StatusPill } from './ui/DesignSystem';
 
 async function readResponse(response, fallback) {
   const data = await response.json().catch(() => ({}));
@@ -91,12 +92,12 @@ export function WardenOutpassPanel({ apiUrl }) {
       <div className="ptm-card">
         <div className="ptm-section-title">Pending requests</div>
         {loading ? <ListRowSkeleton count={3} /> : outpasses.length === 0 ? <p className="ptm-list-sub">There are no pending outpass requests.</p> : (
-          <div className="ptm-list">
+          <div className="divide-y divide-[var(--vidyut-border)]">
             {outpasses.map((pass) => (
-              <article className="ptm-card" key={pass.pass_id}>
-                <div className="ptm-list-title">{pass.student_id} · {pass.pass_type} pass</div>
+              <article className="py-3 first:pt-0 last:pb-0 flex flex-col gap-2.5" key={pass.pass_id}>
+                <div className="ptm-list-title tabular-nums">{pass.student_id} · {pass.pass_type} pass</div>
                 <div className="ptm-list-sub">{pass.destination} · {pass.purpose}</div>
-                <p className="ptm-list-sub">Times are shown in your device time zone and checked against the college time zone.</p>
+                <p className="ptm-list-sub">Times validate in college time zone.</p>
                 <div className="ptm-grid-2">
                   <label className="ptm-label">Approved departure
                     <input className="ptm-input" type="datetime-local" value={timesById[pass.pass_id]?.departure_at || ''} onChange={(event) => setTimesById((current) => ({ ...current, [pass.pass_id]: { ...current[pass.pass_id], departure_at: event.target.value } }))} />
@@ -230,19 +231,19 @@ export function WardenLeavePassPanel({
       {error && <div className="ptm-alert-error" role="alert">{error}</div>}
       <div className="ptm-card">
         <div className="ptm-section-title">Pending Warden approval</div>
-        <p className="ptm-list-sub">Parent approval is not required. Approved passes automatically mark the student as on leave for the selected dates.</p>
+        <p className="ptm-list-sub">Approved passes mark the student on leave for the selected dates.</p>
         {pendingPasses.length === 0 ? <p className="ptm-list-sub">There are no pending leave requests.</p> : (
-          <div className="ptm-list">
+          <div className="divide-y divide-[var(--vidyut-border)]">
             {pendingPasses.map((pass) => {
               const phoneLink = String(pass.parent_phone || '').replace(/[^\d+]/g, '');
               return (
-                <article className="ptm-card" key={pass.pass_id}>
+                <article className="py-3 first:pt-0 last:pb-0 flex flex-col gap-2" key={pass.pass_id}>
                   <div className="ptm-list-title">{pass.student_name || pass.student_id} · {pass.leave_type || pass.pass_type}</div>
-                  <div className="ptm-list-sub">{pass.student_id} · {pass.hostel_block} · {pass.wing || 'Wing not assigned'} · Room {pass.room || '-'}</div>
-                  <div className="ptm-list-sub"><strong>Dates:</strong> {pass.from_date || pass.departure_at?.slice(0, 10)} — {pass.to_date || pass.return_at?.slice(0, 10)}</div>
+                  <div className="ptm-list-sub tabular-nums">{pass.student_id} · {pass.hostel_block} · {pass.wing || 'Wing not assigned'} · Room {pass.room || '-'}</div>
+                  <div className="ptm-list-sub tabular-nums"><strong>Dates:</strong> {pass.from_date || pass.departure_at?.slice(0, 10)} — {pass.to_date || pass.return_at?.slice(0, 10)}</div>
                   <div className="ptm-list-sub"><strong>Destination:</strong> {pass.destination}</div>
                   <div className="ptm-list-sub"><strong>Reason:</strong> {pass.reason || pass.purpose}</div>
-                  {phoneLink && <a className="ptm-btn-secondary" style={{ display: 'inline-flex', width: 'auto', textDecoration: 'none' }} href={`tel:${phoneLink}`}>☎ Call parent · {pass.parent_phone}</a>}
+                  {phoneLink && <a className="ptm-btn-secondary !inline-flex !w-auto no-underline self-start tabular-nums" href={`tel:${phoneLink}`}>☎ Call parent · {pass.parent_phone}</a>}
                   <label className="ptm-label">Warden remark
                     <input className="ptm-input" maxLength={500} value={remarkById[pass.pass_id] || ''} onChange={(event) => setRemarkById((current) => ({ ...current, [pass.pass_id]: event.target.value }))} />
                   </label>
@@ -263,18 +264,19 @@ export function WardenLeavePassPanel({
             {currentlyOnLeave.map((pass) => (
               <article className="ptm-list-row" key={`today-${pass.pass_id}`}>
                 <div className="ptm-list-main">
-                  <div className="ptm-list-title">{pass.student_name || pass.student_id} · {pass.student_id}</div>
-                  <div className="ptm-list-sub">{pass.hostel_block} · {pass.wing || 'Wing not assigned'} · Room {pass.room || '-'}</div>
+                  <div className="ptm-list-title tabular-nums">{pass.student_name || pass.student_id} · {pass.student_id}</div>
+                  <div className="ptm-list-sub tabular-nums">{pass.hostel_block} · {pass.wing || 'Wing not assigned'} · Room {pass.room || '-'}</div>
                   <div className="ptm-list-sub"><strong>Destination:</strong> {pass.destination}</div>
-                  <div className="ptm-list-sub"><strong>Approved range:</strong> {pass.from_date} — {pass.to_date}</div>
-                  <div className="ptm-list-sub"><strong>Return by:</strong> {pass.to_date} · {pass.expected_return_time || '22:00'}</div>
+                  <div className="ptm-list-sub tabular-nums"><strong>Approved range:</strong> {pass.from_date} — {pass.to_date}</div>
+                  <div className="ptm-list-sub tabular-nums"><strong>Return by:</strong> {pass.to_date} · {pass.expected_return_time || '22:00'}</div>
                 </div>
-                <span className="ptm-status-badge" style={{
-                  background: pass.actual_return_at ? '#E0F2FE' : '#DCFCE7',
-                  color: pass.actual_return_at ? '#0369A1' : '#166534'
-                }}>
-                  {pass.actual_return_at ? `Returned ${pass.actual_return_at}` : 'Currently outside'}
-                </span>
+                {pass.actual_return_at ? (
+                  <span className="ptm-status-badge tabular-nums bg-[var(--status-info-bg)] text-[var(--status-info-text)] border border-[var(--status-info-border)]">
+                    Returned {pass.actual_return_at}
+                  </span>
+                ) : (
+                  <StatusPill tone="success">Currently outside</StatusPill>
+                )}
               </article>
             ))}
           </div>
@@ -291,19 +293,18 @@ export function WardenLeavePassPanel({
               const parentPhone = String(pass.parent_phone || '').replace(/[^\d+]/g, '');
               return (
                 <article
-                  className="ptm-list-row"
+                  className={`ptm-list-row ${overdue ? 'border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] rounded-[var(--radius-md)] p-3' : ''}`}
                   key={`outside-${pass.pass_id}`}
-                  style={overdue ? { border: '1px solid #FCA5A5', background: '#FEF2F2', borderRadius: 12, padding: 12 } : undefined}
                 >
                   <div className="ptm-list-main">
-                    <div className="ptm-list-title">{pass.student_name || pass.student_id} · {pass.student_id}</div>
-                    <div className="ptm-list-sub">{pass.hostel_block} · {pass.wing || 'Wing not assigned'} · Room {pass.room || '-'}</div>
+                    <div className="ptm-list-title tabular-nums">{pass.student_name || pass.student_id} · {pass.student_id}</div>
+                    <div className="ptm-list-sub tabular-nums">{pass.hostel_block} · {pass.wing || 'Wing not assigned'} · Room {pass.room || '-'}</div>
                     <div className="ptm-list-sub"><strong>Destination:</strong> {pass.destination}</div>
-                    <div className="ptm-list-sub"><strong>Allowed deadline:</strong> {pass.to_date} · {pass.expected_return_time || '22:00'}</div>
-                    {overdue && <span className="ptm-status-badge" style={{ background: '#FEE2E2', color: '#B91C1C' }}>🚨 OVERDUE — PAST RETURN TIME</span>}
-                    <div className="ptm-row-between" style={{ justifyContent: 'flex-start', gap: 8, marginTop: 8 }}>
-                      {studentPhone && <a className="ptm-btn-secondary" style={{ width: 'auto', textDecoration: 'none' }} href={`tel:${studentPhone}`}>☎ Call student</a>}
-                      {parentPhone && <a className="ptm-btn-secondary" style={{ width: 'auto', textDecoration: 'none' }} href={`tel:${parentPhone}`}>☎ Call parent</a>}
+                    <div className="ptm-list-sub tabular-nums"><strong>Allowed deadline:</strong> {pass.to_date} · {pass.expected_return_time || '22:00'}</div>
+                    {overdue && <span className="ptm-status-badge bg-[var(--status-danger-bg)] text-[var(--status-danger-text)] border border-[var(--status-danger-border)]">🚨 OVERDUE — PAST RETURN TIME</span>}
+                    <div className="ptm-row-between !justify-start gap-2 mt-2">
+                      {studentPhone && <a className="ptm-btn-secondary !w-auto no-underline" href={`tel:${studentPhone}`}>☎ Call student</a>}
+                      {parentPhone && <a className="ptm-btn-secondary !w-auto no-underline" href={`tel:${parentPhone}`}>☎ Call parent</a>}
                     </div>
                   </div>
                 </article>
@@ -319,22 +320,21 @@ export function WardenLeavePassPanel({
             {returnedPasses.map((pass) => (
               <article className="ptm-list-row" key={`returned-${pass.pass_id}`}>
                 <div className="ptm-list-main">
-                  <div className="ptm-list-title">{pass.student_name || pass.student_id} · {pass.student_id}</div>
-                  <div className="ptm-list-sub">{pass.hostel_block} · {pass.wing || 'Wing not assigned'} · Room {pass.room || '-'}</div>
+                  <div className="ptm-list-title tabular-nums">{pass.student_name || pass.student_id} · {pass.student_id}</div>
+                  <div className="ptm-list-sub tabular-nums">{pass.hostel_block} · {pass.wing || 'Wing not assigned'} · Room {pass.room || '-'}</div>
                   <div className="ptm-list-sub"><strong>Destination:</strong> {pass.destination}</div>
-                  <div className="ptm-list-sub"><strong>Allowed deadline:</strong> {pass.to_date} · {pass.expected_return_time || '22:00'}</div>
-                  <div className="ptm-list-sub"><strong>Actual beacon return:</strong> {pass.actual_return_at}</div>
-                  <div className="ptm-list-sub"><strong>Verified wing beacon:</strong> {pass.return_beacon_id}</div>
-                  {pass.return_timing && <div className="ptm-list-sub">{pass.return_timing}</div>}
+                  <div className="ptm-list-sub tabular-nums"><strong>Allowed deadline:</strong> {pass.to_date} · {pass.expected_return_time || '22:00'}</div>
+                  <div className="ptm-list-sub tabular-nums"><strong>Actual beacon return:</strong> {pass.actual_return_at}</div>
+                  <div className="ptm-list-sub tabular-nums"><strong>Verified wing beacon:</strong> {pass.return_beacon_id}</div>
+                  {pass.return_timing && <div className="ptm-list-sub tabular-nums">{pass.return_timing}</div>}
                 </div>
-                <span className="ptm-status-badge" style={{
-                  background: pass.return_status === 'Returned Late' ? '#FEE2E2' : '#DCFCE7',
-                  color: pass.return_status === 'Returned Late' ? '#B91C1C' : '#166534'
-                }}>
-                  {pass.return_status === 'Returned Late'
-                    ? '🚨 Returned Late (After Deadline)'
-                    : '✅ Returned On Time / Early'}
-                </span>
+                {pass.return_status === 'Returned Late' ? (
+                  <span className="ptm-status-badge bg-[var(--status-danger-bg)] text-[var(--status-danger-text)] border border-[var(--status-danger-border)]">
+                    🚨 Returned Late (After Deadline)
+                  </span>
+                ) : (
+                  <StatusPill tone="success">✅ Returned On Time / Early</StatusPill>
+                )}
               </article>
             ))}
           </div>
@@ -555,19 +555,19 @@ export function WardenAttendancePanel({ apiUrl, user }) {
       {message && <div className="ptm-sync-note" role="status">{message}</div>}
       <div className="ptm-card">
         <div className="ptm-section-title">Attendance time and BLE beacon settings</div>
-        <p className="ptm-list-sub">Set the daily college-local attendance window and the ESP32 beacon name assigned to each hostel wing.</p>
+        <p className="ptm-list-sub">Set the daily window and wing ESP32 beacon names.</p>
         <form className="ptm-form-stack" onSubmit={saveConfig}>
           <div className="ptm-grid-2">
             <label className="ptm-label">Attendance starts
-              <input className="ptm-input" type="time" required value={config.start_time} onChange={(event) => setConfig((current) => ({ ...current, start_time: event.target.value }))} />
+              <input className="ptm-input tabular-nums" type="time" required value={config.start_time} onChange={(event) => setConfig((current) => ({ ...current, start_time: event.target.value }))} />
             </label>
             <label className="ptm-label">Attendance ends
-              <input className="ptm-input" type="time" required value={config.end_time} onChange={(event) => setConfig((current) => ({ ...current, end_time: event.target.value }))} />
+              <input className="ptm-input tabular-nums" type="time" required value={config.end_time} onChange={(event) => setConfig((current) => ({ ...current, end_time: event.target.value }))} />
             </label>
           </div>
-          <div className="ptm-card">
+          <div className="border-t border-[var(--vidyut-border)] pt-3.5 mt-1">
             <div className="ptm-section-title">Expected BLE beacon per wing</div>
-            <p className="ptm-list-sub">Enter the exact advertised device name configured on each ESP32 beacon. Students can mark attendance only when their detected beacon matches their assigned wing.</p>
+            <p className="ptm-list-sub mb-2.5">Exact advertised BLE name for each wing ESP32 beacon.</p>
             <div className="ptm-grid-2">
               {config.wings.length === 0
                 ? <p className="ptm-list-sub">No wings are configured for {hostel}. Ask your Dean to configure this hostel’s wings first.</p>
@@ -604,15 +604,15 @@ export function WardenAttendancePanel({ apiUrl, user }) {
       </div>
       <div className="ptm-card">
         <div className="ptm-section-title">Roll calls</div>
-        <button type="button" className="ptm-btn-primary" disabled={busy} onClick={startRollCall}>
+        <button type="button" className="ptm-btn-primary tabular-nums" disabled={busy} onClick={startRollCall}>
           {busy ? 'Please wait…' : `Start roll call (${config.start_time}–${config.end_time})`}
         </button>
         <div className="ptm-list">
           {sessions.map((session) => (
             <button type="button" className="ptm-list-row" key={session.session_id} onClick={() => setSelectedSession(session)}>
               <span className="ptm-list-main">
-                <span className="ptm-list-title">{session.session_date} · {session.hostel_block}</span>
-                <span className="ptm-list-sub">{session.status} · closes {new Date(session.closes_at).toLocaleTimeString()}</span>
+                <span className="ptm-list-title tabular-nums">{session.session_date} · {session.hostel_block}</span>
+                <span className="ptm-list-sub tabular-nums">{session.status} · closes {new Date(session.closes_at).toLocaleTimeString()}</span>
               </span>
             </button>
           ))}
@@ -622,18 +622,18 @@ export function WardenAttendancePanel({ apiUrl, user }) {
         <>
           {selectedSession.status === 'Open' && (
             <div className="ptm-sync-note" role="status">
-              Roll call is active · students scan their assigned BLE beacon and complete the on-device blink check.
+              Roll call active — students verify wing beacon + blink check.
             </div>
           )}
           <div className="ptm-card">
-            <div className="ptm-section-title">Recorded attendance ({records.length})</div>
-            {records.length === 0 ? <p className="ptm-list-sub">No students marked yet. Unmarked residents are recorded absent at closing.</p> : (
+            <div className="ptm-section-title tabular-nums">Recorded attendance ({records.length})</div>
+            {records.length === 0 ? <p className="ptm-list-sub">No students marked yet; unmarked residents mark absent at close.</p> : (
               <div className="ptm-list">
                 {records.map((record) => (
                   <div className="ptm-list-row" key={record.student_id}>
                     <div className="ptm-list-main">
                       <div className="ptm-list-title">{record.full_name || record.student_id}</div>
-                      <div className="ptm-list-sub">{record.student_id} · {record.status} · {record.method}</div>
+                      <div className="ptm-list-sub tabular-nums">{record.student_id} · {record.status} · {record.method}</div>
                       {record.exception_reason && <div className="ptm-list-sub">Reason: {record.exception_reason}</div>}
                     </div>
                   </div>
@@ -791,11 +791,11 @@ export function GateSecurityPortal({ user, apiUrl }) {
   };
 
   return (
-      <div className="ptm-page-wrap pb-28" style={{ maxWidth: '880px', margin: '0 auto' }}>
+      <div className="ptm-page-wrap pb-28 max-w-[880px] mx-auto">
         <div className="ptm-drill-header"><h1 className="ptm-page-title">Gate Security</h1></div>
         <div className="ptm-card">
           <div className="ptm-section-title">Validate a student outpass</div>
-          <p className="ptm-list-sub">Only active, warden-approved passes can be scanned. OUT must be recorded before RETURN.</p>
+          <p className="ptm-list-sub">Only active, approved passes scan; OUT must precede RETURN.</p>
           {error && <div className="ptm-alert-error" role="alert">{error}</div>}
           {result && <div className="ptm-sync-note" role="status">{result}</div>}
           <div className="ptm-row-between">
@@ -818,14 +818,16 @@ export function GateSecurityPortal({ user, apiUrl }) {
         </div>
         <div className="ptm-card">
           <div className="ptm-section-title">Active approved passes</div>
-          <div className="ptm-list">
+          <div className="divide-y divide-[var(--vidyut-border)]">
             {activePasses.map((pass) => (
-              <article className="ptm-card" key={pass.pass_id} style={{ borderLeft: '4px solid #15803D' }}>
+              <article className="border-l-4 border-l-[var(--status-ok-text)] pl-3 py-2.5 first:pt-1 last:pb-1" key={pass.pass_id}>
                 <div className="ptm-list-main">
-                  <div className="ptm-list-title">{pass.student_id} · {pass.destination}</div>
-                  <div className="ptm-status-badge" style={{ background: '#DCFCE7', color: '#15803D' }}>WARDEN APPROVED</div>
-                  <div className="ptm-list-sub"><strong>Permission from:</strong> {new Date(pass.departure_at).toLocaleString()}</div>
-                  <div className="ptm-list-sub"><strong>Permission until:</strong> {new Date(pass.return_at).toLocaleString()}</div>
+                  <div className="ptm-list-title tabular-nums">{pass.student_id} · {pass.destination}</div>
+                  <div className="my-1">
+                    <StatusPill tone="success">WARDEN APPROVED</StatusPill>
+                  </div>
+                  <div className="ptm-list-sub tabular-nums"><strong>Permission from:</strong> {new Date(pass.departure_at).toLocaleString()}</div>
+                  <div className="ptm-list-sub tabular-nums"><strong>Permission until:</strong> {new Date(pass.return_at).toLocaleString()}</div>
                 </div>
               </article>
             ))}

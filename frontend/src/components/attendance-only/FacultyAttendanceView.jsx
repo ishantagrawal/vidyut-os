@@ -18,6 +18,7 @@ import {
   syncBeaconClock,
 } from '../../utils/classroomBle';
 import { Button, Icon, StatusPill } from '../ui/DesignSystem';
+import { ListRowSkeleton } from '../SkeletonLoader';
 import { AttendanceShell, applyOptimisticOverride, applyOptimisticSessionClose } from './AttendanceShell';
 import {
   DEFAULT_REQUEST_TIMEOUT_MS,
@@ -29,6 +30,7 @@ import {
   requestJson,
 } from './attendanceApi';
 import { DailyReportsPanel } from './DailyReportsPanel';
+import { OverrideReasonDrawer } from './OverrideReasonDrawer';
 import { SessionCards } from './SessionCards';
 
 export function classGroupKey(group) {
@@ -70,6 +72,7 @@ export function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
   const [offloadingBle, setOffloadingBle] = useState(false);
   const [cachedTicket, setCachedTicket] = useState(() => readSwrCache(FACULTY_TICKET_CACHE_KEY, { maxAgeMs: 86400000 })?.data || null);
   const [loading, setLoading] = useState(() => !cachedBootstrap);
+  const [overrideTarget, setOverrideTarget] = useState(null);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const mountedRef = useRef(true);
@@ -431,13 +434,11 @@ export function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
       setError(extractErrorMessage(closeError));
     }
   };
-  const override = async (session, item) => {
-    const reason = window.prompt(`Audit reason for ${item.roll_no} (minimum 3 characters):`);
-    if (!reason?.trim()) return;
-    if (reason.trim().length < 3) {
-      setError('Enter an audit reason of at least 3 characters.');
-      return;
-    }
+  const override = (session, item) => {
+    setOverrideTarget({ session, item });
+  };
+
+  const submitOverride = async (session, item, reason) => {
     const nextStatus = item.status === 'PRESENT' ? 'ABSENT' : 'PRESENT';
     const prevSessions = sessions;
     setSessions((current) => applyOptimisticOverride(current, session.id, item.student_id, nextStatus));
@@ -499,7 +500,7 @@ export function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
         </form>
         <div className="av-list">
           {courses.map((course) => <div className="av-list-row" key={course.id}><strong>{course.code}</strong><span>{course.title}</span></div>)}
-          {loading && !courses.length && <p className="av-empty" role="status">Loading attendance setup…</p>}
+          {loading && !courses.length && <ListRowSkeleton count={3} />}
           {!loading && !courses.length && (
             <p className="av-empty">No courses assigned to your faculty account yet. Ask Dean/Admin to assign a course and room.</p>
           )}
@@ -507,7 +508,7 @@ export function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
       </section>}
       {tab === 'session' && (
         loading && !sessions.length && !courses.length && !beacons.length && !classGroups.length ? (
-          <section className="av-panel"><p className="av-empty" role="status">Loading attendance setup…</p></section>
+          <section className="av-panel"><ListRowSkeleton count={3} /></section>
         ) : sessions.length ? (
           <section className="av-live-container">
             <div className="av-live-session-stage">
@@ -612,14 +613,12 @@ export function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
             {matchingClassGroups.length > 0 ? (
               <div className="av-division-chips" role="group" aria-label="Quick division selector">
                 {selectedClassIsHidden && (
-                  <button
-                    type="button"
-                    aria-pressed
-                    className="av-division-chip is-active"
-                    onClick={() => {/* keep selected */}}
+                  <span
+                    className="av-division-chip is-active inline-flex items-center"
+                    aria-label={`Selected class ${classGroupLabel(selectedClassGroup)}`}
                   >
                     {classGroupLabel(selectedClassGroup)}
-                  </button>
+                  </span>
                 )}
                 {matchingClassGroups.map((group) => {
                   const key = classGroupKey(group);
@@ -722,6 +721,11 @@ export function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
         )
       )}
       {tab === 'reports' && <DailyReportsPanel apiUrl={apiUrl} scope="CLASS" />}
+      <OverrideReasonDrawer
+        target={overrideTarget}
+        onClose={() => setOverrideTarget(null)}
+        onSubmit={submitOverride}
+      />
     </AttendanceShell>
   );
 }

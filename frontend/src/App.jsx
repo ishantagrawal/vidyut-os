@@ -1256,24 +1256,23 @@ function AuthenticatedApp() {
                 <button type="button" className="ptm-btn-secondary" onClick={() => setShowPasswordChange(true)}>
                   Change password
                 </button>
-                <div style={{ marginTop: '14px', paddingTop: '12px', borderTop: '1px solid var(--border-subtle, #E2E8F0)', display: 'grid', gap: '8px' }}>
-                  <div style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-secondary, #64748B)' }}>Appearance</div>
+                <div className="mt-3.5 grid gap-2 border-t border-[var(--vidyut-border)] pt-3">
+                  <div className="text-xs font-bold text-[var(--vidyut-muted)]">Appearance</div>
                   <ThemeSwitcher />
                 </div>
-                <div style={{ marginTop: '14px', paddingTop: '12px', borderTop: '1px solid var(--border-subtle, #E2E8F0)', display: 'grid', gap: '8px' }}>
+                <div className="mt-3.5 grid gap-2 border-t border-[var(--vidyut-border)] pt-3">
                   <a
                     href="/privacy-and-data-deletion"
                     target="_blank"
                     rel="noopener noreferrer"
-                    style={{ fontSize: '12.5px', color: '#0369A1', textDecoration: 'underline', textAlign: 'center' }}
+                    className="text-center text-[12.5px] font-medium text-[var(--vidyut-accent-text)] underline"
                   >
                     Privacy &amp; Data Deletion Policy
                   </a>
                   {!showDeleteAccount ? (
                     <button
                       type="button"
-                      className="ptm-btn-secondary"
-                      style={{ color: '#B91C1C', borderColor: '#FECACA' }}
+                      className="ptm-btn-danger"
                       onClick={() => {
                         setShowDeleteAccount(true);
                         setDeleteError('');
@@ -1283,8 +1282,11 @@ function AuthenticatedApp() {
                       Request Account &amp; Data Deletion
                     </button>
                   ) : (
-                    <form onSubmit={handleAccountDeletion} className="ptm-form-stack" style={{ background: '#FEF2F2', border: '1px solid #FECACA', borderRadius: '12px', padding: '12px' }}>
-                      <div style={{ fontSize: '12.5px', color: '#991B1B', fontWeight: 600 }}>
+                    <form
+                      onSubmit={handleAccountDeletion}
+                      className="ptm-form-stack rounded-[var(--radius-md)] border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] p-3"
+                    >
+                      <div className="text-[12.5px] font-semibold text-[var(--status-danger-text)]">
                         Confirm with your current password to purge biometric/device bindings and submit your deletion request.
                       </div>
                       {deleteError && <div className="ptm-alert-error">{deleteError}</div>}
@@ -1306,8 +1308,12 @@ function AuthenticatedApp() {
                         value={deleteReason}
                         onChange={(event) => setDeleteReason(event.target.value)}
                       />
-                      <div style={{ display: 'flex', gap: '8px' }}>
-                        <button type="submit" className="ptm-btn-secondary" style={{ color: '#FFFFFF', background: '#B91C1C', borderColor: '#B91C1C', flex: 1 }} disabled={deleteLoading}>
+                      <div className="flex gap-2">
+                        <button
+                          type="submit"
+                          className="min-h-[var(--ctl-md)] flex-1 rounded-[var(--radius-md)] border border-[var(--status-danger-border)] bg-rose-600 px-3 text-[13px] font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+                          disabled={deleteLoading}
+                        >
                           {deleteLoading ? 'Submitting…' : 'Confirm Deletion Request'}
                         </button>
                         <button type="button" className="ptm-btn-secondary" onClick={() => setShowDeleteAccount(false)}>
@@ -1340,11 +1346,11 @@ function AuthenticatedApp() {
               <section className="ptm-modal-card" role="dialog" aria-modal="true">
                 <span className="ptm-tag-pill">FIRST-TIME STUDENT SETUP</span>
                 <h2 className="ptm-page-title">Complete Your Campus Profile</h2>
-                <p className="ptm-page-sub" style={{ marginBottom: '14px' }}>
-                  Welcome, <strong>{user.full_name} ({user.user_id})</strong>! Are you a Hostel Resident or a Day Scholar?
+                <p className="ptm-page-sub mb-3.5">
+                  Welcome, <strong>{user.full_name} (<span className="tabular-nums">{user.user_id}</span>)</strong>! Are you a Hostel Resident or a Day Scholar?
                 </p>
 
-                <div className="ptm-login-tabs" style={{ marginBottom: '14px' }}>
+                <div className="ptm-login-tabs mb-3.5">
                   <button
                     type="button"
                     className={`ptm-login-tab ${profileDraft.residence_type === 'hosteller' ? 'active' : ''}`}
@@ -1409,8 +1415,8 @@ function AuthenticatedApp() {
                       </label>
                     </>
                   ) : (
-                    <div style={{ background: '#F0F9FF', border: '1px solid #BAE6FD', borderRadius: '12px', padding: '12px', fontSize: '12.5px', color: '#0369A1' }}>
-                      ✨ As a <strong>Day Scholar</strong>, you can use the enabled campus events, clubs, and notice services. Hostel-only services will be hidden.
+                    <div className="rounded-[var(--radius-md)] border border-[var(--status-info-border)] bg-[var(--status-info-bg)] p-3 text-[12.5px] text-[var(--status-info-text)]">
+                      As a <strong>Day Scholar</strong>, you can use enabled campus events, clubs, and notice services.
                     </div>
                   )}
 

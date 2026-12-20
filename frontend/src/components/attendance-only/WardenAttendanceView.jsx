@@ -7,6 +7,7 @@ import StaffAccountAccess from '../StaffAccountAccess';
 import { AttendanceShell, applyOptimisticOverride, applyOptimisticSessionClose } from './AttendanceShell';
 import { STATUS_POLL_TIMEOUT_MS, downloadPdf, localDateString, requestJson } from './attendanceApi';
 import { DailyReportsPanel } from './DailyReportsPanel';
+import { OverrideReasonDrawer } from './OverrideReasonDrawer';
 import { SessionCards } from './SessionCards';
 
 export function WardenAttendance({ apiUrl, modules, user }) {
@@ -20,6 +21,7 @@ export function WardenAttendance({ apiUrl, modules, user }) {
   const [selectedBeaconIds, setSelectedBeaconIds] = useState([]);
   const [duration, setDuration] = useState('3');
   const [starting, setStarting] = useState(false);
+  const [overrideTarget, setOverrideTarget] = useState(null);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const reloadInFlightRef = useRef(false);
@@ -127,13 +129,11 @@ export function WardenAttendance({ apiUrl, modules, user }) {
       setError(extractErrorMessage(closeError));
     }
   };
-  const override = async (session, item) => {
-    const reason = window.prompt(`Audit reason for ${item.roll_no} (minimum 3 characters):`);
-    if (!reason?.trim()) return;
-    if (reason.trim().length < 3) {
-      setError('Enter an audit reason of at least 3 characters.');
-      return;
-    }
+  const override = (session, item) => {
+    setOverrideTarget({ session, item });
+  };
+
+  const submitOverride = async (session, item, reason) => {
     const nextStatus = item.status === 'PRESENT' ? 'ABSENT' : 'PRESENT';
     const prevSessions = sessions;
     setSessions((current) => applyOptimisticOverride(current, session.id, item.student_id, nextStatus));
@@ -187,7 +187,7 @@ export function WardenAttendance({ apiUrl, modules, user }) {
         ) : (
           <>
         <h2>Open hostel roll call</h2>
-        <p className="av-subtitle">Student Onboarding maintains hostel and wing assignments. Start one wing or all wings; multi-wing roll calls can use multiple provisioned beacons.</p>
+        <p className="av-subtitle">Select a hostel, wing, and one or more provisioned beacons.</p>
         <form className="av-form-grid" onSubmit={start}>
           <label>Hostel<select required value={hostelBlock} onChange={(event) => { setHostelBlock(event.target.value); setWing(''); setSelectedBeaconIds([]); }} disabled={assignedHostel && assignedHostel.toLowerCase() !== 'all'}><option value="">Choose hostel</option>{hostels.map((hostel) => <option key={hostel.hostel_id} value={hostel.name}>{hostel.name}</option>)}</select></label>
           <label>Wing<select required value={wing} onChange={(event) => updateWing(event.target.value)}><option value="">Choose wing</option>{selectedHostel?.wings?.map((item) => <option key={item} value={item}>{item}</option>)}<option value="ALL">All wings</option></select></label>
@@ -208,6 +208,11 @@ export function WardenAttendance({ apiUrl, modules, user }) {
         )}
       </section>}
       {tab === 'reports' && <DailyReportsPanel apiUrl={apiUrl} scope="HOSTEL" />}
+      <OverrideReasonDrawer
+        target={overrideTarget}
+        onClose={() => setOverrideTarget(null)}
+        onSubmit={submitOverride}
+      />
     </AttendanceShell>
   );
 }

@@ -51,7 +51,7 @@ export function StudentOverflowMenu({ open, onToggle, onNavigate }) {
       {open && (
         <div
           role="menu"
-          className="absolute right-0 top-[calc(100%+8px)] z-[230] min-w-[190px] rounded-2xl border border-[#E2E8F0] bg-white py-1.5 shadow-lg dark:border-[#1E293B] dark:bg-[#111827]"
+          className="absolute right-0 top-[calc(100%+8px)] z-[230] min-w-[190px] rounded-2xl border border-[var(--vidyut-border)] bg-[var(--vidyut-surface)] py-1.5 shadow-lg"
         >
           {items.map(({ id, label, Icon: ItemIcon }) => (
             <button

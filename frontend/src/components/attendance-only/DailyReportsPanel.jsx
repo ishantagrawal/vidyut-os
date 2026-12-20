@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { extractErrorMessage } from '../../utils/errorParser.ts';
+import { ListRowSkeleton } from '../SkeletonLoader';
 import { downloadPdf, localDateString, requestJson } from './attendanceApi';
 
 export function ReportEmailSettings({ apiUrl }) {
@@ -138,7 +139,7 @@ export function DailyReportsPanel({ apiUrl, scope, showEmailSettings = true }) {
           <div><h2>Daily attendance PDFs</h2><p className="av-subtitle">Download reports for your authorized sessions.</p></div>
           <form className="av-inline-form" onSubmit={submit}>
             <label>Date<input type="date" required value={date} onChange={(event) => setDate(event.target.value)} /></label>
-            <button className="av-secondary" disabled={busy}>{busy ? 'Loading...' : 'View reports'}</button>
+            <button className="av-secondary" disabled={busy}>{busy ? 'Refreshing…' : 'View reports'}</button>
           </form>
         </div>
         {error && (
@@ -149,6 +150,7 @@ export function DailyReportsPanel({ apiUrl, scope, showEmailSettings = true }) {
       )}
         {message && <p className="av-success" role="status">{message}</p>}
         <div className="av-list">
+          {busy && !reports.length && <ListRowSkeleton count={3} />}
           {reports.map((report) => (
             <div key={report.session_id}>
               <div className="av-list-row">

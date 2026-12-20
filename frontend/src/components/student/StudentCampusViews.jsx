@@ -68,7 +68,7 @@ export function StudentEventsAndClubsViews({
               <div className="ptm-list">
                 {clubs.map((c) => (
                   <div key={c.club_id} className="ptm-list-row" onClick={() => { setSelectedClub(c); setClubSubView('hub'); setPage('club_detail'); }}>
-                    <div className="ptm-avatar-pastel bg-sky-500/15 text-sky-700 dark:text-sky-400">{c.club_id.slice(0, 2)}</div>
+                    <div className="ptm-avatar-pastel bg-[var(--status-info-bg)] text-[var(--status-info-text)]">{c.club_id.slice(0, 2)}</div>
                     <div className="ptm-list-main">
                       <div className="ptm-list-title">{c.name}</div>
                       <div className="ptm-list-sub">{c.mission}</div>
@@ -107,9 +107,9 @@ export function StudentEventsAndClubsViews({
                       <div className="ptm-avatar-pastel"><Ticket size={18} /></div>
                       <div className="ptm-list-main">
                         <div className="ptm-list-title">{ev.title}</div>
-                        <div className="ptm-list-sub" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><MapPin size={13} /> {ev.venue}</span>
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Calendar size={13} /> {ev.date}</span>
+                        <div className="ptm-list-sub flex flex-wrap items-center gap-2 tabular-nums">
+                          <span className="inline-flex items-center gap-1"><MapPin size={13} /> {ev.venue}</span>
+                          <span className="inline-flex items-center gap-1"><Calendar size={13} /> {ev.date}</span>
                         </div>
                       </div>
                       <ChevronRight size={18} strokeWidth={1.75} aria-hidden="true" />
@@ -127,7 +127,7 @@ export function StudentEventsAndClubsViews({
                 {selectedClub.members?.map((m, i) => (
                   <div key={i} className="ptm-list-row">
                     <div className="ptm-avatar-pastel">{(m.name || 'MB').slice(0, 2)}</div>
-                    <div className="ptm-list-main"><div className="ptm-list-title">{m.name}</div><div className="ptm-list-sub">{m.roll}</div></div>
+                    <div className="ptm-list-main"><div className="ptm-list-title">{m.name}</div><div className="ptm-list-sub tabular-nums">{m.roll}</div></div>
                     <span className="ptm-tag-pill">{m.position}</span>
                   </div>
                 ))}
@@ -146,10 +146,10 @@ export function StudentEventsAndClubsViews({
                       <div className="ptm-avatar-pastel"><Image size={18} /></div>
                       <div className="ptm-list-main">
                         <div className="ptm-list-title">{g.caption}</div>
-                        <div className="ptm-list-sub">{g.timestamp}</div>
+                        <div className="ptm-list-sub tabular-nums">{g.timestamp}</div>
                       </div>
                       {safeMediaUrl && (
-                        <a href={safeMediaUrl} target="_blank" rel="noopener noreferrer" className="ptm-btn-secondary" style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <a href={safeMediaUrl} target="_blank" rel="noopener noreferrer" className="ptm-btn-secondary inline-flex items-center gap-1 no-underline">
                           Open Link <ExternalLink size={13} />
                         </a>
                       )}
@@ -163,9 +163,9 @@ export function StudentEventsAndClubsViews({
           {clubSubView === 'info' && (
             <div className="ptm-card">
               <div className="ptm-list-title">Faculty Advisor: {selectedClub.faculty_advisor}</div>
-              <div className="ptm-list-sub" style={{ marginTop: '6px' }}>Head Coordinator: {selectedClub.head_coordinator}</div>
+              <div className="ptm-list-sub mt-1.5">Head Coordinator: {selectedClub.head_coordinator}</div>
               {selectedClub.extra_dean_info && (
-                <div className="ptm-list-sub" style={{ marginTop: '6px' }}>Highlights: {selectedClub.extra_dean_info}</div>
+                <div className="ptm-list-sub mt-1.5">Highlights: {selectedClub.extra_dean_info}</div>
               )}
             </div>
           )}
@@ -186,12 +186,12 @@ export function StudentEventsAndClubsViews({
                     <div className="ptm-avatar-pastel"><Ticket size={18} /></div>
                     <div className="ptm-list-main">
                       <div className="ptm-list-title">{ev.title}</div>
-                      <div className="ptm-list-sub" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <div className="ptm-list-sub flex flex-wrap items-center gap-2 tabular-nums">
                         <span>{ev.club_id}</span>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><MapPin size={13} /> {ev.venue}</span>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Calendar size={13} /> {ev.date}</span>
+                        <span className="inline-flex items-center gap-1"><MapPin size={13} /> {ev.venue}</span>
+                        <span className="inline-flex items-center gap-1"><Calendar size={13} /> {ev.date}</span>
                       </div>
-                      <span className="ptm-tag-pill" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <span className="ptm-tag-pill inline-flex items-center gap-1 tabular-nums">
                         <Users size={12} /> {ev.rsvps?.length || 0} Attending
                       </span>
                     </div>
@@ -213,27 +213,27 @@ export function StudentEventsAndClubsViews({
             <div className="ptm-section-title">Important Event Information</div>
             <p className="whitespace-pre-line text-[var(--text-primary)] mb-4">{selectedEvent.description}</p>
             <div className="ptm-list">
-              <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><MapPin size={15} className="text-emerald-600 dark:text-emerald-400" /> Venue &amp; Timing</div><div className="ptm-list-sub">{selectedEvent.venue} • {selectedEvent.date} ({selectedEvent.start_time} - {selectedEvent.end_time})</div></div></div>
-              <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Users size={15} className="text-emerald-600 dark:text-emerald-400" /> Confirmed Student Attendance</div><div className="ptm-list-sub">{selectedEvent.rsvps?.length || 0} Students Attending</div></div></div>
+              <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title flex items-center gap-1.5"><MapPin size={15} className="text-[var(--status-ok-text)]" /> Venue &amp; Timing</div><div className="ptm-list-sub tabular-nums">{selectedEvent.venue} • {selectedEvent.date} ({selectedEvent.start_time} - {selectedEvent.end_time})</div></div></div>
+              <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title flex items-center gap-1.5"><Users size={15} className="text-[var(--status-ok-text)]" /> Confirmed Student Attendance</div><div className="ptm-list-sub tabular-nums">{selectedEvent.rsvps?.length || 0} Students Attending</div></div></div>
             </div>
 
-            <div className="ptm-form-stack" style={{ marginTop: '14px' }}>
+            <div className="ptm-form-stack mt-3.5">
               {safeExternalUrl(selectedEvent.image_url) && (
-                <a href={safeExternalUrl(selectedEvent.image_url)} target="_blank" rel="noopener noreferrer" className="ptm-btn-secondary" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, textDecoration: 'none' }}>
+                <a href={safeExternalUrl(selectedEvent.image_url)} target="_blank" rel="noopener noreferrer" className="ptm-btn-secondary inline-flex items-center justify-center gap-1.5 no-underline">
                   <Image size={15} /> View Event Poster / Google Drive Attachment <ExternalLink size={14} />
                 </a>
               )}
               {safeExternalUrl(selectedEvent.registration_link) && (
-                <a href={safeExternalUrl(selectedEvent.registration_link)} target="_blank" rel="noopener noreferrer" className="ptm-btn-secondary" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, textDecoration: 'none' }}>
+                <a href={safeExternalUrl(selectedEvent.registration_link)} target="_blank" rel="noopener noreferrer" className="ptm-btn-secondary inline-flex items-center justify-center gap-1.5 no-underline">
                   <ExternalLink size={15} /> Open Registration / Google Form
                 </a>
               )}
             </div>
 
             {selectedEvent.photo_albums?.length > 0 && (
-              <div className="ptm-card">
-                <div className="ptm-section-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <Image size={16} className="text-emerald-600 dark:text-emerald-400" /> Event photos
+              <div className="mt-4 border-t border-[var(--vidyut-border)] pt-4">
+                <div className="ptm-section-title flex items-center gap-1.5">
+                  <Image size={16} className="text-[var(--status-ok-text)]" /> Event photos
                 </div>
                 <div className="ptm-list">
                   {selectedEvent.photo_albums.map((album) => {
@@ -246,7 +246,7 @@ export function StudentEventsAndClubsViews({
                           <div className="ptm-list-sub">Shared by the event organizers</div>
                         </div>
                         {safeAlbumUrl && (
-                          <a href={safeAlbumUrl} target="_blank" rel="noopener noreferrer" className="ptm-btn-secondary" style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          <a href={safeAlbumUrl} target="_blank" rel="noopener noreferrer" className="ptm-btn-secondary inline-flex items-center gap-1 no-underline">
                             View album <ExternalLink size={13} />
                           </a>
                         )}
@@ -258,7 +258,7 @@ export function StudentEventsAndClubsViews({
             )}
 
             {!isEventCompleted(selectedEvent) ? (
-              <button className="ptm-btn-primary" style={{ marginTop: '14px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 8 }} onClick={() => handleRsvp(selectedEvent.event_id)} disabled={rsvpPending}>
+              <button className="ptm-btn-primary mt-3.5 inline-flex items-center justify-center gap-2" onClick={() => handleRsvp(selectedEvent.event_id)} disabled={rsvpPending}>
                 {rsvpPending ? (
                   'Updating RSVP…'
                 ) : selectedEvent.rsvps?.includes(safeUser.user_id) ? (
@@ -270,7 +270,7 @@ export function StudentEventsAndClubsViews({
             ) : selectedEvent.feedback_submitted ? (
               <div className="ptm-sync-note" role="status">Thanks — your feedback was submitted anonymously.</div>
             ) : (
-              <form onSubmit={(e) => handleFeedback(e, selectedEvent.event_id)} className="ptm-form-stack" style={{ marginTop: '16px' }}>
+              <form onSubmit={(e) => handleFeedback(e, selectedEvent.event_id)} className="ptm-form-stack mt-4">
                 <div>
                   <div className="ptm-section-title">Share feedback anonymously</div>
                   <p className="ptm-list-sub">Tell the organizers what worked and what they can improve.</p>
@@ -320,24 +320,24 @@ export function StudentEventsAndClubsViews({
       {showEvents && page === 'notice_detail' && selectedNotice && (
         <div>
           <div className="mb-3">
-            <span className="ptm-tag-pill">{selectedNotice.club_id} · {selectedNotice.created_at}</span>
+            <span className="ptm-tag-pill tabular-nums">{selectedNotice.club_id} · {selectedNotice.created_at}</span>
           </div>
           <div className="ptm-card">
             <div className="ptm-section-title">Important Notice Details</div>
             <p className="whitespace-pre-line text-[var(--text-primary)] mb-3.5">{selectedNotice.message}</p>
-            <div className="ptm-list-sub" style={{ marginBottom: '16px', display: 'flex', alignItems: 'center', gap: 6 }}>
-              <Target size={15} className="text-emerald-600 dark:text-emerald-400" />
+            <div className="ptm-list-sub mb-4 flex items-center gap-1.5">
+              <Target size={15} className="text-[var(--status-ok-text)]" />
               <strong>Target Audience:</strong> {selectedNotice.target_year} • {selectedNotice.target_branch}
             </div>
 
             <div className="ptm-form-stack">
               {safeExternalUrl(selectedNotice.image_url) && (
-                <a href={safeExternalUrl(selectedNotice.image_url)} target="_blank" rel="noopener noreferrer" className="ptm-btn-secondary" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, textDecoration: 'none' }}>
+                <a href={safeExternalUrl(selectedNotice.image_url)} target="_blank" rel="noopener noreferrer" className="ptm-btn-secondary inline-flex items-center justify-center gap-1.5 no-underline">
                   <Image size={15} /> View Attached Poster / Google Drive Image <ExternalLink size={14} />
                 </a>
               )}
               {safeExternalUrl(selectedNotice.registration_link) && (
-                <a href={safeExternalUrl(selectedNotice.registration_link)} target="_blank" rel="noopener noreferrer" className="ptm-btn-primary" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, textDecoration: 'none' }}>
+                <a href={safeExternalUrl(selectedNotice.registration_link)} target="_blank" rel="noopener noreferrer" className="ptm-btn-primary inline-flex items-center justify-center gap-1.5 no-underline">
                   <ExternalLink size={15} /> Open Official Form / Registration Link
                 </a>
               )}
@@ -349,9 +349,9 @@ export function StudentEventsAndClubsViews({
       {showEvents && page === 'calendar' && (
         <div>
           <div className="ptm-card">
-            <div className="ptm-row-between" style={{ marginBottom: '14px' }}>
+            <div className="ptm-row-between mb-3.5">
               <button className="ptm-btn-secondary" aria-label="Previous month" onClick={() => changeMonth(-1)}><ChevronLeft size={16} /></button>
-              <h3 style={{ margin: 0 }}>{monthNames[calMonth]} {calYear}</h3>
+              <h3 className="m-0 tabular-nums">{monthNames[calMonth]} {calYear}</h3>
               <button className="ptm-btn-secondary" aria-label="Next month" onClick={() => changeMonth(1)}><ChevronRight size={16} /></button>
             </div>
             <div className="ptm-cal-grid">
@@ -370,7 +370,7 @@ export function StudentEventsAndClubsViews({
                     aria-pressed={selectedDateStr === dateStr}
                     onClick={() => setSelectedDateStr(dateStr)}
                   >
-                    <span className="ptm-cal-daynum">{dayNum}</span>
+                    <span className="ptm-cal-daynum tabular-nums">{dayNum}</span>
                     {dayEvents.length > 0 && <div className="ptm-cal-event-chip">{dayEvents[0].title}</div>}
                   </button>
                 );
@@ -378,7 +378,7 @@ export function StudentEventsAndClubsViews({
             </div>
           </div>
           <div className="ptm-card">
-            <div className="ptm-section-title">Events on {selectedDateStr}</div>
+            <div className="ptm-section-title tabular-nums">Events on {selectedDateStr}</div>
             {selectedDateEvents.length === 0 ? (
               <div className="ptm-list-sub">No events on this date.</div>
             ) : (
@@ -387,7 +387,7 @@ export function StudentEventsAndClubsViews({
                   <div className="ptm-avatar-pastel"><Ticket size={18} /></div>
                   <div className="ptm-list-main">
                     <div className="ptm-list-title">{ev.title}</div>
-                    <div className="ptm-list-sub" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                    <div className="ptm-list-sub flex items-center gap-1">
                       <MapPin size={13} /> {ev.venue}
                     </div>
                   </div>
@@ -440,7 +440,7 @@ export function StudentCampusProfileView({
     <div className="flex flex-col gap-4 pt-1">
       {page === 'campus' && campusTab !== 'profile' && (
         <div
-          className="grid grid-cols-2 gap-1 rounded-2xl border border-[#E2E8F0] bg-[#F1F5F9] p-1 dark:border-[#1E293B] dark:bg-[#1E293B]"
+          className="grid grid-cols-2 gap-1 rounded-[var(--radius-lg)] border border-[var(--vidyut-border)] bg-[var(--vidyut-subtle)] p-1"
           role="tablist"
           aria-label="Campus sections"
         >
@@ -449,10 +449,10 @@ export function StudentCampusProfileView({
             role="tab"
             aria-selected={campusTab === 'notices'}
             onClick={() => { setCampusTab('notices'); setPage('campus'); }}
-            className={`min-h-10 rounded-xl text-xs transition-all ${
+            className={`min-h-10 rounded-[var(--radius-md)] text-xs transition-all ${
               campusTab === 'notices'
-                ? 'border border-[#E2E8F0] bg-white font-semibold text-[#0F172A] dark:border-[#1E293B] dark:bg-[#111827] dark:text-[#F8FAFC]'
-                : 'font-medium text-[var(--text-secondary)]'
+                ? 'border border-[var(--vidyut-border)] bg-[var(--vidyut-surface)] font-semibold text-[var(--vidyut-ink)]'
+                : 'font-medium text-[var(--vidyut-muted)]'
             }`}
           >
             Notices
@@ -462,10 +462,10 @@ export function StudentCampusProfileView({
             role="tab"
             aria-selected={campusTab === 'clubs'}
             onClick={() => { setCampusTab('clubs'); setPage('campus'); }}
-            className={`min-h-10 rounded-xl text-xs transition-all ${
+            className={`min-h-10 rounded-[var(--radius-md)] text-xs transition-all ${
               campusTab === 'clubs'
-                ? 'border border-[#E2E8F0] bg-white font-semibold text-[#0F172A] dark:border-[#1E293B] dark:bg-[#111827] dark:text-[#F8FAFC]'
-                : 'font-medium text-[var(--text-secondary)]'
+                ? 'border border-[var(--vidyut-border)] bg-[var(--vidyut-surface)] font-semibold text-[var(--vidyut-ink)]'
+                : 'font-medium text-[var(--vidyut-muted)]'
             }`}
           >
             Clubs &amp; Events
@@ -480,9 +480,9 @@ export function StudentCampusProfileView({
               key={notice.notice_id}
               type="button"
               onClick={() => { setSelectedNotice(notice); setPage('notice_detail'); }}
-              className="flex flex-col gap-2 rounded-2xl border border-[#E2E8F0] bg-white p-3.5 text-left transition hover:border-emerald-500/40 dark:border-[#1E293B] dark:bg-[#111827]"
+              className="flex flex-col gap-2 rounded-[var(--radius-lg)] border border-[var(--vidyut-border)] bg-[var(--vidyut-surface)] p-3.5 text-left transition hover:border-[var(--vidyut-border-input)]"
             >
-              <span className="self-start rounded-full bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-400">
+              <span className="self-start rounded-full bg-[var(--status-warn-bg)] px-2 py-0.5 text-[10px] font-semibold text-[var(--status-warn-text)]">
                 {notice.club_id || 'Notice'}
               </span>
               <span className="text-sm font-semibold leading-snug text-[var(--text-primary)]">{notice.title}</span>
@@ -491,7 +491,7 @@ export function StudentCampusProfileView({
               </span>
             </button>
           )) : (
-            <div className="rounded-2xl border border-[#E2E8F0] bg-white p-3.5 text-sm text-[var(--text-secondary)] dark:border-[#1E293B] dark:bg-[#111827]">
+            <div className="rounded-[var(--radius-lg)] border border-[var(--vidyut-border)] bg-[var(--vidyut-surface)] p-3.5 text-sm text-[var(--text-secondary)]">
               No notices posted yet
             </div>
           )}
@@ -505,7 +505,7 @@ export function StudentCampusProfileView({
           <div>
             <div className="flex items-center justify-between mb-2">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Student Clubs</h3>
-              <button type="button" onClick={() => setPage('clubs_list')} className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+              <button type="button" onClick={() => setPage('clubs_list')} className="inline-flex items-center gap-1 text-[11px] font-medium tabular-nums text-[var(--status-ok-text)]">
                 All Clubs ({clubs.length}) <ChevronRight size={14} strokeWidth={1.75} />
               </button>
             </div>
@@ -514,10 +514,10 @@ export function StudentCampusProfileView({
                 {clubs.map((c) => (
                   <div
                     key={c.club_id}
-                    className="w-[175px] shrink-0 rounded-2xl border border-[#E2E8F0] bg-white p-3.5 flex flex-col justify-between gap-3 dark:border-[#1E293B] dark:bg-[#111827]"
+                    className="w-[175px] shrink-0 rounded-[var(--radius-lg)] border border-[var(--vidyut-border)] bg-[var(--vidyut-surface)] p-3.5 flex flex-col justify-between gap-3"
                   >
                     <div>
-                      <span className="px-2 py-0.5 rounded-md bg-[#F1F5F9] dark:bg-[#1E293B] text-[10px] font-medium text-[var(--text-secondary)]">
+                      <span className="px-2 py-0.5 rounded-md bg-[var(--vidyut-subtle)] text-[10px] font-medium text-[var(--text-secondary)]">
                         {c.club_id}
                       </span>
                       <h4 className="mt-2 text-xs font-bold text-[var(--text-primary)] leading-snug">{c.name}</h4>
@@ -528,7 +528,7 @@ export function StudentCampusProfileView({
                     <button
                       type="button"
                       onClick={() => { setSelectedClub(c); setClubSubView('hub'); setPage('club_detail'); }}
-                      className="w-full h-8 rounded-xl text-[11px] font-semibold bg-[#0F172A] dark:bg-emerald-500 text-white dark:text-slate-950 transition-all active:scale-95"
+                      className="w-full h-8 rounded-[var(--radius-md)] text-[11px] font-semibold bg-[var(--vidyut-primary)] text-[var(--accent-primary-ink)] transition-all active:scale-95"
                     >
                       Open Hub
                     </button>
@@ -536,7 +536,7 @@ export function StudentCampusProfileView({
                 ))}
               </div>
             ) : (
-              <div className="rounded-2xl border border-[#E2E8F0] bg-white p-3.5 text-sm text-[var(--text-secondary)] dark:border-[#1E293B] dark:bg-[#111827]">
+              <div className="rounded-[var(--radius-lg)] border border-[var(--vidyut-border)] bg-[var(--vidyut-surface)] p-3.5 text-sm text-[var(--text-secondary)]">
                 No clubs published yet
               </div>
             )}
@@ -552,7 +552,7 @@ export function StudentCampusProfileView({
               return (
                 <div
                   key={ev.event_id}
-                  className="rounded-2xl border border-[#E2E8F0] bg-white p-3.5 flex items-center justify-between gap-3 dark:border-[#1E293B] dark:bg-[#111827]"
+                  className="rounded-[var(--radius-lg)] border border-[var(--vidyut-border)] bg-[var(--vidyut-surface)] p-3.5 flex items-center justify-between gap-3"
                 >
                   <button
                     type="button"
@@ -568,9 +568,9 @@ export function StudentCampusProfileView({
                     type="button"
                     disabled={rsvpPending}
                     onClick={() => handleRsvp(ev.event_id)}
-                    className={`shrink-0 px-3 py-1.5 rounded-xl text-[11px] font-semibold transition-all active:scale-95 ${
+                    className={`shrink-0 px-3 py-1.5 rounded-[var(--radius-md)] text-[11px] font-semibold transition-all active:scale-95 ${
                       isGoing
-                        ? 'bg-emerald-500/10 border border-emerald-500/25 text-emerald-700 dark:text-emerald-400'
+                        ? 'bg-[var(--status-ok-bg)] border border-[var(--status-ok-border)] text-[var(--status-ok-text)]'
                         : 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
                     }`}
                   >
@@ -579,7 +579,7 @@ export function StudentCampusProfileView({
                 </div>
               );
             }) : (
-              <div className="rounded-2xl border border-[#E2E8F0] bg-white p-3.5 text-sm text-[var(--text-secondary)] dark:border-[#1E293B] dark:bg-[#111827]">
+              <div className="rounded-[var(--radius-lg)] border border-[var(--vidyut-border)] bg-[var(--vidyut-surface)] p-3.5 text-sm text-[var(--text-secondary)]">
                 No upcoming events right now.
               </div>
             )}
@@ -591,27 +591,23 @@ export function StudentCampusProfileView({
       {(page === 'profile' || campusTab === 'profile') && (
         <div className="flex flex-col gap-4">
           {/* Student Identity Card */}
-          <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 flex items-center gap-3.5">
-            <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-emerald-500 via-teal-600 to-slate-900 p-[2px] shrink-0">
-              <div className="w-full h-full rounded-[14px] bg-[var(--bg-surface)] flex items-center justify-center">
-                <span className="text-base font-bold text-[var(--text-primary)]">
-                  {(safeUser.full_name || 'ST').split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase()}
-                </span>
-              </div>
+          <div className="rounded-[var(--radius-lg)] bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 flex items-center gap-3.5">
+            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-[var(--radius-lg)] border border-[var(--vidyut-border)] bg-[var(--vidyut-subtle)] text-base font-bold text-[var(--text-primary)]">
+              {(safeUser.full_name || 'ST').split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase()}
             </div>
             <div className="min-w-0 flex-1">
               <div className="flex items-center justify-between gap-2">
                 <h1 className="text-[15px] font-bold text-[var(--text-primary)] truncate">
                   {safeUser.full_name || 'Resident Profile'}
                 </h1>
-                <span className="px-2 py-0.5 rounded-md bg-[var(--bg-elevated)] font-mono text-[11px] font-semibold text-[var(--text-primary)] shrink-0">
+                <span className="px-2 py-0.5 rounded-md bg-[var(--bg-elevated)] font-mono text-[11px] font-semibold tabular-nums text-[var(--text-primary)] shrink-0">
                   {safeUser.user_id}
                 </span>
               </div>
               <p className="text-xs text-[var(--text-secondary)] mt-0.5 truncate">
                 {safeUser.department || 'Academic'} · {safeUser.year || 'Student'}
               </p>
-              <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400 mt-1 truncate">
+              <p className="text-[11px] font-medium text-[var(--status-ok-text)] mt-1 truncate">
                 {isDayScholar
                   ? 'Day Scholar (Non-Hosteller)'
                   : `${safeUser.hostel_block || 'Hostel'} · ${formatWingLabel(safeUser.wing, 'Wing')} · Room ${safeUser.room || '-'}`}
@@ -620,9 +616,9 @@ export function StudentCampusProfileView({
           </div>
 
           {/* Device Lock Security Card */}
-          <div className="rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-[#1E293B] p-3 flex items-center justify-between gap-3">
+          <div className="rounded-[var(--radius-lg)] bg-[var(--vidyut-surface)] border border-[var(--vidyut-border)] p-3 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+              <div className="w-8 h-8 rounded-[var(--radius-md)] bg-[var(--status-ok-bg)] text-[var(--status-ok-text)] flex items-center justify-center shrink-0">
                 <ShieldCheck className="w-4 h-4" />
               </div>
               <div className="min-w-0">
@@ -637,14 +633,14 @@ export function StudentCampusProfileView({
             <button
               type="button"
               onClick={openDeviceSetup}
-              className="h-9 shrink-0 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-3 text-xs font-semibold text-[var(--text-primary)] transition active:scale-[0.98] dark:border-[#1E293B] dark:bg-[#1E293B]"
+              className="h-9 shrink-0 rounded-[var(--radius-md)] border border-[var(--vidyut-border)] bg-[var(--vidyut-subtle)] px-3 text-xs font-semibold text-[var(--text-primary)] transition active:scale-[0.98]"
             >
               Details
             </button>
           </div>
 
           {/* Profile Correction Request (Warden Approved) */}
-          <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4">
+          <div className="rounded-[var(--radius-lg)] bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4">
             <h3 className="text-sm font-bold text-[var(--text-primary)] mb-1">My Resident Profile · Corrections</h3>
             <p className="text-xs text-[var(--text-secondary)] mb-3">
               Profile changes are sent to your hostel warden for approval. Your current details stay active until approved.
@@ -692,7 +688,7 @@ export function StudentCampusProfileView({
                     <input className="ptm-input" type="tel" autoComplete="tel" value={profileDraft.phone} onChange={(e) => setProfileDraft((current) => ({ ...current, phone: e.target.value }))} required />
                   </label>
                   <p className="text-xs text-[var(--text-secondary)]">Hostel, room, and wing changes require Warden approval. Your parent/guardian number ({safeUser.guardian_phone || 'Not provided'}) is managed by your Warden.</p>
-                  <button type="submit" className="w-full min-h-[44px] rounded-xl bg-[#0F172A] dark:bg-emerald-500 text-white dark:text-slate-950 font-semibold text-xs" disabled={profileSubmitting || profileRequests.some((item) => item.status === 'Pending')}>
+                  <button type="submit" className="w-full min-h-[var(--ctl-md)] rounded-[var(--radius-md)] bg-[var(--vidyut-primary)] text-[var(--accent-primary-ink)] font-semibold text-xs" disabled={profileSubmitting || profileRequests.some((item) => item.status === 'Pending')}>
                     {profileSubmitting ? 'Sending request…' : profileRequests.some((item) => item.status === 'Pending') ? 'Request pending warden approval' : 'Send request to warden'}
                   </button>
                 </form>
@@ -704,7 +700,7 @@ export function StudentCampusProfileView({
                     {profileRequests.map((item) => (
                       <div className="ptm-list-row" key={item.request_id}>
                         <div className="ptm-list-main">
-                          <div className="ptm-list-title">{item.status} · {new Date(item.created_at).toLocaleDateString()}</div>
+                          <div className="ptm-list-title tabular-nums">{item.status} · {new Date(item.created_at).toLocaleDateString()}</div>
                           <div className="ptm-list-sub">
                             {Object.entries(item.requested_changes || {}).map(([field, value]) => `${field}: ${value}`).join(' · ')}
                           </div>
