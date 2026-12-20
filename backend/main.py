@@ -3180,43 +3180,7 @@ class ProfileRequestReviewReq(BaseModel):
     decision: str = Field(min_length=1, max_length=20)
     remark: Optional[str] = Field(default="", max_length=500)
 
-class NoticeCreateReq(BaseModel):
-    club_id: str = Field(min_length=1, max_length=64)
-    title: str = Field(min_length=1, max_length=200)
-    message: str = Field(min_length=1, max_length=4000)
-    target_branch: str = Field(default="All Branches", max_length=120)
-    target_year: str = Field(default="All Years", max_length=80)
-    image_url: Optional[str] = Field(default="", max_length=2048)
-    attachment_base64: Optional[str] = Field(default="", max_length=8_000_000)
-    attachment_content_type: Optional[str] = Field(default="application/octet-stream", max_length=120)
-    attachment_filename: Optional[str] = Field(default="attachment", max_length=160)
-    registration_link: Optional[str] = Field(default="", max_length=2048)
-    custom_fields: Optional[List[Dict[str, str]]] = []
-
-
-class DevicePushTokenReq(BaseModel):
-    token: str = Field(min_length=10, max_length=4096)
-    platform: Optional[str] = Field(default="android", max_length=32)
-
-
-class PresignUploadReq(BaseModel):
-    scope: str = Field(min_length=1, max_length=40)
-    filename: str = Field(min_length=1, max_length=160)
-    content_type: Optional[str] = Field(default="application/octet-stream", max_length=120)
-
-class AdCreateReq(BaseModel):
-    sponsor_tag: str = Field(min_length=1, max_length=80)
-    title: str = Field(min_length=1, max_length=160)
-    subtitle: str = Field(min_length=1, max_length=300)
-    badge_text: Optional[str] = Field(default="", max_length=40)
-    cta_text: Optional[str] = Field(default="Learn more", max_length=40)
-    target_url: str = Field(min_length=1, max_length=2048)
-    image_url: Optional[str] = Field(default="", max_length=2048)
-    bg_gradient: Optional[str] = Field(
-        default="linear-gradient(135deg, #002970 0%, #0284C7 100%)",
-        max_length=100,
-    )
-    days_valid: int = Field(default=15, ge=1, le=365)
+# NoticeCreateReq, DevicePushTokenReq, PresignUploadReq, and AdCreateReq are defined in routers/ and re-exported below.
 
 class TenantCreateReq(BaseModel):
     college_id: str
@@ -3632,33 +3596,7 @@ async def require_authentication(request: Request, call_next):
         ACTIVE_COLLEGE_ID.reset(tenant_token)
 
 
-@app.get("/")
-def root():
-    return {
-        "status": "online",
-        "app": "svnitcampus",
-        "database_mode": "Cloud PostgreSQL (Pooled)" if USE_POSTGRES else "Local SQLite (WAL)"
-    }
-
-
-@app.get("/api/health")
-def health_check():
-    _maybe_schedule_db_init()
-    with _DB_INIT_STATE_LOCK:
-        db_init_stage = DB_INIT_STAGE
-        db_init_error = DB_INIT_ERROR
-        db_init_attempts = DB_INIT_ATTEMPTS
-    return {
-        "ok": True,
-        "ts": int(time.time()),
-        "status": "ok",
-        "app": "svnitcampus",
-        "database_mode": "Cloud PostgreSQL (Pooled)" if USE_POSTGRES else "Local SQLite (WAL)",
-        "db_initialized": _DB_INITIALIZED,
-        "db_init_stage": db_init_stage,
-        "db_init_error": db_init_error,
-        "db_init_attempts": db_init_attempts,
-    }
+# Root and health endpoints are registered via routers/spa.py at the end of this module.
 
 
 @app.get("/api/founder/tenants")
@@ -9157,131 +9095,7 @@ def review_student_profile_request(req: ProfileRequestReviewReq, request: Reques
         conn.close()
 
 
-@app.get("/api/ads")
-def get_ads():
-    return []
-
-
-def _founder_tenant_ad_scope(college_id: str, request: Request) -> str:
-    if request.state.user.get("role") != "Founder":
-        raise HTTPException(status_code=403, detail="Founder access is required.")
-    normalized_id = college_id.strip().upper()
-    if not get_tenant_by_id(normalized_id, fresh=True):
-        raise HTTPException(status_code=404, detail="College not found.")
-    return normalized_id
-
-
-def _is_valid_ad_https_url(value: str) -> bool:
-    try:
-        parsed = urlparse(value)
-        return (
-            parsed.scheme == "https"
-            and bool(parsed.hostname)
-            and parsed.username is None
-            and parsed.password is None
-            and (parsed.port is None or 1 <= parsed.port <= 65535)
-        )
-    except ValueError:
-        return False
-
-
-@app.get("/api/founder/tenants/{college_id}/ads")
-def list_founder_tenant_ads(college_id: str, request: Request):
-    normalized_id = _founder_tenant_ad_scope(college_id, request)
-    conn = get_conn()
-    try:
-        rows = db_exec(
-            conn,
-            """
-            SELECT college_id, ad_id, sponsor_tag, title, subtitle, badge_text, cta_text,
-                   target_url, image_url, bg_gradient, created_at, expires_at
-            FROM ads WHERE college_id = ?
-            ORDER BY created_at DESC
-            """,
-            (normalized_id,),
-        ).fetchall()
-        return [dict(row) for row in rows]
-    finally:
-        conn.close()
-
-
-@app.post("/api/founder/tenants/{college_id}/ads")
-def create_founder_tenant_ad(college_id: str, req: AdCreateReq, request: Request):
-    normalized_id = _founder_tenant_ad_scope(college_id, request)
-    sponsor_tag = req.sponsor_tag.strip()
-    title = req.title.strip()
-    subtitle = req.subtitle.strip()
-    cta_text = (req.cta_text or "Learn more").strip()
-    target_url = req.target_url.strip()
-    image_url = (req.image_url or "").strip()
-    if not sponsor_tag or not title or not subtitle or not cta_text:
-        raise HTTPException(status_code=400, detail="Sponsor, title, description, and button label are required.")
-    if not _is_valid_ad_https_url(target_url) or (image_url and not _is_valid_ad_https_url(image_url)):
-        raise HTTPException(status_code=400, detail="Ad links and images must use valid HTTPS URLs.")
-    gradient = (req.bg_gradient or "").strip()
-    if not re.fullmatch(
-        r"linear-gradient\(135deg,\s*#[0-9a-fA-F]{6}\s+0%,\s*#[0-9a-fA-F]{6}\s+100%\)",
-        gradient,
-    ):
-        raise HTTPException(status_code=400, detail="Choose a supported two-color banner gradient.")
-    now = datetime.now()
-    expires_at = now + timedelta(days=req.days_valid)
-    ad_id = f"AD-{secrets.token_urlsafe(12)}"
-    college_token = ACTIVE_COLLEGE_ID.set(normalized_id)
-    conn = get_conn()
-    try:
-        db_exec(
-            conn,
-            """
-            INSERT INTO ads
-                (college_id, ad_id, sponsor_tag, title, subtitle, badge_text, cta_text,
-                 target_url, image_url, bg_gradient, created_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                normalized_id,
-                ad_id,
-                sponsor_tag,
-                title,
-                subtitle,
-                (req.badge_text or "").strip(),
-                cta_text,
-                target_url,
-                image_url,
-                gradient,
-                now.isoformat(timespec="seconds"),
-                expires_at.isoformat(timespec="seconds"),
-            ),
-        )
-        conn.commit()
-        return {"success": True, "ad_id": ad_id}
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-        ACTIVE_COLLEGE_ID.reset(college_token)
-
-
-@app.delete("/api/founder/tenants/{college_id}/ads/{ad_id}")
-def delete_founder_tenant_ad(college_id: str, ad_id: str, request: Request):
-    normalized_id = _founder_tenant_ad_scope(college_id, request)
-    conn = get_conn()
-    try:
-        result = db_exec(
-            conn,
-            "DELETE FROM ads WHERE college_id = ? AND ad_id = ?",
-            (normalized_id, ad_id),
-        )
-        if result.rowcount != 1:
-            raise HTTPException(status_code=404, detail="College ad not found.")
-        conn.commit()
-        return {"success": True}
-    except HTTPException:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+# Sponsored ad endpoints are registered via routers/ads.py.
 
 
 @app.get("/api/departments")
@@ -10640,141 +10454,7 @@ def add_event_photo_album(req: EventPhotoAlbumReq, request: Request):
         conn.close()
 
 
-@app.get("/api/notices")
-def get_notices(request: Request):
-    account = request.state.user
-    role = account["role"]
-    college_id = ACTIVE_COLLEGE_ID.get()
-    if role == "ClubOrganizer":
-        scope_key = f"CLUB:{account['user_id'].upper()}"
-    elif role in {"Dean", "Founder"}:
-        scope_key = "ADMIN"
-    else:
-        scope_key = "PUBLIC"
-    cache_key = ("notices", college_id, scope_key)
-    cached = _HOT_READ_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    conn = get_conn()
-    try:
-        if role == "ClubOrganizer":
-            rows = db_exec(
-                conn,
-                "SELECT * FROM notices WHERE college_id = ? AND UPPER(club_id) = ? ORDER BY created_at DESC",
-                (college_id, account["user_id"].upper()),
-            ).fetchall()
-        elif role in {"Dean", "Founder"}:
-            rows = db_exec(
-                conn,
-                "SELECT * FROM notices WHERE college_id = ? ORDER BY created_at DESC",
-                (college_id,),
-            ).fetchall()
-        else:
-            rows = db_exec(
-                conn,
-                "SELECT * FROM notices WHERE college_id = ? AND status = 'Approved' ORDER BY created_at DESC",
-                (college_id,),
-            ).fetchall()
-    finally:
-        conn.close()
-    result = []
-    for r in rows:
-        d = dict(r)
-        d["custom_fields"] = json.loads(d["custom_fields"] or "[]")
-        result.append(d)
-    _HOT_READ_CACHE.set(cache_key, result, 10.0)
-    return result
-
-
-@app.post("/api/notices/propose")
-def propose_notice(req: NoticeCreateReq, request: Request):
-    account = _require_roles(request, "ClubOrganizer", "Dean", "Founder")
-    image_url = _require_https_url_if_present(req.image_url, "Image URL")
-    registration_link = _require_https_url_if_present(req.registration_link, "Registration URL")
-    notice_id = f"NOT-{uuid.uuid4().hex[:12].upper()}"
-    created_at = datetime.now().strftime("%Y-%m-%d")
-    college_id = ACTIVE_COLLEGE_ID.get()
-    if req.attachment_base64 and r2_storage.is_r2_configured():
-        try:
-            raw_b64 = req.attachment_base64.split(",", 1)[-1].strip()
-            attachment_bytes = base64.b64decode(raw_b64, validate=True)
-            safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", req.attachment_filename or "attachment")[:80]
-            uploaded = r2_storage.upload_object(
-                f"{college_id}/notices/{notice_id}/{safe_name}",
-                attachment_bytes,
-                content_type=req.attachment_content_type or "application/octet-stream",
-            )
-            if uploaded and uploaded.get("url"):
-                image_url = uploaded["url"]
-        except Exception as upload_err:
-            logger.warning("R2 notice attachment upload skipped: %s", upload_err)
-    conn = get_conn()
-    try:
-        db_exec(
-            conn,
-            """
-            INSERT INTO notices
-                (college_id, notice_id, club_id, title, message, target_branch, target_year, image_url,
-                 registration_link, custom_fields, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                college_id, notice_id, str(account["user_id"]).upper(), req.title, req.message,
-                req.target_branch, req.target_year, image_url,
-                registration_link, json.dumps(req.custom_fields or []),
-                "Pending Dean Approval", created_at,
-            ),
-        )
-        conn.commit()
-        _HOT_READ_CACHE.invalidate_prefix(("notices", college_id))
-        return {"success": True, "notice_id": notice_id, "message": "Notice submitted to Dean for approval!"}
-    finally:
-        conn.close()
-
-
-@app.post("/api/notices/approve")
-def approve_notice(notice_id: str = Query(...), action: str = Query(...), request: Request = None):
-    _require_roles(request, "Dean", "Founder")
-    if action not in _ALLOWED_APPROVAL_ACTIONS:
-        raise HTTPException(status_code=400, detail="Unsupported notice approval status.")
-    conn = get_conn()
-    college_id = ACTIVE_COLLEGE_ID.get()
-    try:
-        result = db_exec(
-            conn,
-            "UPDATE notices SET status = ? WHERE college_id = ? AND notice_id = ?",
-            (action, college_id, notice_id),
-        )
-        if result.rowcount == 0:
-            raise HTTPException(status_code=404, detail="Notice not found.")
-        conn.commit()
-        _HOT_READ_CACHE.invalidate_prefix(("notices", college_id))
-        return {"success": True}
-    finally:
-        conn.close()
-
-
-@app.post("/api/notices/delete")
-def delete_notice(request: Request, notice_id: str = Query(...)):
-    account = _require_roles(request, "ClubOrganizer", "Dean", "Founder")
-    college_id = ACTIVE_COLLEGE_ID.get()
-    conn = get_conn()
-    try:
-        row = db_exec(
-            conn,
-            "SELECT * FROM notices WHERE college_id = ? AND notice_id = ?",
-            (college_id, notice_id),
-        ).fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="Notice not found.")
-        if account["role"] == "ClubOrganizer" and str(row["club_id"]).upper() != str(account["user_id"]).upper():
-            raise HTTPException(status_code=403, detail="You can only delete your own club's notices.")
-        db_exec(conn, "DELETE FROM notices WHERE college_id = ? AND notice_id = ?", (college_id, notice_id))
-        conn.commit()
-        _HOT_READ_CACHE.invalidate_prefix(("notices", college_id))
-        return {"success": True, "message": "Notice permanently deleted from everywhere."}
-    finally:
-        conn.close()
+# Notice endpoints are registered via routers/notices.py.
 
 
 @app.post("/api/complaints/delete")
@@ -10802,214 +10482,44 @@ def delete_complaint(ticket_id: str = Query(...), request: Request = None):
         conn.close()
 
 
-_FCM_TOKEN_CACHE: Dict[str, Any] = {"access_token": "", "expires_at": 0.0}
-_FCM_TOKEN_LOCK = threading.Lock()
+try:
+    from .routers import ads as _ads_router
+    from .routers import notices as _notices_router
+    from .routers import spa as _spa_router
+    from .routers import storage_push as _storage_push_router
+except ImportError:
+    from routers import ads as _ads_router
+    from routers import notices as _notices_router
+    from routers import spa as _spa_router
+    from routers import storage_push as _storage_push_router
 
+AdCreateReq = _ads_router.AdCreateReq
+_founder_tenant_ad_scope = _ads_router._founder_tenant_ad_scope
+_is_valid_ad_https_url = _ads_router._is_valid_ad_https_url
+get_ads = _ads_router.get_ads
+list_founder_tenant_ads = _ads_router.list_founder_tenant_ads
+create_founder_tenant_ad = _ads_router.create_founder_tenant_ad
+delete_founder_tenant_ad = _ads_router.delete_founder_tenant_ad
 
-def _get_fcm_access_token(service_account: Dict[str, Any]) -> Optional[str]:
-    now = time.time()
-    with _FCM_TOKEN_LOCK:
-        if _FCM_TOKEN_CACHE["access_token"] and now < float(_FCM_TOKEN_CACHE["expires_at"]) - 60:
-            return _FCM_TOKEN_CACHE["access_token"]
+NoticeCreateReq = _notices_router.NoticeCreateReq
+get_notices = _notices_router.get_notices
+propose_notice = _notices_router.propose_notice
+approve_notice = _notices_router.approve_notice
+delete_notice = _notices_router.delete_notice
 
-    client_email = str(service_account.get("client_email") or "").strip()
-    private_key_pem = str(service_account.get("private_key") or "").strip()
-    token_uri = str(service_account.get("token_uri") or "https://oauth2.googleapis.com/token").strip()
-    if not client_email or not private_key_pem:
-        return None
+DevicePushTokenReq = _storage_push_router.DevicePushTokenReq
+PresignUploadReq = _storage_push_router.PresignUploadReq
+_FCM_TOKEN_CACHE = _storage_push_router._FCM_TOKEN_CACHE
+_FCM_TOKEN_LOCK = _storage_push_router._FCM_TOKEN_LOCK
+_get_fcm_access_token = _storage_push_router._get_fcm_access_token
+send_push_notification = _storage_push_router.send_push_notification
+register_device_push_token = _storage_push_router.register_device_push_token
+get_latest_apk_endpoint = _storage_push_router.get_latest_apk_endpoint
+presign_r2_upload = _storage_push_router.presign_r2_upload
 
-    from cryptography.hazmat.primitives import hashes as crypto_hashes, serialization as crypto_serialization
-    from cryptography.hazmat.primitives.asymmetric import padding as crypto_padding
-
-    header_b64 = base64.urlsafe_b64encode(
-        json.dumps({"alg": "RS256", "typ": "JWT"}).encode("utf-8")
-    ).decode("ascii").rstrip("=")
-    iat = int(now)
-    claim_b64 = base64.urlsafe_b64encode(
-        json.dumps(
-            {
-                "iss": client_email,
-                "scope": "https://www.googleapis.com/auth/firebase.messaging",
-                "aud": token_uri,
-                "iat": iat,
-                "exp": iat + 3600,
-            }
-        ).encode("utf-8")
-    ).decode("ascii").rstrip("=")
-    signing_input = f"{header_b64}.{claim_b64}".encode("ascii")
-    private_key = crypto_serialization.load_pem_private_key(
-        private_key_pem.encode("utf-8"),
-        password=None,
-    )
-    signature = private_key.sign(signing_input, crypto_padding.PKCS1v15(), crypto_hashes.SHA256())
-    jwt_assertion = f"{header_b64}.{claim_b64}." + base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
-
-    req = URLRequest(
-        token_uri,
-        data=urlencode(
-            {
-                "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
-                "assertion": jwt_assertion,
-            }
-        ).encode("utf-8"),
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        method="POST",
-    )
-    with urlopen(req, timeout=5) as resp:
-        token_payload = json.loads(resp.read().decode("utf-8"))
-    access_token = str(token_payload.get("access_token") or "")
-    expires_in = int(token_payload.get("expires_in") or 3600)
-    if access_token:
-        with _FCM_TOKEN_LOCK:
-            _FCM_TOKEN_CACHE["access_token"] = access_token
-            _FCM_TOKEN_CACHE["expires_at"] = now + expires_in
-    return access_token or None
-
-
-def send_push_notification(
-    user_id: str,
-    title: str,
-    body: str,
-    data: Optional[Dict[str, Any]] = None,
-    college_id: Optional[str] = None,
-) -> bool:
-    raw_sa = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
-    if not raw_sa:
-        logger.debug("FCM push no-op for %s: FIREBASE_SERVICE_ACCOUNT_JSON is not set.", user_id)
-        return False
-
-    target_college = (college_id or ACTIVE_COLLEGE_ID.get() or "SVNIT").strip().upper()
-    target_user = str(user_id or "").strip().upper()
-    if not target_user:
-        return False
-
-    try:
-        service_account = json.loads(raw_sa)
-        project_id = str(service_account.get("project_id") or "").strip()
-        if not project_id:
-            return False
-
-        conn = get_conn()
-        try:
-            rows = db_exec(
-                conn,
-                "SELECT fcm_token FROM device_push_tokens WHERE college_id = ? AND UPPER(user_id) = ?",
-                (target_college, target_user),
-            ).fetchall()
-        finally:
-            conn.close()
-
-        tokens = [str(r["fcm_token"]).strip() for r in rows if r and r["fcm_token"]]
-        if not tokens:
-            return False
-
-        access_token = _get_fcm_access_token(service_account)
-        if not access_token:
-            return False
-
-        endpoint = f"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"
-        string_data = {str(k): str(v) for k, v in (data or {}).items() if v is not None}
-        delivered = False
-        for token in tokens:
-            message_payload = {
-                "message": {
-                    "token": token,
-                    "notification": {"title": title[:120], "body": body[:400]},
-                    "data": string_data,
-                    "android": {"priority": "high"},
-                }
-            }
-            req = URLRequest(
-                endpoint,
-                data=json.dumps(message_payload).encode("utf-8"),
-                headers={
-                    "Authorization": f"Bearer {access_token}",
-                    "Content-Type": "application/json",
-                },
-                method="POST",
-            )
-            with urlopen(req, timeout=5) as resp:
-                if 200 <= getattr(resp, "status", 200) < 300:
-                    delivered = True
-        return delivered
-    except Exception as error:
-        logger.warning("FCM push notification error for %s: %s", target_user, error)
-        return False
-
-
-@app.post("/api/devices/push-token")
-def register_device_push_token(req: DevicePushTokenReq, request: Request):
-    account = request.state.user
-    college_id = ACTIVE_COLLEGE_ID.get()
-    user_id = str(account["user_id"]).strip().upper()
-    fcm_token = req.token.strip()
-    platform = (req.platform or "android").strip().lower()[:32] or "android"
-    if platform not in {"android", "ios", "web"}:
-        platform = "android"
-    token_id = hashlib.sha256(f"{user_id}:{fcm_token}".encode("utf-8")).hexdigest()[:32]
-    updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-    conn = get_conn()
-    try:
-        db_exec(
-            conn,
-            """
-            INSERT INTO device_push_tokens (college_id, token_id, user_id, fcm_token, platform, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT (college_id, token_id) DO UPDATE SET
-                platform = excluded.platform,
-                updated_at = excluded.updated_at
-            """,
-            (college_id, token_id, user_id, fcm_token, platform, updated_at),
-        )
-        conn.commit()
-        return {"success": True, "token_id": token_id, "platform": platform}
-    finally:
-        conn.close()
-
-
-@app.get("/api/app/latest-apk")
-def get_latest_apk_endpoint():
-    download_url = r2_storage.get_latest_apk_download_url()
-    if not download_url:
-        return {
-            "configured": False,
-            "download_url": None,
-            "detail": "Cloudflare R2 storage is not configured yet.",
-        }
-    return {
-        "configured": True,
-        "download_url": download_url,
-    }
-
-
-@app.post("/api/storage/presign-upload")
-def presign_r2_upload(req: PresignUploadReq, request: Request):
-    account = request.state.user
-    allowed_scopes = {"student_photo", "student_document", "notice_attachment"}
-    scope = req.scope.strip().lower()
-    if scope not in allowed_scopes:
-        raise HTTPException(status_code=400, detail="Unsupported upload scope.")
-    if not r2_storage.is_r2_configured():
-        return {
-            "configured": False,
-            "upload_url": None,
-            "download_url": None,
-            "detail": "Cloudflare R2 storage is not configured; using fallback storage.",
-        }
-    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", req.filename.strip())[:80] or "upload.bin"
-    college_id = ACTIVE_COLLEGE_ID.get()
-    user_id = str(account["user_id"]).strip().upper()
-    object_key = f"{college_id}/{scope}/{user_id}/{uuid.uuid4().hex[:12]}-{safe_name}"
-    presigned = r2_storage.generate_presigned_put_url(
-        object_key,
-        content_type=req.content_type or "application/octet-stream",
-    )
-    return {
-        "configured": True,
-        **presigned,
-        "download_url": r2_storage.resolve_object_url(object_key),
-    }
+_ads_router.install(app, globals())
+_notices_router.install(app, globals())
+_storage_push_router.install(app, globals())
 
 
 import importlib as _importlib
@@ -11920,59 +11430,14 @@ def get_student_classroom_attendance(request: Request):
         conn.close()
 
 
-def _resolve_frontend_dist_dir() -> Optional[Path]:
-    here = Path(__file__).resolve().parent
-    for candidate in (
-        here / "frontend" / "dist",
-        here.parent / "frontend" / "dist",
-        Path("/home/site/wwwroot/frontend/dist"),
-    ):
-        if (candidate / "index.html").is_file():
-            return candidate.resolve()
-    return None
+_resolve_frontend_dist_dir = _spa_router._resolve_frontend_dist_dir
+_FRONTEND_DIST_DIR = _spa_router._FRONTEND_DIST_DIR
+_NO_CACHE_HEADERS = _spa_router._NO_CACHE_HEADERS
+_serve_dist_file_or_index = _spa_router._serve_dist_file_or_index
+root = _spa_router.root
+health_check = _spa_router.health_check
+serve_frontend_spa = _spa_router.serve_frontend_spa
+serve_frontend_service_worker = _spa_router.serve_frontend_service_worker
+serve_frontend_manifest = _spa_router.serve_frontend_manifest
 
-
-_FRONTEND_DIST_DIR = _resolve_frontend_dist_dir()
-_NO_CACHE_HEADERS = {
-    "Cache-Control": "no-cache, no-store, must-revalidate",
-    "Pragma": "no-cache",
-    "Expires": "0",
-}
-
-
-if _FRONTEND_DIST_DIR and (_FRONTEND_DIST_DIR / "assets").is_dir():
-    app.mount("/assets", StaticFiles(directory=str(_FRONTEND_DIST_DIR / "assets")), name="frontend-assets")
-
-
-def _serve_dist_file_or_index(rel_path: str = "") -> FileResponse:
-    if not _FRONTEND_DIST_DIR:
-        raise HTTPException(status_code=404, detail="Frontend bundle not available.")
-    cleaned = rel_path.lstrip("/")
-    if cleaned:
-        target = (_FRONTEND_DIST_DIR / cleaned).resolve()
-        if str(target).startswith(str(_FRONTEND_DIST_DIR) + os.sep) and target.is_file():
-            is_hashed_asset = cleaned.startswith("assets/")
-            headers = (
-                {"Cache-Control": "public, max-age=31536000, immutable"}
-                if is_hashed_asset
-                else _NO_CACHE_HEADERS
-            )
-            return FileResponse(path=str(target), headers=headers)
-    return FileResponse(path=str(_FRONTEND_DIST_DIR / "index.html"), headers=_NO_CACHE_HEADERS)
-
-
-@app.get("/index.html", include_in_schema=False)
-@app.get("/app", include_in_schema=False)
-@app.get("/app/{full_path:path}", include_in_schema=False)
-def serve_frontend_spa(full_path: str = ""):
-    return _serve_dist_file_or_index(full_path)
-
-
-@app.get("/sw.js", include_in_schema=False)
-def serve_frontend_service_worker():
-    return _serve_dist_file_or_index("sw.js")
-
-
-@app.get("/manifest.json", include_in_schema=False)
-def serve_frontend_manifest():
-    return _serve_dist_file_or_index("manifest.json")
+_spa_router.install(app, globals())
