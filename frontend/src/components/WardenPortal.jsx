@@ -93,6 +93,8 @@ export default function WardenPortal({ user, apiUrl, modules }) {
 
   const [regWing, setRegWing] = useState('All');
   const [regCategory, setRegCategory] = useState('All');
+  const [complaintWingFilter, setComplaintWingFilter] = useState('All');
+  const [complaintStatusFilter, setComplaintStatusFilter] = useState('All');
   const hostelWings = hostelConfig.find((item) => item.name === hostelBlock)?.wings || [];
   const editHostelOptions = getHostelOptions(
     hostelConfig,
@@ -343,15 +345,18 @@ export default function WardenPortal({ user, apiUrl, modules }) {
     setPage('complaints');
 
     try {
-      await apiFetch(`${apiUrl}/api/complaints/update`, {
+      const response = await apiFetch(`${apiUrl}/api/hostel/complaints/${encodeURIComponent(ticketId)}/status`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          ticket_id: ticketId,
           status,
           remark: wardenRemark || 'Updated by Chief Warden Office'
         })
       });
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        setMsg(errData.detail || 'Could not update complaint status.');
+      }
       loadWardenData();
     } catch (err) {
       console.error(err);
@@ -430,7 +435,7 @@ export default function WardenPortal({ user, apiUrl, modules }) {
     win.document.close();
   };
 
-  const pendingCount = complaints.filter((c) => c.status !== 'Completed').length;
+  const pendingCount = complaints.filter((c) => !['RESOLVED', 'Completed'].includes(c.status)).length;
   const profileRequestCount = profileRequests.length;
   const attendanceRoster = students.filter((student) => attendanceWingFilter === 'All' || student.wing === attendanceWingFilter);
   const attendanceByStudent = new Map(attendanceLogs.map((log) => [String(log.student_id || '').toUpperCase(), log]));
@@ -820,39 +825,100 @@ export default function WardenPortal({ user, apiUrl, modules }) {
               </div>
             )}
 
-            {showGrievances && page === 'complaints' && (
+            {showGrievances && page === 'complaints' && (() => {
+              const availableWings = Array.from(new Set([
+                ...hostelWings,
+                ...complaints.map((c) => c.wing).filter(Boolean),
+              ]));
+              const visibleComplaints = complaints.filter((c) => {
+                const wingOk = complaintWingFilter === 'All'
+                  || String(c.wing || '').trim().toLowerCase() === complaintWingFilter.trim().toLowerCase();
+                const statusUpper = String(c.status || 'SUBMITTED').trim().toUpperCase();
+                const normalizedStatus = statusUpper === 'COMPLETED' ? 'RESOLVED'
+                  : (statusUpper === 'IN PROGRESS' || statusUpper === 'AWAITING CONFIRMATION') ? 'IN_PROGRESS'
+                  : (statusUpper === 'PENDING' || statusUpper === 'REOPENED') ? 'SUBMITTED'
+                  : statusUpper;
+                const statusOk = complaintStatusFilter === 'All' || normalizedStatus === complaintStatusFilter;
+                return wingOk && statusOk;
+              });
+              return (
               <div>
                 <div className="ptm-drill-header">
                   <button className="ptm-back-btn" onClick={() => setPage('home')}>←</button>
-                  <h1 className="ptm-page-title">{hostelBlock} Grievances ({complaints.length})</h1>
+                  <h1 className="ptm-page-title">{hostelBlock} Grievances ({visibleComplaints.length})</h1>
+                </div>
+                <div className="ptm-card" style={{ marginBottom: '12px' }}>
+                  <div className="ptm-grid-2">
+                    <div>
+                      <label className="ptm-label">Filter by Wing</label>
+                      <select
+                        className="ptm-input"
+                        value={complaintWingFilter}
+                        onChange={(e) => setComplaintWingFilter(e.target.value)}
+                      >
+                        <option value="All">All Wings</option>
+                        {availableWings.map((w) => (
+                          <option key={w} value={w}>{w}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="ptm-label">Status</label>
+                      <select
+                        className="ptm-input"
+                        value={complaintStatusFilter}
+                        onChange={(e) => setComplaintStatusFilter(e.target.value)}
+                      >
+                        <option value="All">All Statuses</option>
+                        <option value="SUBMITTED">SUBMITTED</option>
+                        <option value="IN_PROGRESS">IN_PROGRESS</option>
+                        <option value="RESOLVED">RESOLVED</option>
+                      </select>
+                    </div>
+                  </div>
                 </div>
                 <div className="ptm-card">
-                  {complaints.length === 0 ? (
+                  {visibleComplaints.length === 0 ? (
                     <div className="ptm-list-sub">No complaints found for {hostelBlock}.</div>
                   ) : (
                     <div className="ptm-list">
-                      {complaints.map((c) => (
+                      {visibleComplaints.map((c) => {
+                        const isDone = ['RESOLVED', 'Completed'].includes(c.status);
+                        const isWorking = ['IN_PROGRESS', 'In Progress', 'Awaiting Confirmation'].includes(c.status);
+                        return (
                         <div key={c.ticket_id} className="ptm-list-row" onClick={() => { setSelectedTicket(c); setPage('ticket_detail'); }}>
                           <div className="ptm-avatar-pastel">🛠️</div>
                           <div className="ptm-list-main">
                             <div className="ptm-list-title">{c.summary}</div>
                             <div className="ptm-list-sub">
-                              {c.ticket_id} • {c.wing} Room {c.room} • {c.student_name || c.student_id}
+                              {c.ticket_id} • {c.wing || 'Wing N/A'} Room {c.room} • {c.student_name || c.student_id}
                             </div>
                             <span className="ptm-tag-pill">{c.routed_to} • {c.created_at}</span>
                           </div>
-                          <span className="ptm-status-badge" style={{ background: c.status === 'Completed' ? '#DCFCE7' : '#FEF3C7', color: c.status === 'Completed' ? '#15803D' : '#B45309' }}>
+                          <span
+                            className="ptm-status-badge"
+                            style={{
+                              background: isDone ? '#DCFCE7' : isWorking ? '#E0E7FF' : '#FEF3C7',
+                              color: isDone ? '#15803D' : isWorking ? '#3730A3' : '#B45309',
+                            }}
+                          >
                             {c.status} ›
                           </span>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
               </div>
-            )}
+              );
+            })()}
 
-            {showGrievances && page === 'ticket_detail' && selectedTicket && (
+            {showGrievances && page === 'ticket_detail' && selectedTicket && (() => {
+              const currentStatus = String(selectedTicket.status || 'SUBMITTED').toUpperCase();
+              const isResolvedTicket = currentStatus === 'RESOLVED' || currentStatus === 'COMPLETED';
+              const isInProgressTicket = currentStatus === 'IN_PROGRESS' || currentStatus === 'IN PROGRESS' || currentStatus === 'AWAITING CONFIRMATION';
+              return (
               <div>
                 <div className="ptm-drill-header">
                   <button className="ptm-back-btn" onClick={() => setPage('complaints')}>←</button>
@@ -861,28 +927,38 @@ export default function WardenPortal({ user, apiUrl, modules }) {
                 </div>
                 <div className="ptm-card">
                   <p style={{ marginBottom: '12px' }}>{selectedTicket.description}</p>
+                  <div className="ptm-list-sub" style={{ marginBottom: '8px' }}>
+                    <strong>Status:</strong> {selectedTicket.status}
+                  </div>
                   <div className="ptm-list-sub" style={{ marginBottom: '14px' }}>
                     <strong>Student:</strong> {selectedTicket.student_name || selectedTicket.student_id} • 📞 {selectedTicket.student_phone || 'N/A'}
                   </div>
-                  <textarea
-                    rows="2"
-                    className="ptm-input"
-                    placeholder="Add Warden / Maintenance Supervisor action remark..."
-                    value={wardenRemark}
-                    onChange={(e) => setWardenRemark(e.target.value)}
-                    style={{ marginBottom: '12px' }}
-                  />
-                  <div className="ptm-grid-2">
-                    <button className="ptm-btn-primary" onClick={() => handleUpdateTicketStatus(selectedTicket.ticket_id, 'Awaiting Confirmation')}>
-                      ⚡ Mark Action Taken (Ask Student to Verify)
-                    </button>
-                    <button className="ptm-btn-secondary" onClick={() => handleUpdateTicketStatus(selectedTicket.ticket_id, 'In Progress')}>
-                      🔧 Mark In Progress
-                    </button>
-                  </div>
+                  {!isResolvedTicket && (
+                    <>
+                      <textarea
+                        rows="2"
+                        className="ptm-input"
+                        placeholder="Add Warden / Maintenance Supervisor action remark..."
+                        value={wardenRemark}
+                        onChange={(e) => setWardenRemark(e.target.value)}
+                        style={{ marginBottom: '12px' }}
+                      />
+                      <div className="ptm-grid-2">
+                        {!isInProgressTicket && (
+                          <button className="ptm-btn-secondary" onClick={() => handleUpdateTicketStatus(selectedTicket.ticket_id, 'IN_PROGRESS')}>
+                            🔧 Mark In Progress
+                          </button>
+                        )}
+                        <button className="ptm-btn-primary" onClick={() => handleUpdateTicketStatus(selectedTicket.ticket_id, 'RESOLVED')}>
+                          ✅ Mark Resolved
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
-            )}
+              );
+            })()}
 
             {showGrievances && page === 'register' && (
               <div>

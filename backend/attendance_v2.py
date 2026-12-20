@@ -202,6 +202,7 @@ INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_attendance_v2_enrollment_campaigns_status ON attendance_v2_enrollment_campaigns (college_id, status, expires_at)",
     "CREATE INDEX IF NOT EXISTS idx_attendance_v2_enrollment_campaign_students ON attendance_v2_enrollment_campaign_students (college_id, campaign_id, student_id)",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_attendance_v2_single_open_enrollment_campaign ON attendance_v2_enrollment_campaigns (college_id) WHERE status = 'OPEN'",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_attendance_v2_student_devices_pubkey ON attendance_v2_student_devices (college_id, public_key_cbor) WHERE public_key_cbor != ''",
 )
 
 
@@ -3251,7 +3252,7 @@ def _upsert_esp_reverse_detections(
             or not captured_at
             or not session_start
             or captured_at < session_start
-            or captured_at > now + timedelta(minutes=5)
+            or captured_at > now + timedelta(seconds=30)
             or (session_end and captured_at > session_end)
             or not has_required_device_sig
             or not _valid_reverse_beacon_ble_proof(
@@ -5167,7 +5168,7 @@ def close_device_enrollment_campaign(campaign_id: str, request: Request):
 
 @router.post("/device/reset/{student_id}")
 def reset_device_lock(student_id: str, request: Request):
-    actor = _require_roles(request, "StudentOnboarding", "Warden", "Dean")
+    actor = _require_roles(request, "StudentOnboarding", "Warden", "Dean", "Admin")
     _require_attendance_enabled(request)
     backend = request.app.state.attendance_v2_backend
     college_id = backend["ACTIVE_COLLEGE_ID"].get()
@@ -5434,10 +5435,54 @@ def complete_device_enrollment(body: RegistrationInput, request: Request):
                 raise HTTPException(status_code=400, detail="Device-key enrollment signature could not be verified.") from exc
             except Exception as exc:
                 raise HTTPException(status_code=400, detail="Device-key enrollment verification failed.") from exc
+            canonical_spki_der = pub_key.public_bytes(
+                encoding=serialization.Encoding.DER,
+                format=serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            canonical_spki_b64url = base64.urlsafe_b64encode(canonical_spki_der).rstrip(b"=").decode("ascii")
+            existing_bindings = backend["db_exec"](
+                conn,
+                """
+                SELECT student_id, webauthn_credential_id, public_key_cbor
+                FROM attendance_v2_student_devices
+                WHERE college_id = ?
+                """,
+                (backend["ACTIVE_COLLEGE_ID"].get(),),
+            ).fetchall()
+            for existing_row in existing_bindings:
+                bound_student = str(existing_row["student_id"] or "").upper()
+                if bound_student == student["user_id"].upper():
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Ask Student Onboarding Staff to reset the existing device lock before enrolling a replacement.",
+                    )
+                if str(existing_row["webauthn_credential_id"] or "") == key_id:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="This device key is already bound to another student account.",
+                    )
+                existing_pub_str = str(existing_row["public_key_cbor"] or "").strip()
+                if existing_pub_str:
+                    if existing_pub_str == spki_b64 or existing_pub_str == canonical_spki_b64url:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="This ECDSA public key is already bound to another student account.",
+                        )
+                    try:
+                        existing_der = _b64_decode_any(existing_pub_str)
+                        if existing_der == canonical_spki_der:
+                            raise HTTPException(
+                                status_code=409,
+                                detail="This ECDSA public key is already bound to another student account.",
+                            )
+                    except HTTPException:
+                        raise
+                    except Exception:
+                        pass
             embedding_enc = backend["_compute_enrollment_embedding"](body.reference_image_base64)
-            # Store key_id in webauthn_credential_id; SPKI base64 in public_key_cbor column.
+            # Store key_id in webauthn_credential_id; canonical URL-safe SPKI base64 in public_key_cbor column.
             credential_id = key_id
-            public_key_stored = spki_b64
+            public_key_stored = canonical_spki_b64url
             sign_count = 0
         else:
             # ── Legacy WebAuthn passkey path ──────────────────────────────────

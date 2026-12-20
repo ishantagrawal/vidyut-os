@@ -743,11 +743,35 @@ export function GateSecurityPortal({ user, apiUrl }) {
     setError('');
     setResult('');
     try {
+      const raw = code.trim();
+      let parsedPayload = null;
+      if (raw.startsWith('{')) {
+        try {
+          parsedPayload = JSON.parse(raw);
+        } catch {
+          parsedPayload = null;
+        }
+      }
+      if (parsedPayload?.pass_id) {
+        const data = await readResponse(
+          await apiFetch(`${apiUrl}/api/hostel/passes/${encodeURIComponent(parsedPayload.pass_id)}/scan`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ qr_payload: parsedPayload })
+          }),
+          'Gate scan was rejected.'
+        );
+        const scanTime = data.scan_stage === 'EXIT' ? data.exit_scanned_at : data.return_scanned_at;
+        setResult(`${data.student_id} ${data.scan_stage === 'EXIT' ? 'exit' : 'return'} recorded at ${new Date(scanTime).toLocaleTimeString()}.`);
+        setCode('');
+        await loadPasses();
+        return;
+      }
       const data = await readResponse(
         await apiFetch(`${apiUrl}/api/outpasses/scan`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code: code.trim(), direction })
+          body: JSON.stringify({ code: raw, direction })
         }),
         'Gate scan was rejected.'
       );

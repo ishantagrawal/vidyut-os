@@ -50,7 +50,7 @@ from webauthn.helpers.structs import (
     ResidentKeyRequirement,
     UserVerificationRequirement,
 )
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -2028,6 +2028,8 @@ def _run_init_db(conn):
             return_status TEXT NOT NULL DEFAULT 'Not Returned',
             return_beacon_id TEXT NOT NULL DEFAULT '',
             approved_by TEXT NOT NULL DEFAULT 'Chief Warden',
+            exit_scanned_at TEXT NOT NULL DEFAULT '',
+            return_scanned_at TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
             PRIMARY KEY (college_id, pass_id)
         )
@@ -2544,6 +2546,8 @@ def _run_init_db(conn):
         ("return_status", "TEXT NOT NULL DEFAULT 'Not Returned'"),
         ("return_beacon_id", "TEXT NOT NULL DEFAULT ''"),
         ("approved_by", "TEXT NOT NULL DEFAULT 'Chief Warden'"),
+        ("exit_scanned_at", "TEXT NOT NULL DEFAULT ''"),
+        ("return_scanned_at", "TEXT NOT NULL DEFAULT ''"),
     ):
         if column_name not in pass_columns:
             _exec_non_critical_ddl(conn, f"ALTER TABLE leave_passes ADD COLUMN {column_name} {column_definition}", f"leave_passes.{column_name}")
@@ -3274,6 +3278,17 @@ class OutpassReviewReq(BaseModel):
 class GateScanReq(BaseModel):
     code: str
     direction: str
+
+
+class HostelPassScanReq(BaseModel):
+    qr_payload: Optional[Any] = None
+    code: Optional[str] = None
+
+
+class HostelComplaintStatusReq(BaseModel):
+    status: str = Field(min_length=1, max_length=60)
+    staff_remark: Optional[str] = Field(default="", max_length=1000)
+    remark: Optional[str] = Field(default="", max_length=1000)
 
 class AttendanceExceptionReq(BaseModel):
     session_id: str
@@ -6338,6 +6353,56 @@ def pass_qr_code(pass_id: str, secret: str, now: Optional[datetime] = None) -> s
     return f"{payload}.{signature}"
 
 
+def build_signed_outpass_qr_payload(pass_row) -> Dict[str, str]:
+    pass_id = str(pass_row["pass_id"] or "")
+    roll_no = str(pass_row["student_id"] or "").strip().upper()
+    valid_until = str(pass_row["return_at"] or "")
+    secret = str(pass_row["qr_secret"] or "") or AUTH_SECRET
+    canonical = f"{pass_id}|{roll_no}|{valid_until}"
+    sig = hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+    return {
+        "pass_id": pass_id,
+        "roll_no": roll_no,
+        "valid_until": valid_until,
+        "sig": sig,
+    }
+
+
+def verify_signed_outpass_qr_payload(pass_row, payload_or_code: Any, now: Optional[datetime] = None) -> bool:
+    current = now or datetime.now(timezone.utc)
+    if isinstance(payload_or_code, str):
+        raw_text = payload_or_code.strip()
+        if raw_text.startswith("{"):
+            try:
+                payload_or_code = json.loads(raw_text)
+            except json.JSONDecodeError:
+                return False
+        else:
+            return verify_pass_qr_code(pass_row, raw_text, current)
+    if not isinstance(payload_or_code, dict):
+        return False
+    pass_id = str(payload_or_code.get("pass_id") or "").strip()
+    roll_no = str(payload_or_code.get("roll_no") or "").strip().upper()
+    valid_until = str(payload_or_code.get("valid_until") or "").strip()
+    sig = str(payload_or_code.get("sig") or "").strip().lower()
+    if (
+        not pass_id
+        or pass_id != str(pass_row["pass_id"] or "")
+        or roll_no != str(pass_row["student_id"] or "").strip().upper()
+        or valid_until != str(pass_row["return_at"] or "")
+        or not re.fullmatch(r"[0-9a-f]{64}", sig)
+    ):
+        return False
+    try:
+        expiry = parse_aware_datetime(valid_until, "valid_until")
+    except HTTPException:
+        return False
+    if current > expiry:
+        return False
+    expected = build_signed_outpass_qr_payload(pass_row)["sig"]
+    return hmac.compare_digest(sig, expected)
+
+
 def verify_pass_qr_code(pass_row, code: str, now: Optional[datetime] = None) -> bool:
     try:
         pass_id, slot, signature = code.split(".", 2)
@@ -6952,11 +7017,17 @@ def create_outpass(req: OutpassCreateReq, request: Request):
 
 
 @app.get("/api/outpasses")
-def list_outpasses(request: Request, status: Optional[str] = Query(default=None)):
+def list_outpasses(
+    request: Request,
+    status: Optional[str] = Query(default=None),
+    student_id: Optional[str] = Query(default=None),
+):
     account = request.state.user
     conn = get_conn()
     try:
         if account["role"] == "Student":
+            if student_id and student_id.strip().upper() != str(account["user_id"]).upper():
+                raise HTTPException(status_code=403, detail="Students can only view their own outpasses.")
             rows = db_exec(
                 conn,
                 "SELECT * FROM leave_passes WHERE college_id = ? AND UPPER(student_id) = ? ORDER BY created_at DESC LIMIT 100",
@@ -7128,7 +7199,151 @@ def get_outpass_qr(pass_id: str, request: Request):
         returned = parse_aware_datetime(row["return_at"], "return")
         if now < departure or now > returned:
             raise HTTPException(status_code=403, detail="The pass QR is available only during its approved validity window.")
-        return {"pass_id": row["pass_id"], "code": pass_qr_code(row["pass_id"], row["qr_secret"], now), "rotates_in_seconds": 30 - int(now.timestamp()) % 30}
+        qr_payload = build_signed_outpass_qr_payload(row)
+        return {
+            "pass_id": row["pass_id"],
+            "roll_no": qr_payload["roll_no"],
+            "valid_until": qr_payload["valid_until"],
+            "qr_payload": qr_payload,
+            "code": pass_qr_code(row["pass_id"], row["qr_secret"], now),
+            "rotates_in_seconds": 30 - int(now.timestamp()) % 30,
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/hostel/passes/{pass_id}/scan")
+def scan_hostel_pass(
+    pass_id: str,
+    request: Request,
+    req: Optional[HostelPassScanReq] = Body(default=None),
+):
+    actor = _require_roles(request, "Warden", "Gate Security", "Dean")
+    college_id = ACTIVE_COLLEGE_ID.get()
+    conn = get_conn()
+    try:
+        suffix = " FOR UPDATE" if USE_POSTGRES else ""
+        row = db_exec(
+            conn,
+            f"SELECT * FROM leave_passes WHERE college_id = ? AND pass_id = ?{suffix}",
+            (college_id, pass_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Outpass not found.")
+        if actor.get("role") == "Warden":
+            check_warden_hostel(actor, row["hostel_block"])
+        if str(row["status"] or "") in {"Closed", "Completed"} or (
+            str(row["exit_scanned_at"] or "") and str(row["return_scanned_at"] or "")
+        ):
+            raise HTTPException(status_code=409, detail="This outpass is already closed after exit and return scans.")
+        if str(row["status"] or "") != "Approved":
+            raise HTTPException(status_code=409, detail="Only approved outpasses can be scanned at the gate.")
+
+        now = datetime.now(timezone.utc)
+        departure = parse_aware_datetime(row["departure_at"], "departure")
+        returned = parse_aware_datetime(row["return_at"], "return")
+        if now > returned:
+            raise HTTPException(status_code=403, detail="This outpass has expired.")
+        if now < departure:
+            raise HTTPException(status_code=403, detail="This scan is before the approved departure time.")
+
+        if req is not None and (req.qr_payload is not None or (req.code or "").strip()):
+            presented = req.qr_payload if req.qr_payload is not None else req.code
+            if not verify_signed_outpass_qr_payload(row, presented, now):
+                raise HTTPException(status_code=403, detail="Outpass QR signature is invalid, tampered, or expired.")
+
+        now_iso = now.isoformat(timespec="seconds")
+        existing_exit = str(row["exit_scanned_at"] or "").strip()
+        existing_return = str(row["return_scanned_at"] or "").strip()
+        if not existing_exit:
+            updated = db_exec(
+                conn,
+                """
+                UPDATE leave_passes
+                SET exit_scanned_at = ?
+                WHERE college_id = ? AND pass_id = ? AND status = 'Approved'
+                  AND COALESCE(exit_scanned_at, '') = ''
+                """,
+                (now_iso, college_id, pass_id),
+            )
+            if updated.rowcount == 0:
+                raise HTTPException(status_code=409, detail="This pass has already been scanned out.")
+            db_exec(
+                conn,
+                """
+                INSERT INTO pass_scans (college_id, scan_id, pass_id, student_id, direction, scanned_by, scanned_at)
+                VALUES (?, ?, ?, ?, 'OUT', ?, ?)
+                ON CONFLICT (college_id, pass_id, direction) DO NOTHING
+                """,
+                (
+                    college_id,
+                    f"GS-{uuid.uuid4().hex[:16].upper()}",
+                    pass_id,
+                    row["student_id"],
+                    actor["user_id"],
+                    now_iso,
+                ),
+            )
+            conn.commit()
+            return {
+                "success": True,
+                "scan_stage": "EXIT",
+                "direction": "OUT",
+                "pass_id": pass_id,
+                "student_id": row["student_id"],
+                "exit_scanned_at": now_iso,
+                "return_scanned_at": "",
+                "status": "Approved",
+            }
+
+        if not existing_return:
+            updated = db_exec(
+                conn,
+                """
+                UPDATE leave_passes
+                SET return_scanned_at = ?, actual_return_at = ?, return_status = 'Returned', status = 'Closed'
+                WHERE college_id = ? AND pass_id = ? AND status = 'Approved'
+                  AND COALESCE(exit_scanned_at, '') != '' AND COALESCE(return_scanned_at, '') = ''
+                """,
+                (now_iso, now_iso, college_id, pass_id),
+            )
+            if updated.rowcount == 0:
+                raise HTTPException(status_code=409, detail="This outpass is already closed.")
+            db_exec(
+                conn,
+                """
+                INSERT INTO pass_scans (college_id, scan_id, pass_id, student_id, direction, scanned_by, scanned_at)
+                VALUES (?, ?, ?, ?, 'RETURN', ?, ?)
+                ON CONFLICT (college_id, pass_id, direction) DO NOTHING
+                """,
+                (
+                    college_id,
+                    f"GS-{uuid.uuid4().hex[:16].upper()}",
+                    pass_id,
+                    row["student_id"],
+                    actor["user_id"],
+                    now_iso,
+                ),
+            )
+            conn.commit()
+            return {
+                "success": True,
+                "scan_stage": "RETURN",
+                "direction": "RETURN",
+                "pass_id": pass_id,
+                "student_id": row["student_id"],
+                "exit_scanned_at": existing_exit,
+                "return_scanned_at": now_iso,
+                "status": "Closed",
+            }
+
+        raise HTTPException(status_code=409, detail="This outpass is already closed after exit and return scans.")
+    except DB_INTEGRITY_ERRORS as error:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail="This gate scan was already recorded.") from error
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -9592,10 +9807,25 @@ def upload_students_bulk(students: List[StudentManualAddReq], request: Request):
 
 
 @app.get("/api/complaints")
-def get_complaints(request: Request, wing: str = "", category: str = ""):
-    account = request.state.user
+def get_complaints(
+    request: Request,
+    wing: str = "",
+    category: str = "",
+    hostel_block: str = "",
+    status: str = "",
+    student_id: str = "",
+):
+    account = _require_roles(request, "Student", "Staff", "Warden", "Dean", "Founder")
     role = account["role"]
     college_id = ACTIVE_COLLEGE_ID.get()
+    if role == "Student" and student_id and student_id.strip().upper() != str(account["user_id"]).upper():
+        raise HTTPException(status_code=403, detail="Students can only view their own complaints.")
+    if role == "Warden":
+        warden_hostel = str(account.get("hostel_block") or "").strip()
+        if not warden_hostel or warden_hostel.casefold() == "all":
+            raise HTTPException(status_code=403, detail="Your Warden account is not assigned to a hostel.")
+        if hostel_block and hostel_block.strip().casefold() not in {"", "all", warden_hostel.casefold()}:
+            raise HTTPException(status_code=403, detail="Wardens can only view complaints in their assigned hostel.")
     conn = get_conn()
     try:
         base_query = """
@@ -9655,17 +9885,26 @@ def get_complaints(request: Request, wing: str = "", category: str = ""):
         item["phone"] = item.pop("student_phone", item.get("phone") or "")
         item["student_phone"] = item["phone"]
 
-    if wing:
-        matched = [c for c in matched if c.get("wing") == wing]
-    if category:
+    if hostel_block and hostel_block.strip().casefold() != "all":
+        hb_key = hostel_block.strip().casefold()
+        matched = [c for c in matched if str(c.get("hostel_block") or "").strip().casefold() == hb_key]
+    if wing and wing.strip().casefold() != "all":
+        wing_key = wing.strip().casefold()
+        matched = [c for c in matched if str(c.get("wing") or "").strip().casefold() == wing_key]
+    if category and category.strip().casefold() != "all":
         cat_key = category.strip().casefold()
         matched = [c for c in matched if (c.get("category") or "").casefold() == cat_key or (c.get("routed_to") or "").casefold() == cat_key]
+    if status and status.strip().casefold() != "all":
+        st_key = status.strip().casefold()
+        matched = [c for c in matched if str(c.get("status") or "").strip().casefold() == st_key]
     return matched
 
 
 @app.post("/api/complaints")
 def create_complaint(req: ComplaintCreateReq, request: Request):
     account = _require_roles(request, "Student")
+    if req.student_id and req.student_id.strip().upper() != str(account["user_id"]).upper():
+        raise HTTPException(status_code=403, detail="Students can only create complaints for their own account.")
     college_id = ACTIVE_COLLEGE_ID.get()
     conn = get_conn()
     try:
@@ -9693,7 +9932,7 @@ def create_complaint(req: ComplaintCreateReq, request: Request):
             (
                 college_id, ticket_id, student["user_id"], student["full_name"], student["hostel_block"],
                 student["room"], student["year"], student["department"], cat_id, req.summary,
-                req.description, "Pending", routed_title, "", created_at, "", student["wing"] or "",
+                req.description, "SUBMITTED", routed_title, "", created_at, "", student["wing"] or "",
             ),
         )
         conn.commit()
@@ -9704,25 +9943,55 @@ def create_complaint(req: ComplaintCreateReq, request: Request):
             data={"type": "complaint_assigned", "ticket_id": ticket_id, "category": cat_id},
             college_id=college_id,
         )
-        return {"success": True, "ticket": {"ticket_id": ticket_id, "summary": req.summary, "status": "Pending"}}
+        return {
+            "success": True,
+            "ticket": {
+                "ticket_id": ticket_id,
+                "summary": req.summary,
+                "status": "SUBMITTED",
+                "wing": student["wing"] or "",
+                "hostel_block": student["hostel_block"],
+            },
+        }
     finally:
         conn.close()
 
 
 _ALLOWED_COMPLAINT_STATUSES = frozenset(
-    {"Pending", "In Progress", "Awaiting Confirmation", "Completed", "Reopened", "Rejected"}
+    {
+        "SUBMITTED",
+        "IN_PROGRESS",
+        "RESOLVED",
+        "Pending",
+        "In Progress",
+        "Awaiting Confirmation",
+        "Completed",
+        "Reopened",
+        "Rejected",
+    }
 )
 
+_COMPLAINT_TRANSITIONS = {
+    "SUBMITTED": {"IN_PROGRESS", "RESOLVED", "In Progress", "Awaiting Confirmation", "Completed", "Rejected"},
+    "PENDING": {"IN_PROGRESS", "RESOLVED", "In Progress", "Awaiting Confirmation", "Completed", "Rejected"},
+    "REOPENED": {"IN_PROGRESS", "RESOLVED", "In Progress", "Awaiting Confirmation", "Completed", "Rejected"},
+    "IN_PROGRESS": {"RESOLVED", "Awaiting Confirmation", "Completed", "Rejected"},
+    "IN PROGRESS": {"RESOLVED", "Awaiting Confirmation", "Completed", "Rejected"},
+    "AWAITING CONFIRMATION": {"RESOLVED", "Completed", "Rejected"},
+}
 
-@app.post("/api/complaints/update")
-@app.post("/api/complaints/staff-resolve")
-def staff_resolve(req: StaffResolveReq, request: Request):
+
+def _apply_complaint_status_update(
+    *,
+    ticket_id: str,
+    status: str,
+    remark: str,
+    request: Request,
+):
     account = _require_roles(request, "Warden", "Dean", "Founder", "Staff")
-    ticket_id = req.ticket_id.strip()
-    status = (req.status or "Awaiting Confirmation").strip()
-    if status not in _ALLOWED_COMPLAINT_STATUSES:
+    normalized_target = (status or "RESOLVED").strip()
+    if normalized_target not in _ALLOWED_COMPLAINT_STATUSES:
         raise HTTPException(status_code=400, detail="Unsupported complaint status.")
-    remark = (req.staff_remark or req.remark or "").strip()
     resolved_at = datetime.now().strftime("%Y-%m-%d, %I:%M %p")
     college_id = ACTIVE_COLLEGE_ID.get()
 
@@ -9754,10 +10023,18 @@ def staff_resolve(req: StaffResolveReq, request: Request):
             if cat_val not in allowed_titles and routed_val not in allowed_titles:
                 raise HTTPException(status_code=403, detail="You can only update complaints routed to your department.")
 
+        current_key = str(existing["status"] or "SUBMITTED").strip().upper()
+        allowed_next = _COMPLAINT_TRANSITIONS.get(current_key, set())
+        if normalized_target not in allowed_next:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot transition complaint from {existing['status']} to {normalized_target}.",
+            )
+
         db_exec(
             conn,
             "UPDATE complaints SET status = ?, staff_remark = ?, resolved_at = ? WHERE college_id = ? AND ticket_id = ?",
-            (status, remark, resolved_at, college_id, ticket_id),
+            (normalized_target, remark, resolved_at, college_id, ticket_id),
         )
         conn.commit()
         row = db_exec(
@@ -9768,9 +10045,9 @@ def staff_resolve(req: StaffResolveReq, request: Request):
         if existing["student_id"]:
             send_push_notification(
                 str(existing["student_id"]),
-                f"Complaint {status}",
-                f"Ticket {ticket_id} is now {status}.",
-                data={"type": "complaint_update", "ticket_id": ticket_id, "status": status},
+                f"Complaint {normalized_target}",
+                f"Ticket {ticket_id} is now {normalized_target}.",
+                data={"type": "complaint_update", "ticket_id": ticket_id, "status": normalized_target},
                 college_id=college_id,
             )
         return {"success": True, "ticket": dict(row) if row else {}}
@@ -9778,19 +10055,57 @@ def staff_resolve(req: StaffResolveReq, request: Request):
         conn.close()
 
 
+@app.post("/api/complaints/update")
+@app.post("/api/complaints/staff-resolve")
+def staff_resolve(req: StaffResolveReq, request: Request):
+    return _apply_complaint_status_update(
+        ticket_id=req.ticket_id.strip(),
+        status=(req.status or "Awaiting Confirmation").strip(),
+        remark=(req.staff_remark or req.remark or "").strip(),
+        request=request,
+    )
+
+
+@app.post("/api/hostel/complaints/{ticket_id}/status")
+def update_hostel_complaint_status(ticket_id: str, req: HostelComplaintStatusReq, request: Request):
+    return _apply_complaint_status_update(
+        ticket_id=ticket_id.strip(),
+        status=req.status.strip(),
+        remark=(req.staff_remark or req.remark or "").strip(),
+        request=request,
+    )
+
+
 @app.post("/api/complaints/student-verify")
 def student_verify(req: StudentVerifyReq, request: Request):
-    new_status = "Completed" if req.satisfied else "Reopened"
+    student = _require_roles(request, "Student")
+    college_id = ACTIVE_COLLEGE_ID.get()
+    new_status = "RESOLVED" if req.satisfied else "Reopened"
     conn = get_conn()
-    db_exec(
-        conn,
-        "UPDATE complaints SET status = ? WHERE college_id = ? AND ticket_id = ? AND UPPER(student_id) = ?",
-        (new_status, ACTIVE_COLLEGE_ID.get(), req.ticket_id, request.state.user["user_id"].upper()),
-    )
-    conn.commit()
-    row = db_exec(conn, "SELECT * FROM complaints WHERE college_id = ? AND ticket_id = ? AND UPPER(student_id) = ?", (ACTIVE_COLLEGE_ID.get(), req.ticket_id, request.state.user["user_id"].upper())).fetchone()
-    conn.close()
-    return {"success": True, "ticket": dict(row) if row else {}}
+    try:
+        existing = db_exec(
+            conn,
+            "SELECT * FROM complaints WHERE college_id = ? AND ticket_id = ?",
+            (college_id, req.ticket_id),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Complaint not found.")
+        if str(existing["student_id"] or "").upper() != str(student["user_id"]).upper():
+            raise HTTPException(status_code=403, detail="You can only verify your own complaints.")
+        db_exec(
+            conn,
+            "UPDATE complaints SET status = ? WHERE college_id = ? AND ticket_id = ? AND UPPER(student_id) = ?",
+            (new_status, college_id, req.ticket_id, str(student["user_id"]).upper()),
+        )
+        conn.commit()
+        row = db_exec(
+            conn,
+            "SELECT * FROM complaints WHERE college_id = ? AND ticket_id = ? AND UPPER(student_id) = ?",
+            (college_id, req.ticket_id, str(student["user_id"]).upper()),
+        ).fetchone()
+        return {"success": True, "ticket": dict(row) if row else {}}
+    finally:
+        conn.close()
 
 
 @app.get("/api/complaints/export-pdf", response_class=HTMLResponse)

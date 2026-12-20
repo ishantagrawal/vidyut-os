@@ -24,7 +24,6 @@ import {
   Trash2,
   Users,
   UserRound,
-  XCircle,
 } from 'lucide-react';
 import { apiFetch, switchToNextApiRoute } from '../api';
 import { getCached, setCached } from '../cache';
@@ -233,7 +232,6 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const [description, setDescription] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [deletingTicketId, setDeletingTicketId] = useState(null);
-  const [ticketActionId, setTicketActionId] = useState(null);
   const [rsvpPending, setRsvpPending] = useState(false);
   const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
   const [syncError, setSyncError] = useState('');
@@ -704,7 +702,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
       ticket_id: draftId,
       summary: savedSummary,
       description: savedDesc,
-      status: 'Pending',
+      status: 'SUBMITTED',
       routed_to: category,
       created_at: 'Sending…',
       wing: safeUser.wing || '',
@@ -774,37 +772,6 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
       setMsg(error.message || 'Could not delete this complaint. Please try again.');
     } finally {
       setDeletingTicketId(null);
-    }
-  };
-
-  const handleVerify = async (ticketId, satisfied) => {
-    const nextStatus = satisfied ? 'Completed' : 'Reopened';
-    const existing = complaintsRef.current.find((ticket) => ticket.ticket_id === ticketId);
-    if (!existing || ticketActionId) return;
-    updateComplaints((current) => current.map((ticket) =>
-      ticket.ticket_id === ticketId ? { ...ticket, status: nextStatus } : ticket
-    ), true);
-    setSelectedTicket((current) => current?.ticket_id === ticketId ? { ...current, status: nextStatus } : current);
-    setTicketActionId(ticketId);
-
-    try {
-      const res = await apiFetch(`${apiUrl}/api/complaints/student-verify`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ticket_id: ticketId, satisfied })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.success) throw new Error(data.detail || 'Could not update this complaint.');
-      setMsg(satisfied ? 'Marked resolved and closed.' : 'Reopened for maintenance.');
-      setPage('my_complaints');
-    } catch (error) {
-      updateComplaints((current) => current.map((ticket) =>
-        ticket.ticket_id === ticketId ? existing : ticket
-      ), true);
-      setSelectedTicket((current) => current?.ticket_id === ticketId ? existing : current);
-      setMsg(error.message || 'Could not update this complaint. Please try again.');
-    } finally {
-      setTicketActionId(null);
     }
   };
 
@@ -1586,7 +1553,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                                 <div className="flex w-full items-center justify-between text-[11px] text-[var(--text-secondary)]">
                                   <span>Logged {ticket.created_at}</span>
                                   <div className="flex items-center gap-2">
-                                    {ticket.status === 'Pending' && !ticket.syncing && (
+                                    {['SUBMITTED', 'Pending'].includes(ticket.status) && !ticket.syncing && (
                                       <button
                                         type="button"
                                         onClick={(event) => handleDeleteComplaint(ticket.ticket_id, event)}
@@ -1619,22 +1586,10 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                 <div className="ptm-card">
                   <p>{selectedTicket.description}</p>
                   <div className="ptm-list">
-                    <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title">1. Complaint Registered</div><div className="ptm-list-sub">{selectedTicket.created_at} • Routed to {selectedTicket.routed_to}</div></div></div>
-                    <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title">2. Staff Action Remark</div><div className="ptm-list-sub">{selectedTicket.staff_remark || 'Assigned to maintenance wing'}</div></div></div>
-                    <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title">3. Current Status</div><div className="ptm-list-sub">{selectedTicket.status}</div></div></div>
+                    <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title">1. SUBMITTED</div><div className="ptm-list-sub">{selectedTicket.created_at} • Routed to {selectedTicket.routed_to}</div></div></div>
+                    <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title">2. IN_PROGRESS</div><div className="ptm-list-sub">{selectedTicket.staff_remark || 'Assigned to hostel maintenance wing'}</div></div></div>
+                    <div className="ptm-list-row"><div className="ptm-list-main"><div className="ptm-list-title">3. RESOLVED</div><div className="ptm-list-sub">Current status: {selectedTicket.status}{selectedTicket.resolved_at ? ` • ${selectedTicket.resolved_at}` : ''}</div></div></div>
                   </div>
-                  {selectedTicket.status !== 'Completed' && (
-                    <div className="ptm-grid-2" style={{ marginTop: '16px' }}>
-                      <button className="ptm-btn-primary" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }} onClick={() => handleVerify(selectedTicket.ticket_id, true)} disabled={ticketActionId === selectedTicket.ticket_id}>
-                        <CheckCircle2 size={16} />
-                        {ticketActionId === selectedTicket.ticket_id ? 'Updating…' : 'Yes, Issue is Resolved'}
-                      </button>
-                      <button className="ptm-btn-danger" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }} onClick={() => handleVerify(selectedTicket.ticket_id, false)} disabled={ticketActionId === selectedTicket.ticket_id}>
-                        <XCircle size={16} />
-                        Not Resolved (Reopen)
-                      </button>
-                    </div>
-                  )}
                 </div>
               </div>
             )}
@@ -2476,42 +2431,23 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
               <div className="flex flex-col gap-3 pl-3 border-l-2 border-emerald-500/40 ml-1">
                 <div className="relative pl-3">
                   <span className="absolute -left-[19px] top-1 w-2.5 h-2.5 rounded-full bg-emerald-500" />
-                  <p className="text-xs font-semibold text-[var(--text-primary)]">Ticket Logged by {safeUser.full_name || safeUser.user_id}</p>
+                  <p className="text-xs font-semibold text-[var(--text-primary)]">1. SUBMITTED by {safeUser.full_name || safeUser.user_id}</p>
                   <p className="text-[10px] font-mono text-[var(--text-secondary)] mt-0.5 tabular-nums">{ticketDrawerItem.created_at}</p>
                 </div>
                 <div className="relative pl-3">
-                  <span className={`absolute -left-[19px] top-1 w-2.5 h-2.5 rounded-full ${ticketDrawerItem.status !== 'Pending' ? 'bg-emerald-500' : 'bg-slate-400 dark:bg-slate-600'}`} />
-                  <p className="text-xs font-semibold text-[var(--text-primary)]">Routed to {ticketDrawerItem.routed_to || 'Hostel Maintenance'}</p>
-                  <p className="text-[10px] font-mono text-[var(--text-secondary)] mt-0.5">Status: {ticketDrawerItem.status}</p>
+                  <span className={`absolute -left-[19px] top-1 w-2.5 h-2.5 rounded-full ${!['SUBMITTED', 'Pending'].includes(ticketDrawerItem.status) ? 'bg-emerald-500' : 'bg-slate-400 dark:bg-slate-600'}`} />
+                  <p className="text-xs font-semibold text-[var(--text-primary)]">2. IN_PROGRESS · {ticketDrawerItem.routed_to || 'Hostel Maintenance'}</p>
+                  <p className="text-[10px] font-mono text-[var(--text-secondary)] mt-0.5">
+                    {ticketDrawerItem.staff_remark || `Status: ${ticketDrawerItem.status}`}
+                  </p>
                 </div>
-                {ticketDrawerItem.status === 'Completed' && (
+                {['RESOLVED', 'Completed'].includes(ticketDrawerItem.status) && (
                   <div className="relative pl-3">
                     <span className="absolute -left-[19px] top-1 w-2.5 h-2.5 rounded-full bg-emerald-500" />
-                    <p className="text-xs font-semibold text-[var(--text-primary)]">Verified &amp; Resolved</p>
+                    <p className="text-xs font-semibold text-[var(--text-primary)]">3. RESOLVED</p>
                   </div>
                 )}
               </div>
-
-              {ticketDrawerItem.status === 'Awaiting Confirmation' && (
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    disabled={Boolean(ticketActionId)}
-                    onClick={() => { void handleVerify(ticketDrawerItem.ticket_id, true); setTicketDrawerItem(null); }}
-                    className="min-h-[40px] rounded-xl bg-emerald-500 text-slate-950 font-semibold text-xs"
-                  >
-                    Verified Fixed
-                  </button>
-                  <button
-                    type="button"
-                    disabled={Boolean(ticketActionId)}
-                    onClick={() => { void handleVerify(ticketDrawerItem.ticket_id, false); setTicketDrawerItem(null); }}
-                    className="min-h-[40px] rounded-xl bg-rose-500/15 text-rose-600 dark:text-rose-400 font-semibold text-xs"
-                  >
-                    Reopen Issue
-                  </button>
-                </div>
-              )}
 
               <button
                 type="button"

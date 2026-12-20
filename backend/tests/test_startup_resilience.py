@@ -515,6 +515,7 @@ class StartupResilienceTests(unittest.TestCase):
                 "wing", "room", "phone", "leave_type", "reason", "from_date",
                 "to_date", "days_count", "qr_token", "expected_return_time",
                 "actual_return_at", "return_status", "return_beacon_id", "approved_by",
+                "exit_scanned_at", "return_scanned_at",
             )
         })
         existing_columns["attendance_sessions"].update({
@@ -564,6 +565,7 @@ class StartupResilienceTests(unittest.TestCase):
             "idx_attendance_v2_enrollment_campaigns_status",
             "idx_attendance_v2_enrollment_campaign_students",
             "idx_attendance_v2_single_open_enrollment_campaign",
+            "idx_attendance_v2_student_devices_pubkey",
         }
 
         class SnapshotCursor:
