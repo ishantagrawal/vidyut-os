@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { BrowserRouter } from 'react-router-dom'
 import './index.css'
 import './design-tokens.css'
+import './ui-spec.css'
 import App from './App.jsx'
 
 if (

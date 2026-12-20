@@ -1,40 +1,93 @@
 :root {
+  /* Core Surfaces & Text */
   --bg-canvas: #F8FAFC;
   --bg-surface: #FFFFFF;
   --bg-elevated: #F1F5F9;
   --border-subtle: #E2E8F0;
   --text-primary: #0F172A;
   --text-secondary: #475569;
+
+  /* Brand & Action Accents */
   --accent-primary: #0F172A;
   --accent-primary-ink: #FFFFFF;
   --accent-soft: rgba(15, 23, 42, 0.08);
+  --brand-accent: #0284C7;
+  --brand-accent-hover: #0369A1;
+  --brand-accent-ink: #FFFFFF;
+  --brand-accent-soft: rgba(2, 132, 199, 0.12);
+
+  /* Semantic Status Colors */
   --status-success: #059669;
   --status-warning: #D97706;
   --status-danger: #E11D48;
+  --status-info: #0284C7;
 
+  --status-ok-bg: rgba(16, 185, 129, 0.12);
+  --status-ok-border: rgba(5, 150, 105, 0.28);
+  --status-ok-text: #047857;
+
+  --status-warn-bg: rgba(245, 158, 11, 0.12);
+  --status-warn-border: rgba(217, 119, 6, 0.28);
+  --status-warn-text: #B45309;
+
+  --status-danger-bg: rgba(225, 29, 72, 0.10);
+  --status-danger-border: rgba(225, 29, 72, 0.28);
+  --status-danger-text: #B91C1C;
+
+  --status-info-bg: rgba(2, 132, 199, 0.12);
+  --status-info-border: rgba(2, 132, 199, 0.28);
+  --status-info-text: #0369A1;
+
+  /* Canonical Vidyut Tokens (Single Source of Truth) */
   --vidyut-ink: var(--text-primary);
   --vidyut-ink-2: #334155;
   --vidyut-muted: var(--text-secondary);
   --vidyut-on-dark-muted: #94A3B8;
   --vidyut-surface: var(--bg-surface);
   --vidyut-canvas: var(--bg-canvas);
+  --vidyut-bg: var(--bg-canvas);
   --vidyut-subtle: var(--bg-elevated);
+  --vidyut-elevated: var(--bg-elevated);
   --vidyut-border: var(--border-subtle);
   --vidyut-border-input: #CBD5E1;
   --vidyut-primary: var(--accent-primary);
   --vidyut-primary-hover: #1E293B;
   --vidyut-primary-tint: var(--accent-soft);
+  --vidyut-accent: var(--brand-accent);
+  --vidyut-accent-hover: var(--brand-accent-hover);
+  --vidyut-accent-ink: var(--brand-accent-ink);
+  --vidyut-accent-tint: var(--brand-accent-soft);
+  --vidyut-accent-text: #0284C7;
   --vidyut-success: var(--status-success);
-  --vidyut-success-bg: rgba(16, 185, 129, 0.12);
+  --vidyut-success-bg: var(--status-ok-bg);
   --vidyut-success-on-dark: #34D399;
   --vidyut-warning: var(--status-warning);
-  --vidyut-warning-bg: rgba(245, 158, 11, 0.12);
+  --vidyut-warning-bg: var(--status-warn-bg);
+  --vidyut-danger: var(--status-danger);
+  --vidyut-danger-bg: var(--status-danger-bg);
   --vidyut-alert-dot: #10B981;
-  --vidyut-radius-input: 12px;
-  --vidyut-radius-button: 12px;
-  --vidyut-radius-card: 16px;
-  --vidyut-radius-hero: 20px;
+  --vidyut-dock-bg: rgba(255, 255, 255, 0.94);
+
+  /* Control Heights */
+  --ctl-sm: 36px;
+  --ctl-md: 44px;
+  --ctl-lg: 48px;
+
+  /* Radii */
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
+  --radius-pill: 9999px;
+
+  /* Legacy Radius Aliases */
+  --vidyut-radius-input: var(--radius-md);
+  --vidyut-radius-button: var(--radius-md);
+  --vidyut-radius-card: var(--radius-lg);
+  --vidyut-radius-hero: var(--radius-xl);
   --vidyut-radius-sheet: 28px;
+
+  /* Spacing */
   --vidyut-space-1: 4px;
   --vidyut-space-2: 8px;
   --vidyut-space-3: 12px;
@@ -42,6 +95,15 @@
   --vidyut-space-5: 20px;
   --vidyut-space-6: 24px;
   --vidyut-space-8: 32px;
+
+  /* Z-Index Scale */
+  --z-header: 100;
+  --z-dock: 140;
+  --z-nav: 180;
+  --z-drawer: 260;
+  --z-modal: 320;
+  --z-biometric: 500;
+
   font-family: 'Inter', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   color: var(--text-primary);
   background: var(--bg-canvas);
@@ -55,28 +117,61 @@
   --border-subtle: #1E293B;
   --text-primary: #F8FAFC;
   --text-secondary: #94A3B8;
+
   --accent-primary: #10B981;
   --accent-primary-ink: #020617;
   --accent-soft: rgba(16, 185, 129, 0.14);
+  --brand-accent: #0284C7;
+  --brand-accent-hover: #0EA5E9;
+  --brand-accent-ink: #FFFFFF;
+  --brand-accent-soft: rgba(56, 189, 248, 0.16);
+
   --status-success: #34D399;
   --status-warning: #FBBF24;
   --status-danger: #FB7185;
+  --status-info: #38BDF8;
+
+  --status-ok-bg: rgba(16, 185, 129, 0.16);
+  --status-ok-border: rgba(52, 211, 153, 0.30);
+  --status-ok-text: #34D399;
+
+  --status-warn-bg: rgba(245, 158, 11, 0.16);
+  --status-warn-border: rgba(251, 191, 36, 0.30);
+  --status-warn-text: #FBBF24;
+
+  --status-danger-bg: rgba(244, 63, 94, 0.16);
+  --status-danger-border: rgba(251, 113, 133, 0.32);
+  --status-danger-text: #FB7185;
+
+  --status-info-bg: rgba(56, 189, 248, 0.16);
+  --status-info-border: rgba(56, 189, 248, 0.32);
+  --status-info-text: #38BDF8;
 
   --vidyut-ink: var(--text-primary);
   --vidyut-ink-2: #CBD5E1;
   --vidyut-muted: var(--text-secondary);
   --vidyut-surface: var(--bg-surface);
   --vidyut-canvas: var(--bg-canvas);
+  --vidyut-bg: var(--bg-canvas);
   --vidyut-subtle: var(--bg-elevated);
+  --vidyut-elevated: var(--bg-elevated);
   --vidyut-border: var(--border-subtle);
   --vidyut-border-input: #334155;
   --vidyut-primary: var(--accent-primary);
   --vidyut-primary-hover: #34D399;
   --vidyut-primary-tint: var(--accent-soft);
+  --vidyut-accent: var(--brand-accent);
+  --vidyut-accent-hover: var(--brand-accent-hover);
+  --vidyut-accent-ink: var(--brand-accent-ink);
+  --vidyut-accent-tint: var(--brand-accent-soft);
+  --vidyut-accent-text: #38BDF8;
   --vidyut-success: var(--status-success);
-  --vidyut-success-bg: rgba(16, 185, 129, 0.16);
+  --vidyut-success-bg: var(--status-ok-bg);
   --vidyut-warning: var(--status-warning);
-  --vidyut-warning-bg: rgba(245, 158, 11, 0.16);
+  --vidyut-warning-bg: var(--status-warn-bg);
+  --vidyut-danger: var(--status-danger);
+  --vidyut-danger-bg: var(--status-danger-bg);
+  --vidyut-dock-bg: rgba(17, 24, 39, 0.94);
 }
 
 body {

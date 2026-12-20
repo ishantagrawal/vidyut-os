@@ -28,10 +28,11 @@ h4,
 .ptm-section-title,
 .av-heading h1,
 .av-panel h2 {
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Roboto', sans-serif;
+  font-family: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Roboto', sans-serif;
 }
 
 .tabular-nums,
+.v-tabular,
 .av-tabular {
   font-variant-numeric: tabular-nums;
 }
@@ -42,8 +43,15 @@ body,
   min-width: 320px;
   min-height: 100%;
   margin: 0;
-  background: var(--bg-canvas, #f8fafc);
-  color: var(--text-primary, #0b1320);
+  background: var(--bg-canvas, #F8FAFC);
+  color: var(--text-primary, #0F172A);
+}
+
+html,
+body {
+  width: 100%;
+  overflow-x: hidden;
+  overscroll-behavior-x: none;
 }
 
 body {
@@ -52,18 +60,25 @@ body {
   padding-bottom: env(safe-area-inset-bottom);
 }
 
-[data-theme="dark"] .ptm-root,
-.dark .ptm-root {
-  --vidyut-ink: var(--text-primary);
-  --vidyut-muted: var(--text-secondary);
-  --vidyut-canvas: var(--bg-canvas);
-  --vidyut-surface: var(--bg-surface);
-  --vidyut-border: var(--border-subtle);
-  --vidyut-primary: var(--accent-primary);
-  background: var(--bg-canvas) !important;
-  color: var(--text-primary) !important;
+button,
+input,
+select,
+textarea {
+  font: inherit;
 }
 
+button {
+  touch-action: manipulation;
+}
+
+.ptm-root svg.lucide,
+.av-root svg.lucide,
+.ptm-root svg.v-icon,
+.av-root svg.v-icon {
+  stroke-width: 1.75;
+}
+
+/* ── Student home container & sticky appbar ── */
 .ptm-root .ptm-student-home-container {
   max-width: 430px;
   min-height: 100dvh;
@@ -75,191 +90,10 @@ body {
   scroll-padding-bottom: calc(8.5rem + env(safe-area-inset-bottom));
 }
 
-[data-theme="dark"] .ptm-card,
-[data-theme="dark"] .ptm-mini-card,
-[data-theme="dark"] .ptm-modal-card,
-[data-theme="dark"] .ptm-header,
-[data-theme="dark"] .ptm-login-box,
-[data-theme="dark"] .ptm-skeleton-card,
-[data-theme="dark"] .ptm-bottom-nav,
-[data-theme="dark"] .ptm-campus-bar,
-[data-theme="dark"] .ptm-search-pill,
-.dark .ptm-card,
-.dark .ptm-mini-card,
-.dark .ptm-modal-card,
-.dark .ptm-header,
-.dark .ptm-login-box,
-.dark .ptm-skeleton-card,
-.dark .ptm-bottom-nav,
-.dark .ptm-campus-bar,
-.dark .ptm-search-pill {
-  background: var(--bg-surface) !important;
-  border-color: var(--border-subtle) !important;
-  color: var(--text-primary) !important;
-}
-
-[data-theme="dark"] .ptm-input,
-[data-theme="dark"] .ptm-cal-cell,
-[data-theme="dark"] .ptm-list-row,
-[data-theme="dark"] .ptm-mini-btn,
-[data-theme="dark"] .ptm-back-btn,
-[data-theme="dark"] .ptm-profile-request-change,
-.dark .ptm-input,
-.dark .ptm-cal-cell,
-.dark .ptm-list-row,
-.dark .ptm-mini-btn,
-.dark .ptm-back-btn,
-.dark .ptm-profile-request-change {
-  background: var(--bg-elevated) !important;
-  border-color: var(--border-subtle) !important;
-  color: var(--text-primary) !important;
-}
-
-[data-theme="dark"] .av-root,
-.dark .av-root {
-  --av-ink: var(--text-primary);
-  --av-muted: var(--text-secondary);
-  --av-line: var(--border-subtle);
-  --av-blue: var(--accent-primary);
-  --av-green: var(--status-success);
-  --av-red: var(--status-danger);
-  background: var(--bg-canvas);
-  color: var(--text-primary);
-}
-
-[data-theme="dark"] .av-panel,
-[data-theme="dark"] .av-course-card,
-[data-theme="dark"] .av-tabs,
-[data-theme="dark"] .av-bottom-tabs,
-[data-theme="dark"] .av-home-button,
-[data-theme="dark"] .av-brand-mark,
-[data-theme="dark"] .av-secondary,
-[data-theme="dark"] .av-form-grid input,
-[data-theme="dark"] .av-form-grid select,
-[data-theme="dark"] .av-form-grid textarea,
-[data-theme="dark"] .av-inline-form input,
-[data-theme="dark"] .av-roster-forms input,
-[data-theme="dark"] .av-roster-forms select,
-[data-theme="dark"] .av-division-select,
-[data-theme="dark"] .av-start-meta-row select,
-[data-theme="dark"] .av-live-absent-card,
-.dark .av-panel,
-.dark .av-course-card,
-.dark .av-tabs,
-.dark .av-bottom-tabs,
-.dark .av-home-button,
-.dark .av-brand-mark,
-.dark .av-secondary,
-.dark .av-form-grid input,
-.dark .av-form-grid select,
-.dark .av-form-grid textarea,
-.dark .av-inline-form input,
-.dark .av-roster-forms input,
-.dark .av-roster-forms select,
-.dark .av-division-select,
-.dark .av-start-meta-row select,
-.dark .av-live-absent-card {
-  background: var(--bg-surface) !important;
-  border-color: var(--border-subtle) !important;
-  color: var(--text-primary) !important;
-}
-
-[data-theme="dark"] .av-tabs button.is-active,
-[data-theme="dark"] .av-room-card,
-.dark .av-tabs button.is-active,
-.dark .av-room-card {
-  background: var(--bg-elevated) !important;
-  color: var(--text-primary) !important;
-}
-
-[data-theme="dark"] .v-tab-bar,
-.dark .v-tab-bar {
-  background: var(--bg-surface) !important;
-  border-color: var(--border-subtle) !important;
-}
-
-.ptm-root,
-.av-root {
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Roboto', sans-serif !important;
-  letter-spacing: normal;
-}
-
-.ptm-root h1,
-.ptm-root h2,
-.ptm-root h3,
-.ptm-root h4,
-.ptm-root .ptm-page-title,
-.ptm-root .ptm-section-title,
-.av-root h1,
-.av-root h2,
-.av-root h3 {
-  font-family: inherit !important;
-  letter-spacing: normal !important;
-  font-weight: 600;
-}
-
-.ptm-root .tracking-tight,
-.ptm-root .tracking-wide,
-.ptm-root .tracking-wider,
-.av-root .tracking-tight,
-.av-root .tracking-wide,
-.av-root .tracking-wider {
-  letter-spacing: normal !important;
-}
-
-.ptm-root .font-bold,
-.ptm-root .font-extrabold,
-.ptm-root .font-black,
-.av-root .font-bold,
-.av-root .font-extrabold,
-.av-root .font-black {
-  font-weight: 600 !important;
-}
-
-.ptm-root .font-mono,
-.av-root .font-mono {
-  font-family: inherit !important;
-}
-
-.ptm-root svg.lucide,
-.av-root svg.lucide,
-.ptm-root svg.v-icon,
-.av-root svg.v-icon {
-  stroke-width: 1.75 !important;
-}
-
-.ptm-root .ptm-input,
-.ptm-root .ptm-form-stack input:not([type="checkbox"]),
-.ptm-root .ptm-form-stack select,
-.ptm-root .ptm-form-stack textarea {
-  width: 100%;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.ptm-root .ptm-form-stack .ptm-leave-input {
-  min-height: 44px;
-  border: 1px solid #E2E8F0;
-  border-radius: 12px;
-  background: #F1F5F9;
-  color: #0F172A;
-}
-
-[data-theme="dark"] .ptm-root .ptm-form-stack .ptm-leave-input,
-.dark .ptm-root .ptm-form-stack .ptm-leave-input {
-  border-color: #1E293B !important;
-  background: #1E293B !important;
-  color: #F8FAFC !important;
-}
-
-.ptm-root .ptm-grid-2 {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
 .ptm-student-appbar {
   position: sticky;
   top: env(safe-area-inset-top);
-  z-index: 210;
+  z-index: var(--z-nav);
   display: flex;
   align-items: center;
   gap: 4px;
@@ -276,9 +110,10 @@ body {
   height: 40px;
   place-items: center;
   border: 0;
-  border-radius: 9999px;
+  border-radius: var(--radius-pill);
   background: transparent;
   color: var(--text-primary);
+  cursor: pointer;
 }
 
 .ptm-student-appbar__title {
@@ -293,67 +128,34 @@ body {
   white-space: nowrap;
 }
 
-.ptm-root .v-tab-bar.ptm-student-tabbar {
-  min-height: calc(68px + env(safe-area-inset-bottom)) !important;
-  padding: 7px 8px calc(7px + env(safe-area-inset-bottom)) !important;
+/* ── Student form inputs ── */
+.ptm-root .ptm-input,
+.ptm-root .ptm-form-stack input:not([type="checkbox"]),
+.ptm-root .ptm-form-stack select,
+.ptm-root .ptm-form-stack textarea {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
 }
 
-.ptm-root .v-tab-bar.ptm-student-tabbar .v-tab {
-  gap: 2px !important;
-  min-height: 52px !important;
-  padding: 0 2px !important;
-  border-radius: 0 !important;
-  background: transparent !important;
-  color: #64748B !important;
-  font-size: 11px !important;
-  font-weight: 500 !important;
+.ptm-root .ptm-form-stack .ptm-leave-input {
+  min-height: var(--ctl-md);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
 }
 
-.ptm-root .v-tab-bar.ptm-student-tabbar .v-tab.is-active {
-  background: transparent !important;
-  color: #047857 !important;
+.ptm-root .ptm-grid-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
-.ptm-root .v-tab-bar.ptm-student-tabbar .v-tab.is-active svg {
-  box-sizing: content-box;
-  width: 22px;
-  height: 22px;
-  padding: 3px 16px;
-  border-radius: 9999px;
-  background: rgba(16, 185, 129, 0.15);
-}
-
-[data-theme="dark"] .ptm-root .v-tab-bar.ptm-student-tabbar .v-tab,
-.dark .ptm-root .v-tab-bar.ptm-student-tabbar .v-tab {
-  color: #94A3B8 !important;
-}
-
-[data-theme="dark"] .ptm-root .v-tab-bar.ptm-student-tabbar .v-tab.is-active,
-.dark .ptm-root .v-tab-bar.ptm-student-tabbar .v-tab.is-active {
-  color: #34D399 !important;
-}
-
-[data-theme="dark"] .ptm-root .v-tab-bar.ptm-student-tabbar .v-tab.is-active svg,
-.dark .ptm-root .v-tab-bar.ptm-student-tabbar .v-tab.is-active svg {
-  background: rgba(16, 185, 129, 0.2);
-}
-
-button,
-input,
-select,
-textarea {
-  font: inherit;
-}
-
-button {
-  touch-action: manipulation;
-}
-
+/* ── Guard-facing approved leave pass ── */
 .leave-pass-guard-card {
   overflow: hidden;
-  border: 1.5px solid rgba(16, 185, 129, 0.45);
-  border-radius: 16px;
-  background: var(--bg-surface, #FFFFFF);
+  border: 1.5px solid var(--status-ok-border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
 }
 
 .leave-pass-approval-banner {
@@ -391,13 +193,13 @@ button {
 }
 
 .leave-pass-type {
-  color: var(--status-success, #059669);
+  color: var(--status-ok-text);
   font-size: 12px;
   letter-spacing: 0.08em;
 }
 
 .leave-pass-student-name {
-  color: var(--text-primary, #0F172A);
+  color: var(--text-primary);
   font-size: clamp(20px, 5vw, 26px);
   font-weight: 800;
   line-height: 1.15;
@@ -405,13 +207,13 @@ button {
 }
 
 .leave-pass-detail {
-  color: var(--text-secondary, #475569);
+  color: var(--text-secondary);
   font-size: 14px;
   overflow-wrap: anywhere;
 }
 
 .leave-pass-detail strong {
-  color: var(--text-primary, #0F172A);
+  color: var(--text-primary);
 }
 
 .leave-pass-validity {
@@ -426,13 +228,13 @@ button {
   gap: 4px;
   min-width: 0;
   padding: 12px;
-  border-radius: 12px;
-  border: 1px solid var(--border-subtle, #E2E8F0);
-  background: var(--bg-canvas, #F8FAFC);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
 }
 
 .leave-pass-validity span {
-  color: var(--status-success, #059669);
+  color: var(--status-ok-text);
   font-size: 11px;
   font-weight: 800;
   letter-spacing: 0.06em;
@@ -440,17 +242,26 @@ button {
 
 .leave-pass-validity strong {
   overflow-wrap: anywhere;
-  color: var(--text-primary, #0F172A);
+  color: var(--text-primary);
+}
+
+.leave-pass-return-action,
+.leave-pass-returned {
+  display: grid;
+  gap: 8px;
+  margin-top: 4px;
 }
 
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }
+
 .no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
 
+/* ── Animations ── */
 @keyframes radarPing {
   0% { transform: scale(0.75); opacity: 0.7; }
   80% { transform: scale(1.95); opacity: 0; }
@@ -487,30 +298,19 @@ button {
   animation: shimmerMove 1.15s ease-in-out infinite;
 }
 
-.leave-pass-return-action,
-.leave-pass-returned {
-  display: grid;
-  gap: 8px;
-  margin-top: 4px;
-}
-
 @keyframes leavePassPulse {
-  70% {
-    box-shadow: 0 0 0 8px rgba(134, 239, 172, 0);
-  }
-  100% {
-    box-shadow: 0 0 0 0 rgba(134, 239, 172, 0);
-  }
+  70% { box-shadow: 0 0 0 8px rgba(134, 239, 172, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(134, 239, 172, 0); }
 }
 
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
-    scroll-behavior: auto !important;
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    scroll-behavior: auto;
+    animation-duration: 0.01ms;
+    animation-iteration-count: 1;
+    transition-duration: 0.01ms;
   }
 }
 
@@ -527,163 +327,5 @@ button {
 
   .leave-pass-validity {
     grid-template-columns: 1fr;
-  }
-}
-
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) {
-  background: var(--bg-canvas, #F8FAFC);
-  color: var(--text-primary, #0F172A);
-}
-
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress):not(.ptm-login-screen--forgot) {
-  padding-top: max(2.5rem, env(safe-area-inset-top));
-}
-
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-hero {
-  color: var(--text-primary, #0F172A);
-}
-
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-hero::after {
-  background: #10B981;
-  box-shadow:
-    0 0 0 23px rgba(16, 185, 129, 0.12),
-    0 0 0 24px rgba(16, 185, 129, 0.08),
-    0 0 0 60px transparent,
-    0 0 0 61px rgba(16, 185, 129, 0.07),
-    0 0 0 119px transparent,
-    0 0 0 120px rgba(16, 185, 129, 0.05),
-    0 0 0 188px transparent,
-    0 0 0 189px rgba(16, 185, 129, 0.04);
-}
-
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-logo {
-  border: 1px solid var(--border-subtle, #E2E8F0);
-  background: var(--bg-surface, #FFFFFF);
-}
-
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-college strong,
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-hero-copy h1 {
-  color: var(--text-primary, #0F172A);
-}
-
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-college small,
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-hero-copy p {
-  color: var(--text-secondary, #475569);
-}
-
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-kicker {
-  color: var(--accent-primary, #0F172A);
-}
-
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-box,
-.ptm-root .ptm-login-screen--progress .ptm-login-progress-panel {
-  border: 1px solid var(--border-subtle, #E2E8F0);
-  background: var(--bg-surface, #FFFFFF);
-  color: var(--text-primary, #0F172A);
-}
-
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .v-field__control {
-  border-color: var(--border-subtle, #E2E8F0);
-  background: var(--bg-elevated, #F1F5F9);
-}
-
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .v-input,
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .v-field__label {
-  color: var(--text-primary, #0F172A);
-}
-
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .v-field__icon,
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-password-toggle {
-  color: var(--text-secondary, #475569);
-}
-
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-password-toggle:hover {
-  background: var(--bg-elevated, #F1F5F9);
-}
-
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-submit {
-  background: var(--accent-primary, #0F172A);
-  color: var(--accent-primary-ink, #FFFFFF);
-}
-
-.ptm-root .ptm-login-screen:not(.ptm-login-screen--progress) .ptm-login-submit:hover:not(:disabled) {
-  background: var(--vidyut-primary-hover, #1E293B);
-}
-
-.ptm-root .ptm-login-screen--progress {
-  background: var(--bg-canvas, #F8FAFC);
-  color: var(--text-primary, #0F172A);
-}
-
-.ptm-root .ptm-login-screen--progress .ptm-login-progress-hero {
-  color: var(--text-primary, #0F172A);
-}
-
-.ptm-root .ptm-login-screen--progress .ptm-login-college strong,
-.ptm-root .ptm-login-screen--progress .ptm-login-hero-copy h1 {
-  color: var(--text-primary, #0F172A);
-}
-
-.ptm-root .ptm-login-screen--progress .ptm-login-college small,
-.ptm-root .ptm-login-screen--progress .ptm-login-hero-copy p,
-.ptm-root .ptm-login-screen--progress .ptm-login-progress-title,
-.ptm-root .ptm-login-screen--progress .ptm-login-progress-title small,
-.ptm-root .ptm-login-screen--progress .ptm-login-progress-steps li,
-.ptm-root .ptm-login-screen--progress .ptm-login-footer {
-  color: var(--text-secondary, #94A3B8);
-}
-
-.ptm-root .ptm-login-screen--progress .ptm-login-progress-title strong,
-.ptm-root .ptm-login-screen--progress .ptm-login-progress-steps li.is-complete,
-.ptm-root .ptm-login-screen--progress .ptm-login-progress-steps li.is-active {
-  color: var(--text-primary, #F8FAFC);
-}
-
-.ptm-root .ptm-login-screen--progress .ptm-login-progress-panel .v-progress > span {
-  background: #10B981;
-}
-
-.ptm-root .ptm-login-screen--progress .ptm-login-step-indicator {
-  color: #10B981;
-}
-
-.ptm-root .ptm-login-screen--progress .ptm-login-progress-steps li.is-active .ptm-login-step-indicator {
-  border-color: #10B981;
-  border-left-color: var(--border-subtle, #1E293B);
-}
-
-.ptm-root .ptm-login-screen--progress .ptm-login-skeleton span,
-.ptm-root .ptm-login-screen--progress .ptm-login-skeleton i {
-  background: var(--bg-elevated, #1E293B);
-}
-
-.ptm-root .ptm-login-screen--progress .ptm-login-footer {
-  border-color: var(--border-subtle, #1E293B);
-}
-
-.ptm-root .ptm-login-screen--progress .ptm-login-progress-hero {
-  background: #0B1220;
-  color: #FFFFFF;
-}
-
-.ptm-root .ptm-login-screen--progress .ptm-login-progress-hero .ptm-login-college strong,
-.ptm-root .ptm-login-screen--progress .ptm-login-progress-heading {
-  color: #FFFFFF !important;
-}
-
-.ptm-root .ptm-login-screen--progress .ptm-login-progress-powered-by,
-.ptm-root .ptm-login-screen--progress .ptm-login-progress-description {
-  color: #CBD5E1 !important;
-}
-
-@media (max-width: 640px) {
-  .ptm-root .ptm-login-screen {
-    justify-content: flex-start !important;
-    overflow-y: auto;
-    padding-top: max(1.25rem, env(safe-area-inset-top)) !important;
-  }
-
-  .ptm-root .ptm-login-screen .ptm-login-hero {
-    margin-top: 0 !important;
   }
 }
