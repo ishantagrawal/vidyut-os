@@ -17,3 +17,9 @@ AUDIT.md
 firmware/classroom_ble_node/.pio/
 firmware/classroom_ble_node/web_bundle/
 
+
+# Local test & IDE artifacts
+test-results/
+**/.vscode/c_cpp_properties.json
+**/.vscode/launch.json
+**/.vscode/extensions.json
