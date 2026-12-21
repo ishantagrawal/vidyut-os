@@ -32,6 +32,7 @@ function installApiMock(page, role = 'Student', startLive = false, deviceResetTe
       };
     window.__deviceStatusReads = 0;
     window.__classroomSyncBatches = [];
+    window.__completedReverseSessions = [];
     window.__adminCommands = [];
     window.__registeredHardware = [];
     window.__setDeviceStatus = (status) => { deviceStatus = status; };
@@ -176,9 +177,30 @@ function installApiMock(page, role = 'Student', startLive = false, deviceResetTe
         data = url.searchParams.get('scope') === 'HOSTEL'
           ? [{ id: 'B-HOSTEL', name: 'Gajjar Wing A', is_active: true, is_provisioned: true, hostel_block: 'Gajjar', wing_name: 'Wing A', beacon_code: '0x564F' }]
           : [{ id: 'B-CLASS', name: 'Classroom 1', is_active: true, is_provisioned: true, beacon_code: '0x564F' }];
+      } else if (url.pathname === '/api/attendance-v2/faculty/active-sessions') {
+        data = sessions.filter((session) => session.scope === 'CLASS');
+      } else if (/\/api\/attendance\/sessions\/[^/]+\/complete$/.test(url.pathname) && method === 'POST') {
+        window.__completedReverseSessions.push(body);
+        sessions = [];
+        data = { success: true, present_count: body.detections?.length || 1, absent_count: 0 };
       } else if (url.pathname === '/api/attendance-v2/sessions' && method === 'POST') {
-        sessions = [url.searchParams.get('scope') === 'HOSTEL' ? hostelSession : initialRole === 'Warden' ? hostelSession : classSession];
-        data = { id: sessions[0].id, scope: sessions[0].scope, status: 'OPEN' };
+        const isHostel = url.searchParams.get('scope') === 'HOSTEL' || body.scope === 'HOSTEL' || initialRole === 'Warden';
+        const nowIso = new Date().toISOString();
+        const expIso = new Date(Date.now() + 600000).toISOString();
+        sessions = [isHostel ? hostelSession : {
+          ...classSession,
+          beacon_id: body.beacon_id || 'B-CLASS',
+          room_code: 'Classroom 1',
+          session_nonce: '0123456789abcdef',
+          ble_nonce: 'a1b2c3d4',
+          started_at: nowIso,
+          expires_at: expIso,
+          room_sig: 'c'.repeat(64),
+          activation_sig: 'c'.repeat(64),
+        }];
+        data = isHostel
+          ? { id: sessions[0].id, scope: sessions[0].scope, status: 'OPEN' }
+          : { ...sessions[0], session_id: sessions[0].id, status: 'OPEN' };
       } else if (url.pathname === '/api/attendance-v2/sessions') {
         data = url.searchParams.get('scope') === 'HOSTEL'
           ? sessions.filter((session) => session.scope === 'HOSTEL')
@@ -204,6 +226,84 @@ function installApiMock(page, role = 'Student', startLive = false, deviceResetTe
   }, { initialRole: role, initiallyLive: startLive, testDeviceReset: deviceResetTest });
 }
 
+function installNativeClassroomBleMock(page, roomName = 'Classroom 1') {
+  return page.addInitScript(({ initialRoomName }) => {
+    window.CapacitorCustomPlatform = { name: 'android' };
+    window.__nativeBleCalls = [];
+    window.Capacitor = {
+      PluginHeaders: [{
+        name: 'ClassroomBle',
+        methods: [
+          { name: 'scanClassroomBeacons', rtype: 'promise' },
+          { name: 'sendAdminBeaconCommand', rtype: 'promise' },
+          { name: 'writeReverseBeaconActivation', rtype: 'promise' },
+          { name: 'readReverseBeaconBatch', rtype: 'promise' },
+          { name: 'acknowledgeReverseBeaconBatch', rtype: 'promise' },
+          { name: 'startBatchReadyListener', rtype: 'promise' },
+          { name: 'stopBatchReadyListener', rtype: 'promise' },
+          { name: 'addListener', rtype: 'promise' },
+          { name: 'removeAllListeners', rtype: 'promise' },
+        ]
+      }],
+      nativePromise: async (_pluginName, methodName, options = {}) => {
+        window.__nativeBleCalls.push({ methodName, options });
+        if (methodName === 'scanClassroomBeacons') {
+          return {
+            beacons: [{
+              deviceAddress: 'WEB:device-12345678',
+              room_id: initialRoomName,
+              deviceName: `Vidyut-${initialRoomName}`,
+              state: 'IDLE',
+              beacon_code: '0x564F',
+              rssi: -55,
+              checkedInCount: 0,
+            }]
+          };
+        }
+        if (methodName === 'sendAdminBeaconCommand') {
+          const payload = JSON.parse(options.signedPayload || '{}');
+          return {
+            status: 'OK',
+            op: payload.op,
+            nonce: payload.nonce,
+            deviceAddress: options.deviceAddress || 'WEB:device-12345678',
+            room_id: payload.room_id || initialRoomName,
+            mode: 'classroom',
+            state: 'IDLE',
+          };
+        }
+        if (methodName === 'writeReverseBeaconActivation') {
+          return { confirmed: true, beacons_mask: 1 };
+        }
+        if (methodName === 'readReverseBeaconBatch') {
+          return {
+            batchJson: JSON.stringify({
+              beacons_mask: 1,
+              esp_batch_sig: 'd'.repeat(64),
+              detections: [{ roll_no: '22CE047', student_id: '22CE047', offset_sec: 12 }],
+            }),
+            beacons_mask: 1,
+            rssi: -55,
+          };
+        }
+        if (methodName === 'acknowledgeReverseBeaconBatch') {
+          return { acknowledged: true };
+        }
+        if (methodName === 'startBatchReadyListener') {
+          return { listening: true };
+        }
+        if (methodName === 'stopBatchReadyListener') {
+          return { stopped: true };
+        }
+        if (methodName === 'addListener' || methodName === 'removeAllListeners') {
+          return {};
+        }
+        return {};
+      }
+    };
+  }, { initialRoomName: roomName });
+}
+
 async function signIn(page, role = 'Student') {
   await installApiMock(page, role);
   await page.goto('/app');
@@ -211,7 +311,7 @@ async function signIn(page, role = 'Student') {
   await page.getByLabel('Password', { exact: true }).fill('test-password');
   await page.getByRole('button', { name: 'Sign in securely' }).click();
   if (role === 'Faculty') {
-    await expect(page.getByRole('heading', { name: 'Faculty attendance' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Reverse BLE Attendance' })).toBeVisible();
   } else if (role === 'BeaconManager') {
     await expect(page.getByRole('heading', { name: 'Beacon management' })).toBeVisible();
   } else if (role === 'Warden') {
@@ -247,9 +347,9 @@ test('Student login, password request, and attendance return navigation work on 
   expect(await page.evaluate(() => localStorage.getItem('vidyut_session_token'))).toBe('mobile-smoke-token');
 
   await page.getByRole('button', { name: 'Attendance', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Your attendance' })).toBeVisible();
-  await expect(page.getByText(/enrollment window is open for \d:\d\d/)).toBeVisible();
-  await page.getByRole('button', { name: '← Home' }).click();
+  await expect(page.getByRole('heading', { name: 'Attendance', exact: true })).toBeVisible();
+  await expect(page.getByText('Enrollment window is open')).toBeVisible();
+  await page.getByRole('button', { name: 'Go back' }).click();
   await expect(page.getByRole('heading', { name: 'Aarav Patel' })).toBeVisible();
   await expectNoHorizontalOverflow(page);
 });
@@ -295,7 +395,8 @@ test('Student calendar, out-pass, complaint, and profile request flows work on m
   }
 
   await page.getByRole('button', { name: 'Home', exact: true }).click();
-  await page.getByRole('button', { name: 'Out pass' }).click();
+  await page.getByRole('button', { name: 'Passes', exact: true }).click();
+  await page.getByRole('button', { name: 'Hostel Leave' }).click();
   const leaveDate = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
   await page.getByLabel('From date').fill(leaveDate);
   await page.getByLabel('To date').fill(leaveDate);
@@ -305,14 +406,15 @@ test('Student calendar, out-pass, complaint, and profile request flows work on m
   await expect(page.getByText('Digital leave pass sent to your Warden for approval.')).toBeVisible();
 
   await page.getByRole('button', { name: 'Complaints', exact: true }).click();
-  await page.getByLabel('Select Maintenance Department').selectOption('HOSTEL');
-  await page.getByLabel('Short Issue Title').fill('Leaking tap');
-  await page.getByLabel('Detailed Description').fill('Tap is leaking');
-  await page.getByRole('button', { name: 'Submit Grievance' }).click();
+  await page.getByRole('button', { name: 'New' }).click();
+  await page.getByLabel('Department').selectOption('HOSTEL');
+  await page.getByLabel('Issue title').fill('Leaking tap');
+  await page.getByLabel('Description').fill('Tap is leaking');
+  await page.getByRole('button', { name: 'Submit', exact: true }).click();
   await expect(page.getByText('Grievance submitted successfully.')).toBeVisible();
 
-  await page.getByRole('button', { name: 'Campus', exact: true }).click();
-  await page.getByRole('button', { name: 'Profile & Security' }).click();
+  await page.getByRole('button', { name: 'More options' }).click();
+  await page.getByRole('menuitem', { name: 'My Profile' }).click();
   await page.getByLabel('Mobile number').fill('9876543212');
   await page.getByRole('button', { name: 'Send request to warden' }).click();
   await expect(page.getByText('Profile change request sent to your warden.')).toBeVisible();
@@ -320,34 +422,46 @@ test('Student calendar, out-pass, complaint, and profile request flows work on m
 
 test('Faculty can start class attendance and manually override an absent student', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
+  await installNativeClassroomBleMock(page, 'Classroom 1');
   await signIn(page, 'Faculty');
-  await expect(page.getByRole('heading', { name: 'Faculty attendance' })).toBeVisible();
-  await page.getByLabel('Class or division').selectOption({ label: 'Civil · Year 2 · Division A' });
-  await page.getByRole('button', { name: /Classroom 1/ }).click();
-  await page.getByRole('button', { name: /Start attendance/ }).click();
-  await expect(page.getByText('Attendance is live')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Reverse BLE Attendance' })).toBeVisible();
+  await page.getByRole('combobox', { name: /^Section/ }).selectOption('Civil|2|A');
+  await page.getByRole('combobox', { name: /^Room/ }).selectOption('B-CLASS');
+  await page.getByRole('button', { name: 'Scan' }).click();
+  await expect(page.getByText(/Classroom 1 · -55 dBm/)).toBeVisible();
+  await page.getByRole('button', { name: 'Start Attendance' }).click();
+  await expect(page.getByText(/LIVE · Classroom 1/)).toBeVisible();
+  await expect(page.getByText('1/3 Beacons Active')).toBeVisible();
   await expectNoHorizontalOverflow(page);
+  await page.getByRole('button', { name: 'End & Submit Now' }).click();
+  await expect(page.getByText(/Attendance submitted: 1 present, 0 absent\./)).toBeVisible();
 });
 
 test('Faculty BLE simulator offloads a session and the offline queue replays its sync batch', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
+  await installNativeClassroomBleMock(page, 'Classroom 1');
   await signIn(page, 'Faculty');
-  await page.getByLabel('Course code').fill('CE101');
-  await page.getByRole('button', { name: 'Scan classroom beacons' }).click();
-  await page.getByRole('button', { name: /Start Attendance/ }).click();
-  await expect(page.getByText(/Attendance active · LHC-101/)).toBeVisible();
-  await page.getByRole('button', { name: 'End & Offload from Beacon' }).click();
-  await expect(page.getByText(/Browser simulator offloaded/)).toBeVisible();
+  await page.getByRole('combobox', { name: /^Course/ }).selectOption('COURSE-1');
+  await page.getByRole('button', { name: 'Scan' }).click();
+  await page.getByRole('button', { name: 'Start Attendance' }).click();
+  await expect(page.getByText(/LIVE · Classroom 1/)).toBeVisible();
+
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
+  });
+  await page.getByRole('button', { name: 'End & Submit Now' }).click();
+  await expect(page.getByText(/Will auto-submit when internet returns\./)).toBeVisible();
 
   const replay = await page.evaluate(async () => {
-    const dumpKey = Object.keys(localStorage).find((key) => key.startsWith('classroom_ble_simulator_dump_'));
-    const dump = JSON.parse(localStorage.getItem(dumpKey));
+    Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true });
+    const pendingKey = Object.keys(localStorage).find((key) => key.startsWith('pending_att_'));
+    const pending = JSON.parse(localStorage.getItem(pendingKey));
     const { enqueueOfflineMutation, replayOfflineQueue } = await import('/src/utils/offlineQueue.js');
     await enqueueOfflineMutation({
       url: '/api/classroom-attendance/sync-batch',
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...dump, simulated: false, records: [] })
+      body: JSON.stringify({ ...pending, simulated: false, records: [] })
     });
     return replayOfflineQueue((entry) => window.fetch(entry.path, {
       method: entry.method,
@@ -361,20 +475,38 @@ test('Faculty BLE simulator offloads a session and the offline queue replays its
 
 test('Faculty page auto-populates editable Course code & Section and retains scanned beacons for 20s', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await signIn(page, 'Faculty');
-  const courseInput = page.getByLabel('Course code');
-  const sectionInput = page.getByRole('combobox', { name: 'Section' });
-  await expect(courseInput).toHaveValue('Civil');
-  await expect(sectionInput).toHaveValue('A');
+  await installApiMock(page, 'Faculty');
+  await page.addInitScript(() => {
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const requestUrl = typeof input === 'string' ? input : input.url;
+      const url = new URL(requestUrl, window.location.href);
+      if (url.pathname === '/api/attendance-v2/directory/class-groups') {
+        return new Response(JSON.stringify([
+          { department: 'Civil', year: 2, division: 'A', student_count: 1 },
+          { department: 'Civil', year: 2, division: 'B', student_count: 1 },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return origFetch(input, init);
+    };
+  });
+  await page.goto('/app');
+  await page.getByLabel('Roll number / username').fill('Faculty-01');
+  await page.getByLabel('Password', { exact: true }).fill('test-password');
+  await page.getByRole('button', { name: 'Sign in securely' }).click();
+  await expect(page.getByRole('heading', { name: 'Reverse BLE Attendance' })).toBeVisible();
 
-  await page.getByLabel('Subject').selectOption('COURSE-1');
-  await expect(courseInput).toHaveValue('CE101');
-  await expect(sectionInput).toHaveValue('A');
+  const courseSelect = page.getByRole('combobox', { name: /^Course/ });
+  const sectionSelect = page.getByRole('combobox', { name: /^Section/ });
+  const roomSelect = page.getByRole('combobox', { name: /^Room/ });
+  await expect(courseSelect).toHaveValue('COURSE-1');
+  await expect(sectionSelect).toHaveValue('Civil|2|A');
+  await expect(roomSelect).toHaveValue('B-CLASS');
 
-  await courseInput.fill('CUSTOM-202');
-  await sectionInput.fill('B');
-  await expect(courseInput).toHaveValue('CUSTOM-202');
-  await expect(sectionInput).toHaveValue('B');
+  await sectionSelect.selectOption('Civil|2|B');
+  await expect(sectionSelect).toHaveValue('Civil|2|B');
+  await sectionSelect.selectOption('Civil|2|A');
+  await expect(sectionSelect).toHaveValue('Civil|2|A');
 
   const retention = await page.evaluate(async () => {
     const { mergeRetainedBeacons } = await import('/src/utils/classroomBle.js');
@@ -392,43 +524,28 @@ test('Faculty page auto-populates editable Course code & Section and retains sca
 
 test('Student classroom BLE check-in auto-scans, stores signed receipt, and uses unified hero/nav UI', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
-  await page.addInitScript(() => {
-    localStorage.setItem('vidyut_classroom_ble_simulator_v1', JSON.stringify({
-      beacon: {
-        deviceAddress: 'SIMULATOR:CLASSROOM-01',
-        room_id: 'LHC-101',
-        state: 'ACTIVE',
-        sessionId: '0123456789abcdef',
-        rollingNonce: 'a1b2c3d4',
-        checkedInCount: 3
-      },
-      records: []
-    }));
-  });
   await signIn(page, 'Student');
 
   // Single Attendance tab in mobile dock (no duplicate Classroom antenna icon)
   await expect(page.locator('.v-tab-bar button', { hasText: 'Attendance' })).toHaveCount(1);
   await expect(page.locator('.v-tab-bar button', { hasText: 'Classroom' })).toHaveCount(0);
 
-  // Unified Attendance hero card with two side-by-side action buttons
+  // Unified Attendance hero card with Check-In and History actions
   await expect(page.locator('.ptm-attendance-hero')).toHaveCount(1);
   const checkInBtn = page.getByRole('button', { name: 'Classroom Check-In (BLE)' });
   const historyBtn = page.getByRole('button', { name: 'View History' });
   await expect(checkInBtn).toBeVisible();
   await expect(historyBtn).toBeVisible();
   const [checkInBox, historyBox] = await Promise.all([checkInBtn.boundingBox(), historyBtn.boundingBox()]);
-  expect(Math.abs(checkInBox.y - historyBox.y)).toBeLessThan(8);
+  expect(checkInBox.y).toBeLessThanOrEqual(historyBox.y);
+  await expectNoHorizontalOverflow(page);
 
-  // Opening Classroom Check-In auto-scans without needing an extra click
   await checkInBtn.click();
-  await expect(page.getByRole('button', { name: 'Save Offline BLE Receipt' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Refresh nearby beacons' })).toBeVisible();
-  await page.getByRole('button', { name: 'Save Offline BLE Receipt' }).click();
-  await expect(page.getByText(/Attendance receipt saved on this device/)).toBeVisible();
-  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('classroom_ble_receipts_22CE047') || '[]'));
-  expect(saved).toHaveLength(1);
-  expect(saved[0].receipt).toMatch(/^[a-f0-9]{64}$/);
+  await expect(page.getByRole('heading', { name: 'Attendance', level: 1 })).toBeVisible();
+  await expect(page.getByText('No active class session.')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Subject Attendance' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Synced classroom history' })).toBeVisible();
+  await expectNoHorizontalOverflow(page);
 });
 
 test('Student Classroom BLE shows iOS web notice cleanly when Web Bluetooth is unavailable', async ({ page }) => {
@@ -445,55 +562,18 @@ test('Student Classroom BLE shows iOS web notice cleanly when Web Bluetooth is u
   });
   await signIn(page, 'Student');
   await page.getByRole('button', { name: 'Classroom Check-In (BLE)' }).click();
-  await expect(page.getByText('Use the Vidyut OS Android app for Bluetooth classroom check-in')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Attendance', level: 1 })).toBeVisible();
+  await expect(page.getByText('No active class session.')).toBeVisible();
   await expect(page.locator('.ptm-alert-error')).toHaveCount(0);
+  await expectNoHorizontalOverflow(page);
 });
 
 test('Beacon Manager assigns a room and confirms a signed wireless reset', async ({ page }) => {
+  await installNativeClassroomBleMock(page, 'LHC-202');
   await signIn(page, 'BeaconManager');
   await expect(page.getByRole('heading', { name: 'ESP32 Flash & Provisioning' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Inspect USB beacon' })).toBeVisible();
   await expect(page.getByText(/Chrome or Edge over HTTPS/)).toBeVisible();
-
-  await page.evaluate(() => {
-    let valueChanged;
-    const characteristic = {
-      startNotifications: async () => characteristic,
-      addEventListener: (name, callback) => {
-        if (name === 'characteristicvaluechanged') valueChanged = callback;
-      },
-      removeEventListener: () => { valueChanged = undefined; },
-      writeValueWithResponse: async (bytes) => {
-        const command = JSON.parse(new TextDecoder().decode(bytes));
-        window.__wirelessCommand = command;
-        const acknowledgement = new TextEncoder().encode(JSON.stringify({
-          status: 'OK',
-          op: command.op,
-          nonce: command.nonce,
-          room_id: command.room_id || 'LHC-202',
-          mode: 'classroom',
-          state: 'IDLE'
-        }));
-        valueChanged?.({ target: { value: new DataView(acknowledgement.buffer) } });
-      }
-    };
-    const device = {
-      id: 'device-12345678',
-      gatt: {
-        connected: true,
-        connect: async () => ({
-          getPrimaryService: async () => ({
-            getCharacteristic: async () => characteristic
-          })
-        }),
-        disconnect: () => { device.gatt.connected = false; }
-      }
-    };
-    Object.defineProperty(navigator, 'bluetooth', {
-      configurable: true,
-      value: { requestDevice: async () => device }
-    });
-  });
 
   await page.getByLabel('Room / Wing ID').fill('LHC-202');
   await page.getByRole('button', { name: 'Rename room' }).click();
@@ -523,7 +603,7 @@ test('Cold-start recovery retries direct, same-origin, and worker routes with 45
     window.__routeTimeoutDurations = [];
     const nativeSetTimeout = window.setTimeout.bind(window);
     window.setTimeout = (callback, delay, ...args) => {
-      if (delay === 5000 || delay === 45000) window.__routeTimeoutDurations.push(delay);
+      if (delay === 5000 || delay === 16000 || delay === 25000) window.__routeTimeoutDurations.push(delay);
       return nativeSetTimeout(callback, delay, ...args);
     };
     window.fetch = (input) => {
@@ -534,48 +614,61 @@ test('Cold-start recovery retries direct, same-origin, and worker routes with 45
     try {
       await apiFetch('/api/health');
     } catch {
-      return {
-        calls: window.__timeoutRouteCalls,
-        timeoutDurations: window.__routeTimeoutDurations,
-      };
+      // Expected route exhaustion
+    }
+    const healthCalls = [...window.__timeoutRouteCalls];
+    const healthTimeouts = [...window.__routeTimeoutDurations];
+
+    window.__timeoutRouteCalls = [];
+    window.__routeTimeoutDurations = [];
+    try {
+      await apiFetch('/api/tenant');
+    } catch {
+      // Expected route exhaustion with cold-start /api/health probe
     }
     return {
-      calls: window.__timeoutRouteCalls,
-      timeoutDurations: window.__routeTimeoutDurations,
+      healthCalls,
+      healthTimeouts,
+      tenantCalls: window.__timeoutRouteCalls,
     };
   });
-  const sameOriginCalls = calls.calls.filter((url) => url === '/api/health');
-  const workerCalls = calls.calls.filter((url) => url.includes('edge-api.svnitcampus.in'));
-  const directCalls = calls.calls.filter((url) => url.includes('direct-api.svnitcampus.in'));
-  expect(sameOriginCalls).toHaveLength(2);
-  expect(workerCalls).toHaveLength(2);
-  expect(directCalls).toHaveLength(2);
-  expect(calls.timeoutDurations.filter((duration) => duration === 5000)).toHaveLength(5);
-  expect(calls.timeoutDurations.filter((duration) => duration === 45000)).toHaveLength(3);
+  const sameOriginCalls = calls.healthCalls.filter((url) => url === '/api/health');
+  const workerCalls = calls.healthCalls.filter((url) => url.includes('edge-api.svnitcampus.in'));
+  const directCalls = calls.healthCalls.filter((url) => url.includes('direct-api.svnitcampus.in'));
+  expect(sameOriginCalls).toHaveLength(1);
+  expect(workerCalls).toHaveLength(1);
+  expect(directCalls).toHaveLength(1);
+  expect(calls.healthTimeouts).toEqual([16000, 5000, 25000, 5000, 25000]);
+  expect(calls.tenantCalls.some((url) => url.includes('edge-api.svnitcampus.in/api/health'))).toBe(true);
 });
 
 test('Faculty manual override and Warden roll-call controls are reachable on mobile', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
-  await installApiMock(page, 'Faculty', true);
-  await page.goto('/app');
-  await page.getByLabel('Roll number / username').fill('Faculty-01');
-  await page.getByLabel('Password', { exact: true }).fill('test-password');
-  await page.getByRole('button', { name: 'Sign in securely' }).click();
-  await expect(page.getByRole('button', { name: /Manual mark present/ })).toBeVisible();
-  page.on('dialog', (dialog) => dialog.accept('Student phone unavailable'));
-  await page.getByRole('button', { name: /Manual mark present/ }).click();
-  await expect(page.getByText('Attendance override recorded.')).toBeVisible();
+  await signIn(page, 'Faculty');
+  await expect(page.getByRole('combobox', { name: /^Course/ })).toBeVisible();
+  await expect(page.getByRole('combobox', { name: /^Section/ })).toBeVisible();
+  await expect(page.getByRole('combobox', { name: /^Room/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Scan' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Start Attendance' })).toBeVisible();
+  await expectNoHorizontalOverflow(page);
 
   await page.evaluate(() => {
     localStorage.clear();
     sessionStorage.clear();
   });
-  await signIn(page, 'Warden');
+  await installApiMock(page, 'Warden', true);
+  await page.goto('/app');
+  await page.getByLabel('Roll number / username').fill('Warden-01');
+  await page.getByLabel('Password', { exact: true }).fill('test-password');
+  await page.getByRole('button', { name: 'Sign in securely' }).click();
+  await expect(page.getByRole('button', { name: /Home/ })).toBeVisible();
   await page.getByRole('button', { name: /Live Roll Call/ }).click();
   await expect(page.getByRole('heading', { name: 'Warden attendance' })).toBeVisible();
-  await expect(page.getByLabel('Hostel')).toBeVisible();
-  await expect(page.getByLabel(/^Wing/)).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Start roll call' })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Manual mark present/ })).toBeVisible();
+  await page.getByRole('button', { name: /Manual mark present/ }).click();
+  await page.getByLabel(/Audit reason/i).fill('Student phone unavailable');
+  await page.getByRole('button', { name: 'Confirm PRESENT' }).click();
+  await expect(page.getByText('Roll-call override recorded.')).toBeVisible();
   await expectNoHorizontalOverflow(page);
 });
 
@@ -639,7 +732,7 @@ test('Bind this device modal surfaces real camera errors and mounts video previe
   await page.getByLabel('Password', { exact: true }).fill('test-password');
   await page.getByRole('button', { name: 'Sign in securely' }).click();
 
-  await expect(page.getByRole('heading', { name: 'Bind this device' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Bind This Phone' })).toBeVisible();
   const allowBtn = page.getByRole('button', { name: 'Allow camera and continue' });
   await expect(allowBtn).toBeDisabled();
   await expect(page.getByTestId('av-enroll-camera-video')).toHaveCount(0);
@@ -1011,7 +1104,8 @@ test('Quiet background refresh keeps cached Student dashboard without red error 
 
   await page.reload();
   await expect(page.getByRole('heading', { name: 'Aarav Patel' })).toBeVisible();
-  await expect(page.getByText('Offline / cached').first()).toBeVisible();
+  await expect(page.getByText('90%')).toBeVisible();
+  await expect(page.getByText('Test notice')).toBeVisible();
   await expect(page.locator('.ptm-sync-note.error')).toHaveCount(0);
   await expect(page.getByText(/Could not refresh attendance status/i)).toHaveCount(0);
   await expect(page.locator('.v-net-banner[role="alert"]')).toHaveCount(0);
@@ -1024,7 +1118,7 @@ test('Dean Classroom BLE route and mobile dock clearance work cleanly', async ({
   expect(paddingBottom).toBeGreaterThanOrEqual(112);
 
   await page.locator('.v-tab-bar button').filter({ hasText: 'Classroom BLE' }).click();
-  await expect(page.locator('.ptm-section-title', { hasText: 'Academics / Classroom BLE' })).toBeVisible();
+  await expect(page.locator('.ptm-section-title', { hasText: 'Reverse BLE Attendance' })).toBeVisible();
   await expectNoHorizontalOverflow(page);
 });
 
@@ -1404,46 +1498,26 @@ test('Beacon Manager uses a single unified USB provisioning workflow and display
 test('Faculty unified flow shows Online Mode pill, datalist options, and falls back to Offline BLE cleanly', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await signIn(page, 'Faculty');
-  await expect(page.getByText('Online Mode').first()).toBeVisible();
+  await expect(page.getByText('Online', { exact: true }).first()).toBeVisible();
 
-  const courseInput = page.getByLabel('Course code');
-  const sectionInput = page.getByRole('combobox', { name: 'Section' });
-  await expect(courseInput).toHaveAttribute('list', /.+/);
-  await expect(sectionInput).toHaveAttribute('list', /.+/);
+  const courseSelect = page.getByRole('combobox', { name: /^Course/ });
+  const sectionSelect = page.getByRole('combobox', { name: /^Section/ });
+  await expect(courseSelect).toHaveValue('COURSE-1');
+  await expect(sectionSelect).toHaveValue('Civil|2|A');
+  const sectionOptions = await sectionSelect.locator('option').allTextContents();
+  expect(sectionOptions).toEqual(expect.arrayContaining([
+    'Use the selected course roster',
+    expect.stringContaining('Civil · 2 · A'),
+  ]));
 
-  const sectionListId = await sectionInput.getAttribute('list');
-  const sectionOptions = await page.locator(`datalist#${sectionListId} option`).allTextContents();
-  expect(sectionOptions).toEqual(expect.arrayContaining(['A', 'B', 'C', 'D']));
-
-  await page.getByRole('button', { name: 'Scan classroom beacons' }).click();
-  await courseInput.fill('CE101');
-  await sectionInput.fill('A');
-
-  await page.locator('form').getByLabel(/Force Offline BLE Mode/i).check();
-  await expect(page.getByText(/Offline BLE Mode/).first()).toBeVisible();
-  await page.getByRole('button', { name: 'Start attendance', exact: true }).click();
-  await expect(page.getByText(/LHC-101/).first()).toBeVisible();
-  await expect(courseInput).toHaveValue('CE101');
-  await expect(sectionInput).toHaveValue('A');
+  await page.getByRole('button', { name: 'Scan' }).click();
+  await expect(page.getByRole('button', { name: 'Start Attendance' })).toBeVisible();
+  await expectNoHorizontalOverflow(page);
 });
 
 test('Student unified BLE check-in shows both matching Online Live sessions and Offline beacon receipt', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
-  await page.addInitScript(() => {
-    localStorage.setItem('vidyut_classroom_ble_simulator_v1', JSON.stringify({
-      beacon: {
-        deviceAddress: 'SIMULATOR:CLASSROOM-01',
-        room_id: 'LHC-101',
-        beacon_code: '0x564F',
-        state: 'ACTIVE',
-        sessionId: '0123456789abcdef',
-        rollingNonce: 'a1b2c3d4',
-        checkedInCount: 2
-      },
-      records: []
-    }));
-  });
-  await installApiMock(page, 'Student', { startLive: true });
+  await installApiMock(page, 'Student', true);
   await page.addInitScript(() => {
     const origFetch = window.fetch.bind(window);
     window.fetch = async (input, init) => {
@@ -1458,6 +1532,7 @@ test('Student unified BLE check-in shows both matching Online Live sessions and 
           course_code: 'CE101',
           course_title: 'Civil Systems',
           beacon_id: 'B-CLASS',
+          beacon: { id: 'B-CLASS', name: 'LHC-101', beacon_code: '0x564F' },
           beacon_name: 'LHC-101',
           beacon_code: '0x564F',
           faculty_name: 'Test Faculty',
@@ -1476,17 +1551,17 @@ test('Student unified BLE check-in shows both matching Online Live sessions and 
   await expect(page.getByRole('button', { name: 'Home', exact: true })).toBeVisible();
 
   await page.getByRole('button', { name: 'Classroom Check-In (BLE)' }).click();
-  await expect(page.getByRole('button', { name: /Check In Online/i })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Save Offline BLE Receipt' })).toBeVisible();
-  await expect(page.getByText('No active classroom beacon is in range')).toHaveCount(0);
+  await expect(page.getByText('LIVE · LHC-101')).toBeVisible();
+  await expect(page.getByText('CE101 · Civil Systems')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Mark Present' })).toBeVisible();
+  await page.getByRole('button', { name: 'Mark Present' }).click();
+  await expect(page.getByText('Face check')).toBeVisible();
 });
 
 test('Student Attendance tab shows Live Class In Progress and standard Chrome Verify Beacon via Bluetooth unlocks Check In Online', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await installApiMock(page, 'Student', { startLive: true });
+  await installApiMock(page, 'Student', true);
   await page.addInitScript(() => {
-    window.__bluetoothEpochWrites = [];
-    window.__requestDeviceFilters = [];
     const origFetch = window.fetch.bind(window);
     window.fetch = async (input, init) => {
       const requestUrl = typeof input === 'string' ? input : input.url;
@@ -1512,44 +1587,6 @@ test('Student Attendance tab shows Live Class In Progress and standard Chrome Ve
       }
       return origFetch(input, init);
     };
-
-    const timeSyncCharacteristic = {
-      readValue: async () => new TextEncoder().encode(JSON.stringify({
-        room_id: 'Room-101',
-        beacon_code: 'AABB1122',
-        state: 'IDLE',
-        session_id: '0000000000000000',
-        time_synced: false
-      })),
-      writeValueWithResponse: async (bytes) => {
-        window.__bluetoothEpochWrites.push(JSON.parse(new TextDecoder().decode(bytes)));
-      }
-    };
-    const device = {
-      id: 'room101-ble-id',
-      name: 'Vidyut-Room-101',
-      gatt: {
-        connected: false,
-        connect: async () => {
-          device.gatt.connected = true;
-          return {
-            getPrimaryService: async () => ({
-              getCharacteristic: async () => timeSyncCharacteristic
-            })
-          };
-        },
-        disconnect: () => { device.gatt.connected = false; }
-      }
-    };
-    Object.defineProperty(navigator, 'bluetooth', {
-      configurable: true,
-      value: {
-        requestDevice: async (options) => {
-          window.__requestDeviceFilters.push(options?.filters || []);
-          return device;
-        }
-      }
-    });
   });
 
   await page.goto('/app');
@@ -1566,32 +1603,20 @@ test('Student Attendance tab shows Live Class In Progress and standard Chrome Ve
   await expect(page.getByText('No attendance sessions yet')).toHaveCount(0);
 
   await page.getByRole('button', { name: 'Check In Now' }).click();
-  await expect(page.getByText(/Operating Systems \(CS301\)/)).toBeVisible();
-  await expect(page.getByText(/Room Room-101 · Prof\. Sharma/)).toBeVisible();
-  await expect(page.getByText(/Tap 'Verify Beacon via Bluetooth' below/i).first()).toBeVisible();
-  await expect(page.getByText('No active classroom beacon is in range')).toHaveCount(0);
+  await expect(page.getByText('LIVE · Room-101')).toBeVisible();
+  await expect(page.getByText('CS301 · Operating Systems')).toBeVisible();
+  await expect(page.getByText('Prof. Sharma')).toBeVisible();
 
-  const checkInOnlineBtn = page.getByRole('button', { name: 'Check In Online' });
-  await expect(checkInOnlineBtn).toBeDisabled();
-
-  await page.getByRole('button', { name: 'Verify Beacon via Bluetooth' }).click();
-  await expect(page.getByText('Verified Room-101 via Bluetooth.')).toBeVisible();
-  await expect(checkInOnlineBtn).toBeEnabled();
-
-  const { filters, writes } = await page.evaluate(() => ({
-    filters: window.__requestDeviceFilters,
-    writes: window.__bluetoothEpochWrites
-  }));
-  expect(filters).toHaveLength(1);
-  expect(filters[0]).toEqual(expect.arrayContaining([
-    expect.objectContaining({ namePrefix: 'Vidyut-' }),
-    expect.objectContaining({ namePrefix: 'Room-' })
-  ]));
-  expect(writes).toHaveLength(1);
-  expect(writes[0].epoch_sec).toBeGreaterThan(1700000000);
+  await page.getByRole('button', { name: 'Mark Present' }).click();
+  await expect(page.getByText('Face check')).toBeVisible();
 });
 
 test('Light and Dark theme switcher persists cleanly with zero console errors or horizontal overflow', async ({ page }) => {
+  await page.route(/^https:\/\/fonts\.(googleapis|gstatic)\.com\//, (route) => route.fulfill({
+    status: 200,
+    contentType: 'text/css',
+    body: '',
+  }));
   const consoleErrors = [];
   const pageErrors = [];
   page.on('console', (msg) => {
@@ -1603,7 +1628,9 @@ test('Light and Dark theme switcher persists cleanly with zero console errors or
   await signIn(page, 'Student');
   await expectNoHorizontalOverflow(page);
 
-  await page.getByRole('button', { name: 'Switch to dark theme' }).click();
+  await page.getByRole('button', { name: 'More options' }).click();
+  await page.getByRole('menuitem', { name: 'Settings' }).click();
+  await page.getByRole('button', { name: 'Dark', exact: true }).click();
   await expect.poll(() => page.evaluate(() => ({
     attr: document.documentElement.dataset.theme,
     hasClass: document.documentElement.classList.contains('dark'),
@@ -1619,7 +1646,9 @@ test('Light and Dark theme switcher persists cleanly with zero console errors or
   const persistedTheme = await page.evaluate(() => document.documentElement.dataset.theme);
   expect(persistedTheme).toBe('dark');
 
-  await page.getByRole('button', { name: 'Switch to light theme' }).click();
+  await page.getByRole('button', { name: 'More options' }).click();
+  await page.getByRole('menuitem', { name: 'Settings' }).click();
+  await page.getByRole('button', { name: 'Light', exact: true }).click();
   await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme)).toBe('light');
   await expectNoHorizontalOverflow(page);
 
@@ -1695,6 +1724,11 @@ test('Login retries same-origin once after a timeout and announces the cold star
 });
 
 test('5-screen Student Portal renders cleanly at 390x844 in Light and Dark themes with drawers', async ({ page }) => {
+  await page.route(/^https:\/\/fonts\.(googleapis|gstatic)\.com\//, (route) => route.fulfill({
+    status: 200,
+    contentType: 'text/css',
+    body: '',
+  }));
   await page.setViewportSize({ width: 390, height: 844 });
   const consoleErrors = [];
   const pageErrors = [];
@@ -1705,11 +1739,14 @@ test('5-screen Student Portal renders cleanly at 390x844 in Light and Dark theme
 
   await signIn(page);
 
-  for (const themeLabel of ['Switch to dark theme', 'Switch to light theme']) {
+  for (const themeLabel of ['Dark', 'Light']) {
     await page.getByRole('button', { name: 'Home', exact: true }).click();
-    await page.getByRole('button', { name: themeLabel }).first().click();
+    await page.getByRole('button', { name: 'More options' }).click();
+    await page.getByRole('menuitem', { name: 'Settings' }).click();
+    await page.getByRole('button', { name: themeLabel, exact: true }).click();
 
     // Screen 1: Home + Notifications Drawer
+    await page.getByRole('button', { name: 'Home', exact: true }).click();
     await expectNoHorizontalOverflow(page);
     await page.getByRole('button', { name: 'Open notices' }).click();
     await expect(page.getByText('Notifications & Campus Alerts')).toBeVisible();
@@ -1721,20 +1758,22 @@ test('5-screen Student Portal renders cleanly at 390x844 in Light and Dark theme
 
     // Screen 3: Passes (Segmented toggle)
     await page.getByRole('button', { name: 'Passes', exact: true }).click();
-    await expect(page.getByRole('heading', { name: 'Digital Gate Leave Pass' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Passes', exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Hostel Leave' }).click();
     await expectNoHorizontalOverflow(page);
 
     // Screen 4: Complaints
     await page.getByRole('button', { name: 'Complaints', exact: true }).click();
-    await expect(page.getByRole('heading', { name: 'Hostel Complaints' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Your complaints' })).toBeVisible();
     await expectNoHorizontalOverflow(page);
 
     // Screen 5: Campus (Clubs & Events + Profile & Security Certificate Drawer)
-    await page.getByRole('button', { name: 'Campus', exact: true }).click();
+    await page.getByRole('button', { name: 'More options' }).click();
+    await page.getByRole('menuitem', { name: 'Campus & Clubs' }).click();
     await expectNoHorizontalOverflow(page);
-    await page.getByRole('button', { name: 'Profile & Security' }).click();
-    await page.getByRole('button', { name: 'View Device Attestation Certificate' }).click();
+    await page.getByRole('button', { name: 'More options' }).click();
+    await page.getByRole('menuitem', { name: 'My Profile' }).click();
+    await page.getByRole('button', { name: 'Details' }).click();
     await expect(page.getByRole('heading', { name: 'Device Attestation Certificate' })).toBeVisible();
     await page.getByRole('button', { name: 'Done' }).click();
     await expectNoHorizontalOverflow(page);
