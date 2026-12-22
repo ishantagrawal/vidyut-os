@@ -139,6 +139,8 @@ export async function enqueueOfflineMutation({ url, method = 'POST', headers = {
       if (value != null) normalizedHeaders[key] = String(value);
     });
   }
+  delete normalizedHeaders.Authorization;
+  delete normalizedHeaders.authorization;
 
   const existingIdempotencyKey = normalizedHeaders['X-Idempotency-Key']
     || normalizedHeaders['x-idempotency-key'];

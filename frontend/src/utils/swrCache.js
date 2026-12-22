@@ -1,3 +1,5 @@
+import { getSessionToken, getStoredUserRaw } from './sessionStorage';
+
 const SWR_STORAGE_PREFIX = 'vidyut_swr_v1::';
 const SWR_IDB_NAME = 'vidyut_swr_cache_v1';
 const SWR_IDB_STORE = 'entries';
@@ -37,12 +39,8 @@ export function getActiveCampusScope() {
 
 export function getActiveSessionScope() {
   try {
-    const token = localStorage.getItem('vidyut_session_token')
-      || sessionStorage.getItem('vidyut_session_token')
-      || '';
-    const rawUser = localStorage.getItem('vidyut_user')
-      || sessionStorage.getItem('vidyut_user')
-      || '';
+    const token = getSessionToken() || '';
+    const rawUser = getStoredUserRaw() || '';
     let userTag = 'anon';
     if (rawUser) {
       const parsed = JSON.parse(rawUser);

@@ -866,24 +866,27 @@ def test_out_of_window_ble_timestamp_replay_rejected(security_env: _AsgiClient):
     client = security_env
     faculty = _auth_headers("FAC_CSE01")
 
-    # Bind distinct ECDSA keys directly into attendance_v2_student_devices for U23CS001 and U23CS002
+    # Bind distinct ECDSA keys & BLE HMAC secrets into attendance_v2_student_devices for U23CS001 and U23CS002
     key1 = ec.generate_private_key(ec.SECP256R1())
     key2 = ec.generate_private_key(ec.SECP256R1())
+    ble_secret_1 = b"B" * 32
+    ble_secret_2 = b"C" * 32
     conn = main.get_conn()
     try:
-        for sid, key, kid in (
-            ("U23CS001", key1, "kid-replay-1"),
-            ("U23CS002", key2, "kid-replay-2"),
+        for sid, key, kid, ble_sec in (
+            ("U23CS001", key1, "kid-replay-1", ble_secret_1),
+            ("U23CS002", key2, "kid-replay-2", ble_secret_2),
         ):
+            enc_ble = main._embedding_cipher().encrypt(ble_sec).decode("ascii")
             main.db_exec(
                 conn,
                 """
                 INSERT INTO attendance_v2_student_devices (
                     college_id, student_id, webauthn_credential_id, public_key_cbor,
                     sign_count, reference_face_embedding_enc, ble_secret_enc, locked_at, approved_by
-                ) VALUES ('SVNIT', ?, ?, ?, 0, 'mock-emb', '', ?, 'ONBOARD_01')
+                ) VALUES ('SVNIT', ?, ?, ?, 0, 'mock-emb', ?, ?, 'ONBOARD_01')
                 """,
-                (sid, kid, _spki_b64url(key), datetime.now(timezone.utc).isoformat()),
+                (sid, kid, _spki_b64url(key), enc_ble, datetime.now(timezone.utc).isoformat()),
             )
         conn.commit()
     finally:
@@ -904,17 +907,42 @@ def test_out_of_window_ble_timestamp_replay_rejected(security_env: _AsgiClient):
     sess = started.json()
     session_id = sess["id"]
     session_nonce = sess["session_nonce"]
+    ble_nonce = sess["ble_nonce"]
+    room_code = sess["room_code"]
     session_start = datetime.fromisoformat(sess["started_at"].replace("Z", "+00:00"))
     session_expires = datetime.fromisoformat(sess["expires_at"].replace("Z", "+00:00"))
 
-    def make_signed_det(student_id: str, ble_roll_id: int, key: ec.EllipticCurvePrivateKey, captured_at: str):
+    conn = main.get_conn()
+    try:
+        bcn = main.db_exec(
+            conn,
+            "SELECT room_secret_enc FROM attendance_v2_beacons WHERE college_id = 'SVNIT' AND id = 'BCN_CLASS_101'",
+        ).fetchone()
+        room_secret = bytes.fromhex(
+            main._beacon_signing_cipher().decrypt(bcn["room_secret_enc"].encode("ascii")).decode("ascii")
+        )
+    finally:
+        conn.close()
+
+    import hashlib as _hashlib
+    import hmac as _hmac
+    import attendance_v2 as _av2
+
+    def make_signed_det(student_id: str, ble_roll_id: int, key: ec.EllipticCurvePrivateKey, ble_sec: bytes, captured_at: str):
         message = "|".join(
             (session_id, session_nonce, student_id, student_id, "-65", captured_at)
         )
+        proof = _hmac.new(
+            ble_sec,
+            bytes.fromhex(ble_nonce) + int(ble_roll_id).to_bytes(4, "big"),
+            _hashlib.sha256,
+        ).hexdigest()[:16]
         return {
             "student_id": student_id,
             "roll_no": student_id,
             "ble_roll_id": ble_roll_id,
+            "ble_nonce": ble_nonce,
+            "ble_proof": proof,
             "rssi": -65,
             "captured_at": captured_at,
             "device_sig": _sign_ecdsa(key, message),
@@ -927,19 +955,38 @@ def test_out_of_window_ble_timestamp_replay_rejected(security_env: _AsgiClient):
     future_skew = (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat()
     valid_in_window = (session_start + timedelta(seconds=1)).isoformat()
 
+    detections = [
+        make_signed_det("U23CS001", 1001, key1, ble_secret_1, stale_before),
+        make_signed_det("U23CS001", 1001, key1, ble_secret_1, stale_after_exp),
+        make_signed_det("U23CS002", 1002, key2, ble_secret_2, future_skew),
+        make_signed_det("U23CS001", 1001, key1, ble_secret_1, valid_in_window),
+    ]
+    esp_batch_sig = _av2._reverse_beacon_batch_signature(
+        room_secret,
+        room_code,
+        session_nonce,
+        [_av2.EspReverseBeaconDetection(**d) for d in detections],
+    )
+
+    # Unsigned complete payload with detections must be rejected (403)
+    unsigned_res = client.post(
+        f"/api/attendance/sessions/{session_id}/complete",
+        headers=faculty,
+        json={"session_id": session_id, "beacons_mask": 0b111, "detections": detections},
+    )
+    assert unsigned_res.status_code == 403
+
     # Submit stale / out-of-window packets + 1 valid packet for U23CS001, and only future-skew for U23CS002
     res = client.post(
         f"/api/attendance/sessions/{session_id}/complete",
         headers=faculty,
         json={
             "session_id": session_id,
+            "room_code": room_code,
+            "session_nonce": session_nonce,
+            "esp_batch_sig": esp_batch_sig,
             "beacons_mask": 0b111,
-            "detections": [
-                make_signed_det("U23CS001", 1001, key1, stale_before),
-                make_signed_det("U23CS001", 1001, key1, stale_after_exp),
-                make_signed_det("U23CS002", 1002, key2, future_skew),
-                make_signed_det("U23CS001", 1001, key1, valid_in_window),
-            ],
+            "detections": detections,
         },
     )
     assert res.status_code == 200

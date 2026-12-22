@@ -36,10 +36,16 @@ import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.PublicKey;
+import java.security.SecureRandom;
 import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
 import java.security.spec.ECGenParameterSpec;
 import java.util.Arrays;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.crypto.Cipher;
@@ -68,6 +74,9 @@ public class HardwareAuthPlugin extends Plugin {
     private static final byte[] BLE_KEY_INFO = "vidyut-attendance-ble-key-v1".getBytes(StandardCharsets.UTF_8);
     private BluetoothLeAdvertiser bleAdvertiser;
     private AdvertiseCallback advertiseCallback;
+    private final ExecutorService bleExecutor = Executors.newSingleThreadExecutor();
+    private final Object broadcastMonitor = new Object();
+    private final AtomicBoolean broadcastCancelled = new AtomicBoolean(false);
 
     @PluginMethod
     public void generateKeyPair(PluginCall call) {
@@ -276,6 +285,199 @@ public class HardwareAuthPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void broadcastAttendanceProof(PluginCall call) {
+        if (!hasAllBlePermissions()) {
+            requestPermissionForAlias("bleAdvertise", call, "broadcastProofPermissionCallback");
+            return;
+        }
+        broadcastAttendanceProofNow(call);
+    }
+
+    @PermissionCallback
+    private void broadcastProofPermissionCallback(PluginCall call) {
+        if (!hasAllBlePermissions()) {
+            call.reject("Bluetooth permissions (Nearby devices: advertise, scan, connect) were not granted.");
+            return;
+        }
+        broadcastAttendanceProofNow(call);
+    }
+
+    @PluginMethod
+    public void broadcastIosAttendanceProof(PluginCall call) {
+        call.reject("iOS attendance proof broadcast is not supported on Android.");
+    }
+
+    private void broadcastAttendanceProofNow(PluginCall call) {
+        final byte[] nonce;
+        final long rollId;
+        final int jitterMs;
+        final int durationMs;
+        try {
+            if (!hasAllBlePermissions()) {
+                call.reject("Bluetooth permissions (BLUETOOTH_ADVERTISE/SCAN/CONNECT) are required.");
+                return;
+            }
+            nonce = decodeHex(call.getString("nonce", ""));
+            long rawRollId = call.getLong("rollId", -1L);
+            if (rawRollId < 0) {
+                rawRollId = call.getLong("roll_id", -1L);
+            }
+            rollId = rawRollId;
+            if (nonce.length != 4 || rollId < 0 || rollId > 0xffffffffL) {
+                Arrays.fill(nonce, (byte) 0);
+                call.reject("A 4-byte nonce and unsigned 32-bit roll ID are required.");
+                return;
+            }
+            jitterMs = Math.max(0, Math.min(10000, call.getInt("jitterMs", 3500)));
+            durationMs = Math.max(500, Math.min(15000, call.getInt("durationMs", 5000)));
+            BluetoothManager manager = (BluetoothManager) getContext()
+                    .getSystemService(Context.BLUETOOTH_SERVICE);
+            BluetoothAdapter adapter = manager == null ? null : manager.getAdapter();
+            if (adapter == null) {
+                Arrays.fill(nonce, (byte) 0);
+                call.reject("Bluetooth adapter is unavailable on this Android device.");
+                return;
+            }
+            if (!adapter.isEnabled()) {
+                Arrays.fill(nonce, (byte) 0);
+                call.reject("Bluetooth is turned off. Enable Bluetooth and try again.");
+                return;
+            }
+            bleAdvertiser = adapter.getBluetoothLeAdvertiser();
+            if (bleAdvertiser == null) {
+                Arrays.fill(nonce, (byte) 0);
+                call.reject("BLE advertising is unavailable on this device (multipleAdvertisementSupported="
+                        + adapter.isMultipleAdvertisementSupported() + ").");
+                return;
+            }
+        } catch (Exception error) {
+            call.reject("The attendance BLE broadcast parameters are invalid: " + error.getMessage(), error);
+            return;
+        }
+
+        bleExecutor.execute(() -> {
+            byte[] hmacInput = null;
+            byte[] digest = null;
+            byte[] packet = null;
+            try {
+                stopBleAdvertisingNow();
+                broadcastCancelled.set(false);
+                int jitterDelayMs = jitterMs > 0 ? new SecureRandom().nextInt(jitterMs + 1) : 0;
+                if (jitterDelayMs > 0 && !sleepWithCancel(jitterDelayMs)) {
+                    call.reject("The attendance BLE broadcast was cancelled.");
+                    return;
+                }
+
+                ByteBuffer message = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN);
+                message.put(nonce);
+                message.putInt((int) rollId);
+                hmacInput = message.array();
+
+                Key key = loadKeyStore().getKey(BLE_HMAC_ALIAS, null);
+                if (key == null) {
+                    call.reject("The device BLE proof key is not enrolled.");
+                    return;
+                }
+                Mac mac = Mac.getInstance("HmacSHA256");
+                mac.init(key);
+                digest = mac.doFinal(hmacInput);
+                Arrays.fill(hmacInput, (byte) 0);
+
+                packet = new byte[16];
+                packet[0] = (byte) 0x56;
+                packet[1] = (byte) 0x4f;
+                packet[2] = nonce[0];
+                packet[3] = nonce[1];
+                packet[4] = (byte) ((rollId >>> 24) & 0xff);
+                packet[5] = (byte) ((rollId >>> 16) & 0xff);
+                packet[6] = (byte) ((rollId >>> 8) & 0xff);
+                packet[7] = (byte) (rollId & 0xff);
+                System.arraycopy(digest, 0, packet, 8, 8);
+                Arrays.fill(digest, (byte) 0);
+
+                ByteBuffer uuidBuf = ByteBuffer.wrap(packet).order(ByteOrder.BIG_ENDIAN);
+                UUID serviceUuid = new UUID(uuidBuf.getLong(), uuidBuf.getLong());
+                Arrays.fill(packet, (byte) 0);
+
+                AdvertiseSettings settings = new AdvertiseSettings.Builder()
+                        .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                        .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+                        .setConnectable(false)
+                        .setTimeout(0)
+                        .build();
+                AdvertiseData data = new AdvertiseData.Builder()
+                        .setIncludeDeviceName(false)
+                        .setIncludeTxPowerLevel(false)
+                        .addServiceUuid(new ParcelUuid(serviceUuid))
+                        .build();
+
+                final CountDownLatch startLatch = new CountDownLatch(1);
+                final AtomicBoolean startOk = new AtomicBoolean(false);
+                final String[] startError = new String[1];
+                advertiseCallback = new AdvertiseCallback() {
+                    @Override
+                    public void onStartFailure(int errorCode) {
+                        String reason = describeAdvertiseError(errorCode);
+                        android.util.Log.e("HardwareAuthPlugin", "BLE broadcastAttendanceProof failed: " + reason);
+                        startError[0] = "BLE advertising failed to start: " + reason + " (code " + errorCode + ").";
+                        startLatch.countDown();
+                    }
+
+                    @Override
+                    public void onStartSuccess(AdvertiseSettings appliedSettings) {
+                        startOk.set(true);
+                        startLatch.countDown();
+                    }
+                };
+                bleAdvertiser.startAdvertising(settings, data, advertiseCallback);
+                if (!startLatch.await(5, TimeUnit.SECONDS)) {
+                    stopBleAdvertisingNow();
+                    call.reject("Native BLE advertising timed out waiting for Android BluetoothLeAdvertiser.");
+                    return;
+                }
+                if (!startOk.get()) {
+                    stopBleAdvertisingNow();
+                    call.reject(startError[0] != null ? startError[0] : "BLE advertising failed to start.");
+                    return;
+                }
+
+                sleepWithCancel(durationMs);
+                stopBleAdvertisingNow();
+
+                JSObject result = new JSObject();
+                result.put("started", true);
+                result.put("completed", !broadcastCancelled.get());
+                call.resolve(result);
+            } catch (SecurityException secError) {
+                stopBleAdvertisingNow();
+                call.reject("Bluetooth permission denied while starting BLE advertising: " + secError.getMessage(), secError);
+            } catch (Exception error) {
+                stopBleAdvertisingNow();
+                call.reject("The attendance BLE proof broadcast failed: " + error.getMessage(), error);
+            } finally {
+                Arrays.fill(nonce, (byte) 0);
+                if (hmacInput != null) Arrays.fill(hmacInput, (byte) 0);
+                if (digest != null) Arrays.fill(digest, (byte) 0);
+                if (packet != null) Arrays.fill(packet, (byte) 0);
+            }
+        });
+    }
+
+    private boolean sleepWithCancel(long millis) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + Math.max(0L, millis);
+        synchronized (broadcastMonitor) {
+            while (!broadcastCancelled.get()) {
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0L) {
+                    return true;
+                }
+                broadcastMonitor.wait(remaining);
+            }
+            return false;
+        }
+    }
+
+    @PluginMethod
     public void startBleAdvertising(PluginCall call) {
         if (!hasAllBlePermissions()) {
             requestPermissionForAlias("bleAdvertise", call, "bleAdvertisePermissionCallback");
@@ -374,6 +576,10 @@ public class HardwareAuthPlugin extends Plugin {
     }
 
     private void stopBleAdvertisingNow() {
+        broadcastCancelled.set(true);
+        synchronized (broadcastMonitor) {
+            broadcastMonitor.notifyAll();
+        }
         if (bleAdvertiser != null && advertiseCallback != null) {
             try {
                 bleAdvertiser.stopAdvertising(advertiseCallback);
@@ -429,6 +635,7 @@ public class HardwareAuthPlugin extends Plugin {
     @Override
     protected void handleOnDestroy() {
         stopBleAdvertisingNow();
+        bleExecutor.shutdownNow();
         super.handleOnDestroy();
     }
 }

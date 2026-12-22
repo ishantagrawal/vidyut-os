@@ -379,7 +379,7 @@ class EcdsaDeviceKeyFlowTests(unittest.TestCase):
         self.assertTrue(android_token.get("success"))
         self.assertEqual(android_token.get("roll_id"), expected_roll_id)
 
-        # 2. Issue iOS Reverse-BLE token and verify stored roll_id
+        # 2. Issue iOS Reverse-BLE token with a freshly captured image and verify stored roll_id & TTL <= 15s
         ios_token = attendance_v2.issue_ios_ble_token(
             "SES-1",
             attendance_v2.ReverseBleCheckInInput(
@@ -390,13 +390,55 @@ class EcdsaDeviceKeyFlowTests(unittest.TestCase):
                     "signature": checkin_sig,
                     "type": "ecdsa-device-key",
                 },
-                live_image_base64="A" * 128,
+                live_image_base64="B" * 128,
+                liveness={"blink_ear_curve": [0.35, 0.12, 0.34], "rgb_reflection_delta": 0.08},
             ),
             self._make_request("/api/attendance/sessions/SES-1/ios-ble-token"),
         )
         self.assertTrue(ios_token.get("success"))
         self.assertEqual(ios_token.get("roll_id"), expected_roll_id)
         self.assertTrue(ios_token.get("attendance_token"))
+        self.assertLessEqual(
+            ios_token["expires_at"] - int(attendance_v2._now().timestamp()),
+            16,
+        )
+
+        # Replaying identical face image bytes must be rejected
+        with self.assertRaises(HTTPException) as replay_err:
+            attendance_v2.issue_ios_ble_token(
+                "SES-1",
+                attendance_v2.ReverseBleCheckInInput(
+                    session_nonce=self.session_nonce,
+                    credential={
+                        "id": "vidyut-enroll-alpha",
+                        "key_id": key_id,
+                        "signature": checkin_sig,
+                        "type": "ecdsa-device-key",
+                    },
+                    live_image_base64="A" * 128,
+                ),
+                self._make_request("/api/attendance/sessions/SES-1/ios-ble-token"),
+            )
+        self.assertEqual(replay_err.exception.status_code, 403)
+
+        # Flat blink EAR liveness curve must be rejected
+        with self.assertRaises(HTTPException) as liveness_err:
+            attendance_v2.issue_android_ble_nonce(
+                "SES-1",
+                attendance_v2.ReverseBleCheckInInput(
+                    session_nonce=self.session_nonce,
+                    credential={
+                        "id": "vidyut-enroll-alpha",
+                        "key_id": key_id,
+                        "signature": checkin_sig,
+                        "type": "ecdsa-device-key",
+                    },
+                    live_image_base64="C" * 128,
+                    liveness={"blink_ear_curve": [0.25, 0.25, 0.25], "rgb_reflection_delta": 0.05},
+                ),
+                self._make_request("/api/attendance/sessions/SES-1/android-ble-nonce"),
+            )
+        self.assertEqual(liveness_err.exception.status_code, 403)
 
         # 3. Verify ESP32 Reverse-BLE batch matches deterministic roll_id
         nonce_bytes = bytes.fromhex(android_token["session_nonce"])

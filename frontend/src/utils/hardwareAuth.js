@@ -1,14 +1,11 @@
-import { attendanceUuidFromProof } from './reverseBle.ts';
-import { registerPlugin } from '@capacitor/core';
 import { apiFetch } from '../api';
 import {
+  HardwareAuth,
   ensureDeviceKey,
   getActiveDeviceKey,
   getDeviceKeyMetadata,
   signChallenge,
 } from './deviceKey.js';
-
-const HardwareAuth = registerPlugin('HardwareAuth');
 
 export async function getHardwarePublicKey() {
   const result = await HardwareAuth.generateKeyPair();
@@ -131,135 +128,158 @@ export async function stopBleAdvertising() {
   await HardwareAuth.stopBleAdvertising();
 }
 
-function waitWithAbort(ms, signal) {
-  if (signal?.aborted) {
-    return Promise.reject(new DOMException('BLE broadcast cancelled.', 'AbortError'));
+export async function broadcastAttendanceForFiveSeconds(nonce, rollId, { onStatus, signal } = {}) {
+  if (!/^[\da-f]{8}$/i.test(String(nonce || ''))) {
+    throw new Error('The active attendance session nonce must be 4 bytes.');
   }
-  return new Promise((resolve, reject) => {
-    let onAbort;
-    const timerId = window.setTimeout(() => {
-      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    if (signal) {
-      onAbort = () => {
-        window.clearTimeout(timerId);
+  if (!Number.isInteger(rollId) || rollId < 0 || rollId > 0xffffffff) {
+    throw new Error('The student roll ID must be an unsigned 32-bit integer.');
+  }
+  if (signal?.aborted) {
+    throw new DOMException('BLE broadcast cancelled.', 'AbortError');
+  }
+  onStatus?.({ stage: 'starting_advertising', sessionNonce: nonce, rollId, started: false });
+
+  let remainingSeconds = 5;
+  let countdownTimerId;
+  let abortHandler;
+  try {
+    const broadcastPromise = HardwareAuth.broadcastAttendanceProof({
+      nonce,
+      rollId,
+      jitterMs: 3500,
+      durationMs: 5000,
+    });
+    const abortPromise = new Promise((_, reject) => {
+      if (!signal) return;
+      abortHandler = () => {
+        void stopBleAdvertising().catch(() => {});
         reject(new DOMException('BLE broadcast cancelled.', 'AbortError'));
       };
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-  });
-}
+      signal.addEventListener('abort', abortHandler, { once: true });
+    });
 
-export async function broadcastAttendanceForFiveSeconds(nonce, rollId, { onStatus, signal } = {}) {
-  onStatus?.({ stage: 'computing_proof', sessionNonce: nonce, rollId, started: false });
-  const delay = Math.floor(Math.random() * 1501);
-  await waitWithAbort(delay, signal);
-  const proof = await computeBleAttendanceProof(nonce, rollId);
-  const proofBytes = Uint8Array.from(proof.match(/.{2}/g) ?? [], (byte) => Number.parseInt(byte, 16));
-  const nonceBytes = Uint8Array.from(nonce.match(/.{2}/g) ?? [], (byte) => Number.parseInt(byte, 16));
-  const uuid = attendanceUuidFromProof(nonceBytes, rollId, proofBytes);
-  onStatus?.({ stage: 'starting_advertising', sessionNonce: nonce, rollId, uuid, started: false });
-  let advResult;
-  try {
-    advResult = await startBleAdvertising(uuid);
+    onStatus?.({
+      stage: 'advertising',
+      sessionNonce: nonce,
+      rollId,
+      remainingSeconds,
+      started: true,
+    });
+    countdownTimerId = window.setInterval(() => {
+      remainingSeconds = Math.max(1, remainingSeconds - 1);
+      onStatus?.({
+        stage: 'advertising',
+        sessionNonce: nonce,
+        rollId,
+        remainingSeconds,
+        started: true,
+      });
+    }, 1000);
+
+    const result = await (signal ? Promise.race([broadcastPromise, abortPromise]) : broadcastPromise);
+    onStatus?.({
+      stage: 'completed',
+      sessionNonce: nonce,
+      rollId,
+      remainingSeconds: 0,
+      started: Boolean(result?.started ?? true),
+    });
+    return {
+      started: Boolean(result?.started ?? true),
+      completed: Boolean(result?.completed ?? true),
+    };
   } catch (advError) {
     onStatus?.({
       stage: 'error',
       sessionNonce: nonce,
       rollId,
-      uuid,
       started: false,
-      error: advError?.message || 'BLE advertising failed to start.'
+      error: advError?.message || 'BLE advertising failed to start.',
     });
     throw advError;
-  }
-  let remainingSeconds = 5;
-  try {
-    while (remainingSeconds > 0) {
-      onStatus?.({
-        stage: 'advertising',
-        sessionNonce: nonce,
-        rollId,
-        uuid: advResult.uuid || uuid,
-        remainingSeconds,
-        started: Boolean(advResult.started)
-      });
-      await waitWithAbort(1000, signal);
-      remainingSeconds -= 1;
-    }
   } finally {
-    await stopBleAdvertising().catch(() => {});
+    if (countdownTimerId !== undefined) window.clearInterval(countdownTimerId);
+    if (signal && abortHandler) signal.removeEventListener('abort', abortHandler);
   }
-  onStatus?.({
-    stage: 'completed',
-    sessionNonce: nonce,
-    rollId,
-    uuid: advResult.uuid || uuid,
-    remainingSeconds: 0,
-    started: Boolean(advResult.started)
-  });
-  return { uuid: advResult.uuid || uuid, started: Boolean(advResult.started) };
 }
 
 export async function broadcastIosAttendanceForFiveSeconds(sessionNonce, rollId, attendanceToken, { onStatus, signal } = {}) {
-  if (!/^[\da-f]{8}$/i.test(sessionNonce)) {
+  if (!/^[\da-f]{8}$/i.test(String(sessionNonce || ''))) {
     throw new Error('The active attendance session nonce must be 4 bytes.');
   }
-  if (!/^[\da-f]{16}$/i.test(attendanceToken)) {
+  if (!/^[\da-f]{16}$/i.test(String(attendanceToken || ''))) {
     throw new Error('The server-issued attendance token must be 8 bytes.');
   }
-  onStatus?.({ stage: 'computing_proof', sessionNonce, rollId, started: false });
-  const nonceBytes = Uint8Array.from(
-    sessionNonce.match(/.{2}/g),
-    (byte) => Number.parseInt(byte, 16)
-  );
-  const tokenBytes = Uint8Array.from(
-    attendanceToken.match(/.{2}/g),
-    (byte) => Number.parseInt(byte, 16)
-  );
-  const uuid = attendanceUuidFromProof(nonceBytes, rollId, tokenBytes);
-  const delay = Math.floor(Math.random() * 1501);
-  await waitWithAbort(delay, signal);
-  onStatus?.({ stage: 'starting_advertising', sessionNonce, rollId, uuid, started: false });
-  let advResult;
+  if (!Number.isInteger(rollId) || rollId < 0 || rollId > 0xffffffff) {
+    throw new Error('The student roll ID must be an unsigned 32-bit integer.');
+  }
+  if (signal?.aborted) {
+    throw new DOMException('BLE broadcast cancelled.', 'AbortError');
+  }
+  onStatus?.({ stage: 'starting_advertising', sessionNonce, rollId, started: false });
+
+  let remainingSeconds = 5;
+  let countdownTimerId;
+  let abortHandler;
   try {
-    advResult = await startBleAdvertising(uuid);
+    const broadcastPromise = HardwareAuth.broadcastIosAttendanceProof({
+      sessionNonce,
+      rollId,
+      attendanceToken,
+      jitterMs: 3500,
+      durationMs: 5000,
+    });
+    const abortPromise = new Promise((_, reject) => {
+      if (!signal) return;
+      abortHandler = () => {
+        void stopBleAdvertising().catch(() => {});
+        reject(new DOMException('BLE broadcast cancelled.', 'AbortError'));
+      };
+      signal.addEventListener('abort', abortHandler, { once: true });
+    });
+
+    onStatus?.({
+      stage: 'advertising',
+      sessionNonce,
+      rollId,
+      remainingSeconds,
+      started: true,
+    });
+    countdownTimerId = window.setInterval(() => {
+      remainingSeconds = Math.max(1, remainingSeconds - 1);
+      onStatus?.({
+        stage: 'advertising',
+        sessionNonce,
+        rollId,
+        remainingSeconds,
+        started: true,
+      });
+    }, 1000);
+
+    const result = await (signal ? Promise.race([broadcastPromise, abortPromise]) : broadcastPromise);
+    onStatus?.({
+      stage: 'completed',
+      sessionNonce,
+      rollId,
+      remainingSeconds: 0,
+      started: Boolean(result?.started ?? true),
+    });
+    return {
+      started: Boolean(result?.started ?? true),
+      completed: Boolean(result?.completed ?? true),
+    };
   } catch (advError) {
     onStatus?.({
       stage: 'error',
       sessionNonce,
       rollId,
-      uuid,
       started: false,
-      error: advError?.message || 'BLE advertising failed to start.'
+      error: advError?.message || 'BLE advertising failed to start.',
     });
     throw advError;
-  }
-  let remainingSeconds = 5;
-  try {
-    while (remainingSeconds > 0) {
-      onStatus?.({
-        stage: 'advertising',
-        sessionNonce,
-        rollId,
-        uuid: advResult.uuid || uuid,
-        remainingSeconds,
-        started: Boolean(advResult.started)
-      });
-      await waitWithAbort(1000, signal);
-      remainingSeconds -= 1;
-    }
   } finally {
-    await stopBleAdvertising().catch(() => {});
+    if (countdownTimerId !== undefined) window.clearInterval(countdownTimerId);
+    if (signal && abortHandler) signal.removeEventListener('abort', abortHandler);
   }
-  onStatus?.({
-    stage: 'completed',
-    sessionNonce,
-    rollId,
-    uuid: advResult.uuid || uuid,
-    remainingSeconds: 0,
-    started: Boolean(advResult.started)
-  });
-  return { uuid: advResult.uuid || uuid, started: Boolean(advResult.started) };
 }

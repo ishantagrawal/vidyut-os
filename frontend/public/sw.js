@@ -1,4 +1,5 @@
-const CACHE_NAME = 'vidyut-shell-v3';
+const CACHE_NAME = 'vidyut-shell-v4';
+const MODEL_CACHE_NAME = 'vidyut-ml-models-v1';
 const SHELL_URLS = [
   '/',
   '/app',
@@ -21,7 +22,7 @@ self.addEventListener('activate', (event) => {
     caches.keys()
       .then((keys) => Promise.all(
         keys
-          .filter((key) => key !== CACHE_NAME)
+          .filter((key) => key !== CACHE_NAME && key !== MODEL_CACHE_NAME)
           .map((key) => caches.delete(key)),
       ))
       .then(() => self.clients.claim()),
@@ -31,9 +32,15 @@ self.addEventListener('activate', (event) => {
 function isStaticShellAsset(pathname) {
   return (
     pathname.startsWith('/assets/')
-    || pathname.startsWith('/models/')
     || pathname === '/manifest.json'
-    || /\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|woff2?|wasm|onnx|data|task)$/i.test(pathname)
+    || /\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|woff2?)$/i.test(pathname)
+  );
+}
+
+function isModelRuntimeAsset(pathname) {
+  return (
+    pathname.startsWith('/models/')
+    || /\.(?:wasm|onnx|data|task)$/i.test(pathname)
   );
 }
 
@@ -64,6 +71,25 @@ self.addEventListener('fetch', (event) => {
           status: 503,
           headers: { 'Content-Type': 'text/plain' },
         });
+      }),
+    );
+    return;
+  }
+
+  if (isModelRuntimeAsset(url.pathname)) {
+    event.respondWith(
+      caches.open(MODEL_CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match(request);
+        if (cached) return cached;
+        try {
+          const live = await fetch(request);
+          if (live && live.ok) {
+            cache.put(request, live.clone()).catch(() => {});
+          }
+          return live;
+        } catch {
+          return new Response('', { status: 504 });
+        }
       }),
     );
     return;

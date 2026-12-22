@@ -6,6 +6,7 @@ import hmac
 import io
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -186,6 +187,13 @@ TABLES = {
             PRIMARY KEY (college_id, user_id)
         )
     """,
+    "attendance_v2_face_replay_hashes": """
+        CREATE TABLE IF NOT EXISTS attendance_v2_face_replay_hashes (
+            college_id TEXT NOT NULL, student_id TEXT NOT NULL,
+            image_sha256 TEXT NOT NULL, created_at TEXT NOT NULL,
+            PRIMARY KEY (college_id, student_id, image_sha256)
+        )
+    """,
 }
 
 INDEXES = (
@@ -349,6 +357,7 @@ class ReverseBleCheckInInput(BaseModel):
     session_nonce: str = Field(min_length=16, max_length=128)
     credential: dict
     live_image_base64: str = Field(min_length=100, max_length=6_000_000)
+    liveness: Optional[dict] = Field(default=None)
 
 def _now():
     return datetime.now(timezone.utc)
@@ -2579,14 +2588,73 @@ def issue_android_ble_nonce(session_id: str, body: ReverseBleCheckInInput, reque
     return _issue_reverse_ble_token(session_id, body, request, ios=False)
 
 
+def _validate_optional_liveness_metrics(liveness: Optional[dict]) -> None:
+    if liveness is None:
+        return
+    if not isinstance(liveness, dict):
+        raise HTTPException(status_code=422, detail="Invalid liveness payload.")
+    if "blink_ear_curve" in liveness and liveness["blink_ear_curve"] is not None:
+        curve = liveness["blink_ear_curve"]
+        if not isinstance(curve, list) or len(curve) < 2:
+            raise HTTPException(status_code=403, detail="Face liveness blink check failed.")
+        try:
+            values = [float(item) for item in curve if not isinstance(item, bool)]
+        except (TypeError, ValueError) as error:
+            raise HTTPException(status_code=403, detail="Face liveness blink check failed.") from error
+        if len(values) != len(curve) or any(not math.isfinite(val) for val in values):
+            raise HTTPException(status_code=403, detail="Face liveness blink check failed.")
+        mean = sum(values) / len(values)
+        variance = sum((val - mean) ** 2 for val in values) / len(values)
+        if variance <= 0 or (max(values) - min(values)) < 0.05:
+            raise HTTPException(status_code=403, detail="Face liveness blink variance check failed.")
+    if "rgb_reflection_delta" in liveness and liveness["rgb_reflection_delta"] is not None:
+        raw_delta = liveness["rgb_reflection_delta"]
+        if isinstance(raw_delta, bool):
+            raise HTTPException(status_code=403, detail="Face liveness reflection check failed.")
+        try:
+            delta = float(raw_delta)
+        except (TypeError, ValueError) as error:
+            raise HTTPException(status_code=403, detail="Face liveness reflection check failed.") from error
+        if not math.isfinite(delta) or delta <= 0.0:
+            raise HTTPException(status_code=403, detail="Face liveness reflection check failed.")
+
+
+def _check_and_record_checkin_image_hash(conn, backend, college_id: str, student_id: str, image_sha256: str) -> None:
+    student_upper = str(student_id or "").strip().upper()
+    existing = backend["db_exec"](
+        conn,
+        """
+        SELECT 1 FROM attendance_v2_face_replay_hashes
+        WHERE college_id = ? AND UPPER(student_id) = ? AND image_sha256 = ?
+        """,
+        (college_id, student_upper, image_sha256),
+    ).fetchone()
+    if existing:
+        raise HTTPException(
+            status_code=403,
+            detail="This face image was already used. Capture a live image and try again.",
+        )
+    backend["db_exec"](
+        conn,
+        """
+        INSERT INTO attendance_v2_face_replay_hashes
+            (college_id, student_id, image_sha256, created_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (college_id, student_upper, image_sha256, _now_text()),
+    )
+
+
 def _issue_reverse_ble_token(session_id, body, request, ios):
     student = _require_roles(request, "Student")
     backend = request.app.state.attendance_v2_backend
     college_id = backend["ACTIVE_COLLEGE_ID"].get()
     conn = backend["get_conn"]()
     live_image = body.live_image_base64
+    image_sha256 = hashlib.sha256(live_image.encode("utf-8")).hexdigest()
     body.live_image_base64 = ""
     try:
+        _validate_optional_liveness_metrics(getattr(body, "liveness", None))
         session = _get_session(conn, backend, session_id)
         if session["status"] != "OPEN" or _session_expired(session):
             raise HTTPException(status_code=409, detail="This attendance session is closed.")
@@ -2678,9 +2746,10 @@ def _issue_reverse_ble_token(session_id, body, request, ios):
         del candidate, candidate_bytes, embedding_enc
         if not matched:
             raise HTTPException(status_code=403, detail="Face verification did not match the enrolled reference.")
+        _check_and_record_checkin_image_hash(conn, backend, college_id, student["user_id"], image_sha256)
 
         now = _now()
-        expires_at = min(now + timedelta(seconds=90), ble_nonce_expiry)
+        expires_at = min(now + timedelta(seconds=15), ble_nonce_expiry)
         created_at = _now_text()
         token = None
         if ios:
@@ -3151,27 +3220,42 @@ def _valid_reverse_beacon_device_signature(conn, backend, student, session, dete
 
 
 def _valid_reverse_beacon_ble_proof(conn, backend, college_id, student, session, detection):
-    if not detection.ble_proof:
-        return True
+    if not detection.ble_proof or not detection.ble_nonce or detection.ble_roll_id is None:
+        return False
     try:
         roll_id = int(detection.ble_roll_id)
-        nonce = bytes.fromhex(detection.ble_nonce or "")
+        nonce = bytes.fromhex(detection.ble_nonce)
         proof = bytes.fromhex(detection.ble_proof)
         expected_nonce = bytes.fromhex(str(session.get("ble_nonce") or ""))
     except (TypeError, ValueError):
         return False
     if len(nonce) != 4 or len(proof) != 8 or nonce != expected_nonce:
         return False
+    student_id_upper = str(student.get("student_id") or "").strip().upper()
     row = backend["db_exec"](
         conn,
         """
         SELECT ble_secret_enc FROM attendance_v2_student_devices
         WHERE college_id = ? AND UPPER(student_id) = ?
         """,
-        (college_id, str(student.get("student_id") or "").upper()),
+        (college_id, student_id_upper),
     ).fetchone()
-    if not row or not row["ble_secret_enc"]:
+    if not row:
         return False
+    if not row["ble_secret_enc"]:
+        token_hash = hashlib.sha256(proof).hexdigest()
+        now_text = _now_text()
+        consumed = backend["db_exec"](
+            conn,
+            """
+            UPDATE attendance_v2_ios_ble_tokens
+            SET consumed_at = ?
+            WHERE college_id = ? AND token_hash = ? AND session_id = ?
+              AND UPPER(student_id) = ? AND consumed_at IS NULL AND expires_at > ?
+            """,
+            (now_text, college_id, token_hash, session["id"], student_id_upper, now_text),
+        )
+        return consumed.rowcount == 1
     try:
         student_secret = backend["_embedding_cipher"]().decrypt(
             row["ble_secret_enc"].encode("ascii")
@@ -3180,6 +3264,48 @@ def _valid_reverse_beacon_ble_proof(conn, backend, college_id, student, session,
         return False
     expected_proof = _hmac_digest(student_secret, nonce + roll_id.to_bytes(4, "big"))[:8]
     return hmac.compare_digest(expected_proof, proof)
+
+
+def _record_relay_suspect_pair(
+    conn,
+    backend,
+    college_id: str,
+    session: dict,
+    student_a: str,
+    student_b: str,
+    rssi: int,
+    delta_seconds: float,
+) -> None:
+    reason = (
+        f"RELAY_SUSPECT_PAIR: {student_a} and {student_b} recorded identical "
+        f"RSSI {rssi} within {delta_seconds:.1f}s"
+    )
+    logger.warning(
+        "RELAY_SUSPECT_PAIR session=%s students=%s,%s rssi=%s delta_s=%.2f",
+        session.get("id"),
+        student_a,
+        student_b,
+        rssi,
+        delta_seconds,
+    )
+    backend["db_exec"](
+        conn,
+        """
+        INSERT INTO attendance_v2_record_audit
+            (college_id, tenant_id, id, session_id, student_id, previous_status,
+             new_status, reason, actor_id, created_at)
+        VALUES (?, ?, ?, ?, ?, NULL, 'PRESENT', ?, 'SYSTEM_RELAY_GUARD', ?)
+        """,
+        (
+            college_id,
+            str(session.get("tenant_id") or college_id),
+            _new_id("AUD"),
+            session["id"],
+            student_a,
+            reason,
+            _now_text(),
+        ),
+    )
 
 
 def _upsert_esp_reverse_detections(
@@ -3224,6 +3350,41 @@ def _upsert_esp_reverse_detections(
     skipped_count = 0
     already_present_count = 0
     seen_student_ids = set()
+    accepted_telemetry = []
+    flagged_relay_pairs = set()
+    existing_telemetry_rows = backend["db_exec"](
+        conn,
+        """
+        SELECT student_id, measured_rssi, marked_at
+        FROM attendance_v2_records
+        WHERE college_id = ? AND session_id = ?
+          AND UPPER(COALESCE(status, '')) = 'PRESENT'
+          AND method = 'ESP_REVERSE_BEACON'
+          AND measured_rssi IS NOT NULL
+        """,
+        (college_id, session["id"]),
+    ).fetchall()
+    for row in existing_telemetry_rows:
+        parsed_ts = _parse_time(row["marked_at"])
+        if parsed_ts and row["student_id"]:
+            accepted_telemetry.append(
+                (str(row["student_id"]).strip().upper(), int(row["measured_rssi"]), parsed_ts)
+            )
+
+    def _flag_relay_if_matching(sid: str, rssi_val: int, ts_val) -> None:
+        for prev_sid, prev_rssi, prev_ts in accepted_telemetry:
+            if prev_sid == sid or prev_rssi != rssi_val:
+                continue
+            delta_s = abs((ts_val - prev_ts).total_seconds())
+            if delta_s <= 8.0:
+                pair_key = tuple(sorted((sid, prev_sid)))
+                if pair_key not in flagged_relay_pairs:
+                    flagged_relay_pairs.add(pair_key)
+                    _record_relay_suspect_pair(
+                        conn, backend, college_id, session, sid, prev_sid, rssi_val, delta_s
+                    )
+        accepted_telemetry.append((sid, rssi_val, ts_val))
+
     for detection in detections:
         student = None
         student_id = str(detection.student_id or "").strip().upper()
@@ -3255,10 +3416,10 @@ def _upsert_esp_reverse_detections(
             or captured_at > now + timedelta(seconds=30)
             or (session_end and captured_at > session_end)
             or not has_required_device_sig
+            or not _valid_reverse_beacon_device_signature(conn, backend, student, session, detection)
             or not _valid_reverse_beacon_ble_proof(
                 conn, backend, college_id, student, session, detection
             )
-            or not _valid_reverse_beacon_device_signature(conn, backend, student, session, detection)
         ):
             skipped_count += 1
             continue
@@ -3295,6 +3456,7 @@ def _upsert_esp_reverse_detections(
                     college_id, session["id"], normalized_student_id,
                 ),
             )
+            _flag_relay_if_matching(normalized_student_id, detection.rssi, captured_at)
             synced_count += 1
             continue
         inserted = backend["db_exec"](
@@ -3311,6 +3473,7 @@ def _upsert_esp_reverse_detections(
             ),
         )
         if inserted.rowcount == 1:
+            _flag_relay_if_matching(normalized_student_id, detection.rssi, captured_at)
             synced_count += 1
         else:
             already_present_count += 1
@@ -3413,6 +3576,12 @@ def complete_reverse_beacon_session(
 
         if body.session_nonce and str(session.get("session_nonce") or "") != body.session_nonce:
             raise HTTPException(status_code=403, detail="The session nonce does not match this attendance session.")
+
+        if body.detections and (not body.esp_batch_sig or not body.session_nonce):
+            raise HTTPException(
+                status_code=403,
+                detail="Signed session_nonce and esp_batch_sig are required when submitting attendance detections.",
+            )
 
         if body.esp_batch_sig:
             if not body.session_nonce:

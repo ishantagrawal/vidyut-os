@@ -25,6 +25,8 @@ ROLL_NO = "101"
 FACULTY_ID = "FAC-1"
 ROOM_CODE = "Room-101"
 ROOM_SECRET = b"R" * 32
+STUDENT_BLE_SECRET = b"S" * 32
+BLE_NONCE = "deadbeef"
 
 
 class _Cursor:
@@ -77,6 +79,16 @@ def reverse_beacon():
     expires_at = (now + timedelta(minutes=10)).isoformat(timespec="seconds")
     fernet = Fernet(Fernet.generate_key())
     encrypted_secret = fernet.encrypt(ROOM_SECRET.hex().encode("ascii")).decode("ascii")
+    encrypted_student_ble_secret = fernet.encrypt(STUDENT_BLE_SECRET).decode("ascii")
+    raw_connection.execute(
+        """
+        INSERT INTO attendance_v2_student_devices
+            (college_id, student_id, webauthn_credential_id, public_key_cbor,
+             reference_face_embedding_enc, ble_secret_enc, locked_at, approved_by)
+        VALUES (?, ?, 'KEY-DEFAULT', 'pubkey-placeholder', 'encrypted-reference', ?, ?, 'FAC-1')
+        """,
+        (COLLEGE_ID, STUDENT_ID, encrypted_student_ble_secret, created_at),
+    )
     raw_connection.execute(
         """
         INSERT INTO attendance_v2_beacons
@@ -138,6 +150,7 @@ def reverse_beacon():
         "get_conn": lambda: connection,
         "db_exec": lambda conn, query, params=(): conn.exec(query, params),
         "_beacon_signing_cipher": lambda: fernet,
+        "_embedding_cipher": lambda: fernet,
         "expected_webauthn_origin": lambda _request: ("https://portal.example.edu", "portal.example.edu"),
     }
     app = FastAPI()
@@ -172,10 +185,22 @@ def _signed_body(detections, *, session_id=SESSION_ID, started_at=None):
     return body
 
 
-def _detection(now, *, rssi=-60):
+def _ble_proof(roll_id: int, ble_nonce: str = BLE_NONCE, ble_secret: bytes = STUDENT_BLE_SECRET) -> str:
+    return hmac.new(
+        ble_secret,
+        bytes.fromhex(ble_nonce) + int(roll_id).to_bytes(4, "big"),
+        hashlib.sha256,
+    ).hexdigest()[:16]
+
+
+def _detection(now, *, rssi=-60, ble_roll_id=101, ble_nonce=BLE_NONCE, ble_proof=None):
+    proof = _ble_proof(ble_roll_id, ble_nonce) if ble_proof is None else ble_proof
     return attendance_v2.EspReverseBeaconDetection(
         student_id=STUDENT_ID,
         roll_no=ROLL_NO,
+        ble_roll_id=ble_roll_id,
+        ble_nonce=ble_nonce,
+        ble_proof=proof,
         rssi=rssi,
         captured_at=now.isoformat(timespec="seconds"),
     )
@@ -419,16 +444,18 @@ def test_verifies_optional_bound_student_device_signature(reverse_beacon):
         serialization.Encoding.DER,
         serialization.PublicFormat.SubjectPublicKeyInfo,
     )
+    fernet = request.app.state.attendance_v2_backend["_embedding_cipher"]()
+    encrypted_ble_secret = fernet.encrypt(STUDENT_BLE_SECRET).decode("ascii")
     raw_connection.execute(
         """
-        INSERT INTO attendance_v2_student_devices
+        INSERT OR REPLACE INTO attendance_v2_student_devices
             (college_id, student_id, webauthn_credential_id, public_key_cbor,
              reference_face_embedding_enc, ble_secret_enc, locked_at, approved_by)
-        VALUES (?, ?, 'KEY-1', ?, 'encrypted-reference', '', ?, 'FAC-1')
+        VALUES (?, ?, 'KEY-1', ?, 'encrypted-reference', ?, ?, 'FAC-1')
         """,
         (
             COLLEGE_ID, STUDENT_ID, base64.b64encode(public_key).decode("ascii"),
-            now.isoformat(timespec="seconds"),
+            encrypted_ble_secret, now.isoformat(timespec="seconds"),
         ),
     )
     detection = _detection(now)
@@ -546,16 +573,18 @@ def test_complete_session_marks_remaining_absent_and_is_idempotent(reverse_beaco
         serialization.Encoding.DER,
         serialization.PublicFormat.SubjectPublicKeyInfo,
     )
+    fernet = request.app.state.attendance_v2_backend["_embedding_cipher"]()
+    encrypted_ble_secret = fernet.encrypt(STUDENT_BLE_SECRET).decode("ascii")
     raw_connection.execute(
         """
-        INSERT INTO attendance_v2_student_devices
+        INSERT OR REPLACE INTO attendance_v2_student_devices
             (college_id, student_id, webauthn_credential_id, public_key_cbor,
              reference_face_embedding_enc, ble_secret_enc, locked_at, approved_by)
-        VALUES (?, ?, 'KEY-1', ?, 'encrypted-reference', '', ?, 'FAC-1')
+        VALUES (?, ?, 'KEY-1', ?, 'encrypted-reference', ?, ?, 'FAC-1')
         """,
         (
             COLLEGE_ID, STUDENT_ID, base64.b64encode(public_key).decode("ascii"),
-            now.isoformat(timespec="seconds"),
+            encrypted_ble_secret, now.isoformat(timespec="seconds"),
         ),
     )
     raw_connection.commit()
@@ -636,7 +665,9 @@ def test_complete_session_enforces_faculty_ownership_and_ecdsa_signature(reverse
         )
     assert owner_err.value.status_code == 403
 
-    # Detection without esp_batch_sig and with invalid/missing ECDSA signature must not mark PRESENT.
+    # Submitting detections without esp_batch_sig must be rejected with 403.
+    fernet = request.app.state.attendance_v2_backend["_embedding_cipher"]()
+    encrypted_ble_secret = fernet.encrypt(STUDENT_BLE_SECRET).decode("ascii")
     private_key = ec.generate_private_key(ec.SECP256R1())
     public_key = private_key.public_key().public_bytes(
         serialization.Encoding.DER,
@@ -644,24 +675,41 @@ def test_complete_session_enforces_faculty_ownership_and_ecdsa_signature(reverse
     )
     raw_connection.execute(
         """
-        INSERT INTO attendance_v2_student_devices
+        INSERT OR REPLACE INTO attendance_v2_student_devices
             (college_id, student_id, webauthn_credential_id, public_key_cbor,
              reference_face_embedding_enc, ble_secret_enc, locked_at, approved_by)
-        VALUES (?, ?, 'KEY-1', ?, 'encrypted-reference', '', ?, 'FAC-1')
+        VALUES (?, ?, 'KEY-1', ?, 'encrypted-reference', ?, ?, 'FAC-1')
         """,
         (
             COLLEGE_ID, STUDENT_ID, base64.b64encode(public_key).decode("ascii"),
-            now.isoformat(timespec="seconds"),
+            encrypted_ble_secret, now.isoformat(timespec="seconds"),
         ),
     )
     raw_connection.commit()
 
     bad_det = _detection(now)
     bad_det.device_sig = base64.urlsafe_b64encode(b"bad-sig" * 8).rstrip(b"=").decode("ascii")
+    unsigned_batch_body = attendance_v2.CompleteSessionInput(
+        session_id=SESSION_ID,
+        room_code=ROOM_CODE,
+        session_nonce="session-nonce-for-testing",
+        detections=[bad_det],
+    )
+    with pytest.raises(HTTPException) as unsigned_err:
+        attendance_v2.complete_reverse_beacon_session(
+            SESSION_ID, unsigned_batch_body, request, BackgroundTasks()
+        )
+    assert unsigned_err.value.status_code == 403
+
+    # Even with a valid esp_batch_sig, an invalid per-student ECDSA device_sig or BLE proof must skip the detection.
+    bad_det.ble_proof = "0" * 16
     bad_body = attendance_v2.CompleteSessionInput(
         session_id=SESSION_ID,
         room_code=ROOM_CODE,
         session_nonce="session-nonce-for-testing",
+        esp_batch_sig=attendance_v2._reverse_beacon_batch_signature(
+            ROOM_SECRET, ROOM_CODE, "session-nonce-for-testing", [bad_det]
+        ),
         detections=[bad_det],
     )
     result = attendance_v2.complete_reverse_beacon_session(
@@ -694,3 +742,111 @@ def test_start_session_supports_10_minute_duration(reverse_beacon):
     started = attendance_v2._parse_time(response["started_at"])
     expires = attendance_v2._parse_time(response["expires_at"])
     assert int((expires - started).total_seconds()) == 600
+
+
+def test_unsigned_detection_without_ble_proof_is_skipped(reverse_beacon):
+    raw_connection, request, _created_at, now = reverse_beacon
+    unsigned_det = attendance_v2.EspReverseBeaconDetection(
+        student_id=STUDENT_ID,
+        roll_no=ROLL_NO,
+        rssi=-60,
+        captured_at=now.isoformat(timespec="seconds"),
+    )
+    result = attendance_v2.sync_esp_reverse_beacon_batch(
+        _signed_body([unsigned_det]), request
+    )
+    assert result["synced_count"] == 0
+    assert result["skipped_count"] == 1
+
+
+def test_ios_ble_token_is_single_use_and_atomically_consumed(reverse_beacon):
+    raw_connection, request, created_at, now = reverse_beacon
+    raw_connection.execute(
+        "UPDATE attendance_v2_student_devices SET ble_secret_enc = '' WHERE college_id = ? AND student_id = ?",
+        (COLLEGE_ID, STUDENT_ID),
+    )
+    raw_token = b"\xaa\xbb\xcc\xdd\x11\x22\x33\x44"
+    token_hash = hashlib.sha256(raw_token).hexdigest()
+    raw_connection.execute(
+        """
+        INSERT INTO attendance_v2_ios_ble_tokens
+            (college_id, token_hash, session_id, student_id, roll_id, expires_at, created_at)
+        VALUES (?, ?, ?, ?, '101', ?, ?)
+        """,
+        (
+            COLLEGE_ID,
+            token_hash,
+            SESSION_ID,
+            STUDENT_ID,
+            (now + timedelta(seconds=15)).isoformat(timespec="seconds"),
+            created_at,
+        ),
+    )
+    raw_connection.commit()
+
+    ios_det = _detection(now, ble_proof=raw_token.hex())
+    first = attendance_v2.sync_esp_reverse_beacon_batch(_signed_body([ios_det]), request)
+    assert first["synced_count"] == 1
+    row = raw_connection.execute(
+        "SELECT consumed_at FROM attendance_v2_ios_ble_tokens WHERE token_hash = ?",
+        (token_hash,),
+    ).fetchone()
+    assert row["consumed_at"]
+
+    # Token cannot be replayed once consumed (even if student record were removed)
+    raw_connection.execute(
+        "DELETE FROM attendance_v2_records WHERE session_id = ? AND student_id = ?",
+        (SESSION_ID, STUDENT_ID),
+    )
+    raw_connection.commit()
+    replay = attendance_v2.sync_esp_reverse_beacon_batch(_signed_body([ios_det]), request)
+    assert replay["synced_count"] == 0
+    assert replay["skipped_count"] == 1
+
+
+def test_same_seat_relay_pair_logs_audit_warning_without_dropping(reverse_beacon):
+    raw_connection, request, created_at, now = reverse_beacon
+    fernet = request.app.state.attendance_v2_backend["_embedding_cipher"]()
+    encrypted_student_ble_secret = fernet.encrypt(STUDENT_BLE_SECRET).decode("ascii")
+    raw_connection.execute(
+        "INSERT INTO users (college_id, user_id, role, full_name) VALUES (?, 'STU-102', 'Student', 'Student Two')",
+        (COLLEGE_ID,),
+    )
+    raw_connection.execute(
+        """
+        INSERT INTO attendance_v2_course_enrollments
+            (college_id, tenant_id, id, course_id, student_id, roll_no, student_name, created_at)
+        VALUES (?, ?, 'ENROLLMENT-2', 'COURSE-1', 'STU-102', '102', 'Student Two', ?)
+        """,
+        (COLLEGE_ID, COLLEGE_ID, created_at),
+    )
+    raw_connection.execute(
+        """
+        INSERT INTO attendance_v2_student_devices
+            (college_id, student_id, webauthn_credential_id, public_key_cbor,
+             reference_face_embedding_enc, ble_secret_enc, locked_at, approved_by)
+        VALUES (?, 'STU-102', 'KEY-102', 'pubkey-102', 'encrypted-reference', ?, ?, 'FAC-1')
+        """,
+        (COLLEGE_ID, encrypted_student_ble_secret, created_at),
+    )
+    raw_connection.commit()
+
+    det1 = _detection(now, rssi=-61, ble_roll_id=101)
+    det2 = attendance_v2.EspReverseBeaconDetection(
+        student_id="STU-102",
+        roll_no="102",
+        ble_roll_id=102,
+        ble_nonce=BLE_NONCE,
+        ble_proof=_ble_proof(102, BLE_NONCE),
+        rssi=-61,
+        captured_at=(now + timedelta(seconds=3)).isoformat(timespec="seconds"),
+    )
+    result = attendance_v2.sync_esp_reverse_beacon_batch(_signed_body([det1, det2]), request)
+    assert result["synced_count"] == 2
+    audits = raw_connection.execute(
+        "SELECT reason, actor_id FROM attendance_v2_record_audit WHERE session_id = ?",
+        (SESSION_ID,),
+    ).fetchall()
+    assert len(audits) == 1
+    assert "RELAY_SUSPECT_PAIR" in audits[0]["reason"]
+    assert audits[0]["actor_id"] == "SYSTEM_RELAY_GUARD"

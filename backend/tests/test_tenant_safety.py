@@ -1857,11 +1857,28 @@ class TenantSafetyTests(unittest.TestCase):
                 """,
             ).fetchone()["count"]
             conn.close()
-            self.assertEqual(student["hostel_block"], "Gajjar Bhawan")
-            self.assertEqual(student["wing"], "Wing D")
+            self.assertEqual(student["hostel_block"], "Day Scholar")
+            self.assertEqual(student["wing"], "N/A")
             self.assertEqual(hostel_count, 0)
         finally:
             main.ACTIVE_COLLEGE_ID.reset(context_token)
+
+    def test_rate_limiter_uses_memory_sliding_window_when_db_unavailable(self):
+        import time as _time
+        original_get_conn = main.get_conn
+        bucket_key = f"test-fallback-{_time.time_ns()}"
+        try:
+            def failing_conn():
+                raise RuntimeError("Simulated DB outage")
+
+            main.get_conn = failing_conn
+            self.assertTrue(main._check_shared_rate_limit(bucket_key, 2, 60))
+            self.assertTrue(main._check_shared_rate_limit(bucket_key, 2, 60))
+            self.assertFalse(main._check_shared_rate_limit(bucket_key, 2, 60))
+        finally:
+            main.get_conn = original_get_conn
+            with main._RATE_LIMIT_LOCK:
+                main._RATE_LIMIT_STATE.pop(bucket_key, None)
 
     def test_founder_staff_account_list_includes_dean_phone(self):
         context_token = main.ACTIVE_COLLEGE_ID.set("SVNIT")

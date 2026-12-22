@@ -1793,6 +1793,9 @@ class TimeSyncCallbacks : public NimBLECharacteristicCallbacks {
 
   void onWrite(NimBLECharacteristic *characteristic, NimBLEConnInfo &info) override {
     (void)info;
+    if (isClockSynced()) {
+      return;
+    }
     std::string raw = characteristic->getValue();
     uint64_t epochSec = 0;
     if (raw.size() == 4) {

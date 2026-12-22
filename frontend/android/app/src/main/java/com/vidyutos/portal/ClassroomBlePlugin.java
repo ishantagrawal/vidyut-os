@@ -152,9 +152,7 @@ public class ClassroomBlePlugin extends Plugin {
                 if (deviceName == null || deviceName.isEmpty()) {
                     deviceName = result.getDevice().getName();
                 }
-                boolean isRoom101 = isRoom101DeviceName(deviceName);
-                if (customFrame == null && ibeaconFrame == null && !hasServiceUuid
-                        && svcData == null && !isRoom101) {
+                if (customFrame == null && ibeaconFrame == null && !hasServiceUuid && svcData == null) {
                     return;
                 }
                 String address = result.getDevice().getAddress();
@@ -505,10 +503,6 @@ public class ClassroomBlePlugin extends Plugin {
         BluetoothLeScanner scanner = adapter.getBluetoothLeScanner();
         if (scanner == null) call.reject("BLE scanning is unavailable on this device.");
         return scanner;
-    }
-
-    private static boolean isRoom101DeviceName(String deviceName) {
-        return "Room-101".equalsIgnoreCase(normalizeRoomDeviceName(deviceName));
     }
 
     private static String normalizeRoomDeviceName(String deviceName) {

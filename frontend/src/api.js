@@ -1,5 +1,6 @@
 import { extractErrorMessage } from './utils/errorParser.ts';
 import { Capacitor, registerPlugin } from '@capacitor/core';
+import { getSessionToken, clearSessionAuth } from './utils/sessionStorage';
 import {
   clearSwrCacheForCurrentSession,
   readSwrCache,
@@ -613,8 +614,7 @@ function buildRouteFailureError(attempts, lastError) {
 export async function apiFetch(input, init = {}) {
   const baseHeaders = new Headers(init.headers || {});
   const tenantDomain = resolveCampusDomain();
-  const credential = localStorage.getItem('vidyut_session_token')
-    || sessionStorage.getItem('vidyut_session_token');
+  const credential = getSessionToken();
   const rawUrl = typeof input === 'string' ? input : input.url;
   const requestPath = new URL(rawUrl, window.location.origin).pathname;
   const isLoginRequest = ['/api/auth/login', '/api/login'].includes(requestPath)
@@ -898,10 +898,7 @@ export async function apiFetch(input, init = {}) {
 
   if (response.status === 401 && credential && ALLOWED_API_ORIGINS.has(effectiveOrigin)) {
     clearSwrCacheForCurrentSession();
-    localStorage.removeItem('vidyut_session_token');
-    localStorage.removeItem('vidyut_user');
-    sessionStorage.removeItem('vidyut_session_token');
-    sessionStorage.removeItem('vidyut_user');
+    clearSessionAuth();
     window.dispatchEvent(new Event('vidyut-auth-expired'));
   }
   if (!response.ok && response.headers.get('content-type')?.includes('application/json')) {

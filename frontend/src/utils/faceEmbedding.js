@@ -1,23 +1,85 @@
 import * as ort from 'onnxruntime-web';
 import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
 
+const MODEL_CACHE_NAME = 'vidyut-ml-models-v1';
+
+function getModelsBaseUrl() {
+  const configured = String(import.meta.env.VITE_MODELS_BASE_URL || '/models').trim();
+  return configured.replace(/\/+$/, '') || '/models';
+}
+
+function modelAssetUrl(relativePath) {
+  const cleanPath = String(relativePath || '').replace(/^\/+/, '');
+  return `${getModelsBaseUrl()}/${cleanPath}`;
+}
+
+async function fetchCachedModelArrayBuffer(relativePath, errorMessage) {
+  const url = modelAssetUrl(relativePath);
+  const absoluteUrl = /^https?:\/\//i.test(url)
+    ? url
+    : new URL(url, window.location.origin).toString();
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(MODEL_CACHE_NAME);
+      const cached = await cache.match(absoluteUrl);
+      if (cached && cached.ok) {
+        return cached.arrayBuffer();
+      }
+      const response = await fetch(absoluteUrl);
+      if (!response.ok) throw new Error(errorMessage);
+      cache.put(absoluteUrl, response.clone()).catch(() => {});
+      return response.arrayBuffer();
+    } catch (error) {
+      if (error?.message === errorMessage) throw error;
+    }
+  }
+  const response = await fetch(absoluteUrl);
+  if (!response.ok) throw new Error(errorMessage);
+  return response.arrayBuffer();
+}
+
 let sessionPromise;
 let landmarkPromise;
 let externalDataPromise;
+let onnxModelPromise;
+let landmarkerModelPromise;
 
 function getExternalData() {
   if (!externalDataPromise) {
-    externalDataPromise = fetch('/models/mobile_facenet.data').then((response) => {
-      if (!response.ok) throw new Error('The bundled MobileFaceNet weights could not be loaded.');
-      return response.arrayBuffer();
-    });
+    externalDataPromise = fetchCachedModelArrayBuffer(
+      'mobile_facenet.data',
+      'The bundled MobileFaceNet weights could not be loaded.',
+    );
   }
   return externalDataPromise;
 }
 
+function getOnnxModelBuffer() {
+  if (!onnxModelPromise) {
+    onnxModelPromise = fetchCachedModelArrayBuffer(
+      'mobilefacenet.onnx',
+      'Face verification is unavailable. Check that the MobileFaceNet ONNX model is reachable.',
+    );
+  }
+  return onnxModelPromise;
+}
+
+function getLandmarkerModelBuffer() {
+  if (!landmarkerModelPromise) {
+    landmarkerModelPromise = fetchCachedModelArrayBuffer(
+      'face_landmarker.task',
+      'The on-device face model could not be loaded.',
+    );
+  }
+  return landmarkerModelPromise;
+}
+
 async function createSession(executionProvider) {
-  const externalData = await getExternalData();
-  return ort.InferenceSession.create('/models/mobilefacenet.onnx', {
+  const [modelBuffer, externalData] = await Promise.all([
+    getOnnxModelBuffer(),
+    getExternalData(),
+  ]);
+  return ort.InferenceSession.create(modelBuffer, {
     executionProviders: [executionProvider],
     externalData: [{ path: 'mobile_facenet.data', data: externalData.slice(0) }]
   });
@@ -45,11 +107,20 @@ async function getSession() {
 
 async function getLandmarker() {
   if (!landmarkPromise) {
-    const vision = await FilesetResolver.forVisionTasks('/models/wasm');
-    landmarkPromise = FaceLandmarker.createFromOptions(vision, {
-      baseOptions: { modelAssetPath: '/models/face_landmarker.task', delegate: 'GPU' },
-      runningMode: 'VIDEO',
-      numFaces: 1
+    const loading = (async () => {
+      const [vision, modelBuffer] = await Promise.all([
+        FilesetResolver.forVisionTasks(modelAssetUrl('wasm')),
+        getLandmarkerModelBuffer(),
+      ]);
+      return FaceLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetBuffer: new Uint8Array(modelBuffer).slice(), delegate: 'GPU' },
+        runningMode: 'VIDEO',
+        numFaces: 1
+      });
+    })();
+    landmarkPromise = loading.catch((error) => {
+      landmarkPromise = undefined;
+      throw error;
     });
   }
   return landmarkPromise;

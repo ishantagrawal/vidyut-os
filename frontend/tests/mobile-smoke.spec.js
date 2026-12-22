@@ -597,7 +597,10 @@ test('Beacon Manager assigns a room and confirms a signed wireless reset', async
 });
 
 test('Cold-start recovery retries direct, same-origin, and worker routes with 45s timeout after route timeouts', async ({ page }) => {
+  await page.route('**/api/**', (route) => route.abort('failed'));
   await page.goto('/app');
+  await page.waitForLoadState('networkidle');
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
   const calls = await page.evaluate(async () => {
     window.__timeoutRouteCalls = [];
     window.__routeTimeoutDurations = [];

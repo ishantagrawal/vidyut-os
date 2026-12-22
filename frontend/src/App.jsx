@@ -25,6 +25,15 @@ import StudentOnboardingPortal from './components/StudentOnboardingPortal.jsx';
 import CompanyLandingPage from './pages/CompanyLandingPage.tsx';
 import { extractErrorMessage } from './utils/errorParser.ts';
 import { Button, Icon, ProgressBar, TextField } from './components/ui/DesignSystem';
+import {
+  clearSessionAuth,
+  clearStoredSessionUserOnly,
+  getSessionToken,
+  getStoredUserRaw,
+  hydrateSessionStorage,
+  setSessionAuth,
+  updateStoredSessionUser,
+} from './utils/sessionStorage';
 
 const DeanPortal = lazy(() => import('./components/DeanPortal'));
 const WardenPortal = lazy(() => import('./components/WardenPortal'));
@@ -493,14 +502,7 @@ function AuthenticatedApp() {
       }
 
       setLoginStage('Opening your dashboard');
-      localStorage.removeItem('vidyut_session_token');
-      localStorage.removeItem('vidyut_user');
-      sessionStorage.removeItem('vidyut_session_token');
-      sessionStorage.removeItem('vidyut_user');
-      const credentialStore = rememberMe ? localStorage : sessionStorage;
-      credentialStore.setItem('vidyut_session_token', data.token);
-      localStorage.removeItem('vidyut_google_credential');
-      credentialStore.setItem('vidyut_user', JSON.stringify(signedInUser));
+      setSessionAuth(data.token, signedInUser, { rememberMe });
       setStaffPassword('');
       setProfileDraft(profileDraftFromUser(signedInUser));
       setLoginProgress(100);
@@ -556,10 +558,7 @@ function AuthenticatedApp() {
     setTenantDomainError('');
     const previousDomain = localStorage.getItem(TENANT_DOMAIN_STORAGE_KEY);
     if (previousDomain !== domain) {
-      localStorage.removeItem('vidyut_session_token');
-      localStorage.removeItem('vidyut_user');
-      sessionStorage.removeItem('vidyut_session_token');
-      sessionStorage.removeItem('vidyut_user');
+      clearSessionAuth();
       setUser(null);
       setTenant(null);
     }
@@ -595,61 +594,56 @@ function AuthenticatedApp() {
 
   useEffect(() => {
     const restoreSession = async () => {
-      localStorage.removeItem('vidyut_google_credential');
-      const credentialStore = localStorage.getItem('vidyut_session_token') ? localStorage : sessionStorage;
-      const credential = credentialStore.getItem('vidyut_session_token');
-      const cachedUser = credentialStore.getItem('vidyut_user');
-      const cachedBootstrap = readStoredBootstrapCache();
-      if (credential && (cachedUser || cachedBootstrap?.user)) {
-        try {
-          const parsed = cachedUser ? JSON.parse(cachedUser) : cachedBootstrap.user;
-          setProfileDraft(profileDraftFromUser(parsed));
-          setUser(parsed);
-          if (!tenant && cachedBootstrap?.tenant) {
-            setTenant(cachedBootstrap.tenant);
-          }
-        } catch {
-          credentialStore.removeItem('vidyut_user');
+      try {
+        localStorage.removeItem('vidyut_google_credential');
+        if (isNativeApp) {
+          await hydrateSessionStorage();
         }
-        // Render the cached portal immediately, then validate the session in the background.
-        apiFetch(`${API_URL}/api/auth/me`, { suppressNetworkErrorBanner: true })
-          .then(async (res) => {
-            if (!res.ok) throw new Error('Session expired');
-            const data = await res.json();
-            credentialStore.setItem('vidyut_session_token', credential);
-            localStorage.removeItem('vidyut_google_credential');
-            credentialStore.setItem('vidyut_user', JSON.stringify(data.user));
-            writeStoredBootstrapCache({ user: data.user, tenant: data.tenant || tenant || null });
-            setProfileDraft(profileDraftFromUser(data.user));
-            setUser(data.user);
-          })
-          .catch((error) => {
-            if (
-              error?.code === 'NETWORK_BLOCKED'
-              || error?.code === 'TIMEOUT'
-              || error?.code === 'CAPTIVE_PORTAL'
-            ) {
-              return;
+        const credential = getSessionToken();
+        const cachedUser = getStoredUserRaw();
+        const cachedBootstrap = readStoredBootstrapCache();
+        if (credential && (cachedUser || cachedBootstrap?.user)) {
+          try {
+            const parsed = cachedUser ? JSON.parse(cachedUser) : cachedBootstrap.user;
+            setProfileDraft(profileDraftFromUser(parsed));
+            setUser(parsed);
+            if (!tenant && cachedBootstrap?.tenant) {
+              setTenant(cachedBootstrap.tenant);
             }
-            localStorage.removeItem('vidyut_session_token');
-            localStorage.removeItem('vidyut_google_credential');
-            localStorage.removeItem('vidyut_user');
-            sessionStorage.removeItem('vidyut_session_token');
-            sessionStorage.removeItem('vidyut_user');
-            setUser(null);
-          });
+          } catch {
+            clearStoredSessionUserOnly();
+          }
+          // Render the cached portal immediately, then validate the session in the background.
+          apiFetch(`${API_URL}/api/auth/me`, { suppressNetworkErrorBanner: true })
+            .then(async (res) => {
+              if (!res.ok) throw new Error('Session expired');
+              const data = await res.json();
+              setSessionAuth(credential, data.user);
+              writeStoredBootstrapCache({ user: data.user, tenant: data.tenant || tenant || null });
+              setProfileDraft(profileDraftFromUser(data.user));
+              setUser(data.user);
+            })
+            .catch((error) => {
+              if (
+                error?.code === 'NETWORK_BLOCKED'
+                || error?.code === 'TIMEOUT'
+                || error?.code === 'CAPTIVE_PORTAL'
+              ) {
+                return;
+              }
+              clearSessionAuth();
+              setUser(null);
+            });
+        }
+      } finally {
+        setAuthReady(true);
       }
-      setAuthReady(true);
     };
     restoreSession();
 
     const handleAuthExpired = () => {
       queryClient.clear();
-      localStorage.removeItem('vidyut_session_token');
-      localStorage.removeItem('vidyut_google_credential');
-      localStorage.removeItem('vidyut_user');
-      sessionStorage.removeItem('vidyut_session_token');
-      sessionStorage.removeItem('vidyut_user');
+      clearSessionAuth();
       setUser(null);
       setShowProfile(false);
       setLoginError('Your session expired. Please sign in again.');
@@ -708,8 +702,7 @@ function AuthenticatedApp() {
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(extractErrorMessage(data, 'Could not save your profile.'));
-      const credentialStore = localStorage.getItem('vidyut_session_token') ? localStorage : sessionStorage;
-      credentialStore.setItem('vidyut_user', JSON.stringify(data.user));
+      updateStoredSessionUser(data.user);
       setProfileDraft(profileDraftFromUser(data.user));
       setUser(data.user);
     } catch (error) {
@@ -722,29 +715,21 @@ function AuthenticatedApp() {
   const handleStudentProfileRefresh = useCallback((updatedUser) => {
     setUser((currentUser) => {
       const mergedUser = { ...currentUser, ...updatedUser };
-      const credentialStore = localStorage.getItem('vidyut_session_token') ? localStorage : sessionStorage;
-      credentialStore.setItem('vidyut_user', JSON.stringify(mergedUser));
+      updateStoredSessionUser(mergedUser);
       return mergedUser;
     });
   }, []);
 
   const handlePasswordChangeComplete = useCallback((data) => {
-    localStorage.removeItem('vidyut_session_token');
-    localStorage.removeItem('vidyut_user');
-    sessionStorage.removeItem('vidyut_session_token');
-    sessionStorage.removeItem('vidyut_user');
-    const credentialStore = localStorage.getItem('vidyut_remember_me') === 'true'
-      ? localStorage
-      : sessionStorage;
-    credentialStore.setItem('vidyut_session_token', data.token);
-    credentialStore.setItem('vidyut_user', JSON.stringify(data.user));
+    setSessionAuth(data.token, data.user, {
+      rememberMe: localStorage.getItem('vidyut_remember_me') === 'true',
+    });
     setUser(data.user);
     setShowPasswordChange(false);
   }, []);
 
   const handleLogout = () => {
-    const activeToken = localStorage.getItem('vidyut_session_token')
-      || sessionStorage.getItem('vidyut_session_token');
+    const activeToken = getSessionToken();
     if (activeToken) {
       apiFetch(`${API_URL}/api/auth/logout`, {
         method: 'POST',
@@ -754,11 +739,7 @@ function AuthenticatedApp() {
     clearCache();
     queryClient.clear();
     resetPushRegistrationState();
-    localStorage.removeItem('vidyut_user');
-    localStorage.removeItem('vidyut_session_token');
-    localStorage.removeItem('vidyut_google_credential');
-    sessionStorage.removeItem('vidyut_user');
-    sessionStorage.removeItem('vidyut_session_token');
+    clearSessionAuth();
     setUser(null);
     setShowProfile(false);
     setShowDeleteAccount(false);
@@ -788,11 +769,7 @@ function AuthenticatedApp() {
         setDeleteError(extractErrorMessage(data, 'Could not submit account deletion request.'));
         return;
       }
-      localStorage.removeItem('vidyut_user');
-      localStorage.removeItem('vidyut_session_token');
-      localStorage.removeItem('vidyut_google_credential');
-      sessionStorage.removeItem('vidyut_user');
-      sessionStorage.removeItem('vidyut_session_token');
+      clearSessionAuth();
       setUser(null);
       setShowProfile(false);
       setShowDeleteAccount(false);

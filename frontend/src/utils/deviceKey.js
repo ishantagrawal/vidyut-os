@@ -1,15 +1,19 @@
 /**
  * deviceKey.js – Silent ECDSA P-256 device-key helper.
  *
- * On the Android APK  → delegates to window.VidyutDeviceKey (JavascriptInterface
- *                        backed by Android Keystore hardware-backed, non-exportable key).
+ * On native Capacitor (Android / iOS) → delegates to HardwareAuth Capacitor plugin
+ *                        backed by Android Keystore / iOS Keychain non-exportable keys.
  * On web browsers     → non-extractable WebCrypto key pair stored in IndexedDB.
  *
  * Public API
  *   enrollDeviceKey(alias)   → { keyId: string, publicKeySpkiB64: string }
- *   signChallenge(alias, challengeB64) → base64url ECDSA-P256-SHA256 signature
+ *   signChallenge(alias, challengeB64) → base64/base64url ECDSA-P256-SHA256 signature
  *   hasDeviceKey(alias)      → boolean
  */
+
+import { Capacitor, registerPlugin } from '@capacitor/core';
+
+export const HardwareAuth = registerPlugin('HardwareAuth');
 
 const IDB_DB_NAME = 'vidyut-device-keys';
 const IDB_STORE   = 'ecdsa-keys';
@@ -83,52 +87,53 @@ function bufToB64url(buf) {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-// ── Android Keystore bridge ────────────────────────────────────────────────────
+// ── Native Capacitor HardwareAuth bridge ───────────────────────────────────────
 
-function hasAndroidBridge() {
-  return typeof window !== 'undefined' && typeof window.VidyutDeviceKey === 'object' && window.VidyutDeviceKey !== null;
+function hasNativeHardwareAuth() {
+  return Capacitor.isNativePlatform() && Capacitor.isPluginAvailable('HardwareAuth');
 }
 
-async function androidEnroll(alias) {
-  const result = await Promise.resolve().then(() => window.VidyutDeviceKey.enrollKey(alias));
-  const parsed = typeof result === 'string' ? JSON.parse(result) : result;
-  if (parsed?.error) throw new Error(parsed.error);
-  if (!parsed?.keyId || !parsed?.publicKeySpkiB64) {
-    throw new Error('Android device key bridge returned an invalid enrollment payload.');
+function spkiB64ToBytes(spkiB64) {
+  const normalized = String(spkiB64 || '').replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
   }
-  saveActiveKeyMeta(alias, parsed.keyId);
-  return { keyId: parsed.keyId, publicKeySpkiB64: parsed.publicKeySpkiB64 };
+  return bytes;
 }
 
-async function androidSign(alias, challenge) {
-  const raw = await Promise.resolve().then(() => window.VidyutDeviceKey.signChallenge(alias, String(challenge)));
-  const parsed = typeof raw === 'string' && raw.trim().startsWith('{') ? JSON.parse(raw) : raw;
-  if (parsed?.error) throw new Error(parsed.error);
-  const signature = typeof parsed === 'string' ? parsed : parsed?.signature;
-  if (!signature) throw new Error('Android device key bridge returned an empty signature.');
-  return signature;
+async function nativeHardwareKeyMetadata(alias) {
+  const result = await HardwareAuth.generateKeyPair();
+  const publicKeySpkiB64 = result?.public_key;
+  if (!publicKeySpkiB64) {
+    throw new Error('HardwareAuth did not return a device public key.');
+  }
+  const spkiBytes = spkiB64ToBytes(publicKeySpkiB64);
+  const digest = await crypto.subtle.digest('SHA-256', spkiBytes);
+  const keyId = bufToB64url(digest).slice(0, 32);
+  saveActiveKeyMeta(alias, keyId);
+  return { keyId, publicKeySpkiB64 };
 }
 
-async function androidHasKey(alias) {
+async function nativeHardwareSign(challenge) {
+  const result = await HardwareAuth.signPayload({ payload: String(challenge) });
+  if (!result?.signature) {
+    throw new Error('HardwareAuth returned an empty signature.');
+  }
+  return result.signature;
+}
+
+async function nativeHardwareHasKey(alias) {
   try {
-    const result = await Promise.resolve().then(() => window.VidyutDeviceKey.hasKey(alias));
-    const parsed = typeof result === 'string' ? JSON.parse(result) : result;
-    return Boolean(parsed?.exists ?? parsed);
+    const active = getActiveDeviceKey();
+    if (active.alias === alias && active.keyId) return true;
+    const meta = await nativeHardwareKeyMetadata(alias);
+    return Boolean(meta?.keyId);
   } catch {
     return false;
   }
-}
-
-async function androidGetKeyMetadata(alias) {
-  const raw = await Promise.resolve().then(() => window.VidyutDeviceKey.getKeyMetadata(alias));
-  const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-  if (parsed?.error) throw new Error(parsed.error);
-  if (!parsed?.exists) return null;
-  if (!parsed.keyId || !parsed.publicKeySpkiB64) {
-    throw new Error('Android device key bridge returned incomplete key metadata.');
-  }
-  saveActiveKeyMeta(alias, parsed.keyId);
-  return { keyId: parsed.keyId, publicKeySpkiB64: parsed.publicKeySpkiB64 };
 }
 
 // ── WebCrypto + IndexedDB fallback ─────────────────────────────────────────────
@@ -189,12 +194,12 @@ async function webGetKeyMetadata(alias) {
  * base64 (not base64url) DER SPKI-encoded public key.
  */
 export async function enrollDeviceKey(alias) {
-  if (hasAndroidBridge()) return androidEnroll(alias);
+  if (hasNativeHardwareAuth()) return nativeHardwareKeyMetadata(alias);
   return webEnroll(alias);
 }
 
 export async function getDeviceKeyMetadata(alias) {
-  if (hasAndroidBridge()) return androidGetKeyMetadata(alias);
+  if (hasNativeHardwareAuth()) return nativeHardwareKeyMetadata(alias);
   return webGetKeyMetadata(alias);
 }
 
@@ -206,10 +211,10 @@ export async function ensureDeviceKey(alias) {
 /**
  * Sign `challengeB64` (base64url-encoded bytes) with the stored key for `alias`.
  * Returns the signature as a base64url string (raw P-1363 IEEE r||s on WebCrypto;
- * ASN.1 DER from Android – the backend accepts both).
+ * ASN.1 DER from native hardware – the backend accepts both).
  */
 export async function signChallenge(alias, challengeB64) {
-  if (hasAndroidBridge()) return androidSign(alias, challengeB64);
+  if (hasNativeHardwareAuth()) return nativeHardwareSign(challengeB64);
   return webSign(alias, challengeB64);
 }
 
@@ -217,6 +222,6 @@ export async function signChallenge(alias, challengeB64) {
  * Returns true if a device key already exists for `alias`.
  */
 export async function hasDeviceKey(alias) {
-  if (hasAndroidBridge()) return androidHasKey(alias);
+  if (hasNativeHardwareAuth()) return nativeHardwareHasKey(alias);
   return webHasKey(alias);
 }

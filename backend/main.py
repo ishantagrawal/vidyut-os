@@ -432,12 +432,21 @@ def _rate_limit_rule_for_path(path: str):
     return None, None
 
 
+def _check_memory_rate_limit(bucket_key: str, limit: int, window: int, now: float) -> bool:
+    cutoff = now - window
+    with _RATE_LIMIT_LOCK:
+        timestamps = [ts for ts in _RATE_LIMIT_STATE.get(bucket_key, ()) if ts > cutoff]
+        timestamps.append(now)
+        _RATE_LIMIT_STATE[bucket_key] = timestamps
+        return len(timestamps) <= limit
+
+
 def _check_shared_rate_limit(bucket_key: str, limit: int, window: int) -> bool:
     now = time.time()
     try:
         conn = get_conn()
     except Exception:
-        return True
+        return _check_memory_rate_limit(bucket_key, limit, window, now)
     try:
         if USE_POSTGRES:
             row = db_exec(
@@ -490,7 +499,7 @@ def _check_shared_rate_limit(bucket_key: str, limit: int, window: int) -> bool:
             conn.rollback()
         except Exception:
             pass
-        return True
+        return _check_memory_rate_limit(bucket_key, limit, window, now)
     finally:
         conn.close()
 
@@ -2748,21 +2757,6 @@ def _run_init_db(conn):
                     ),
                     f"seed_hostel:{hostel_name}",
                 )
-        _exec_init_step(
-            conn,
-            lambda: db_exec(
-                conn,
-                """
-                UPDATE users
-                SET hostel_block = 'Gajjar Bhawan', wing = 'Wing D',
-                    authority_title = 'Verified Resident'
-                WHERE college_id = 'SVNIT' AND UPPER(user_id) = 'U26CE011'
-                  AND LOWER(COALESCE(hostel_block, '')) = 'day scholar'
-                  AND UPPER(COALESCE(room, '')) = 'D-315'
-                """,
-            ),
-            "seed_svnit_resident",
-        )
 
     official_svnit_clubs = [
         ("ACM", "ACM Student Chapter SVNIT", "Official Association for Computing Machinery chapter at SVNIT fostering competitive programming, open-source development, AI/ML research, and flagship hackathons like HackDotSlash.", "Dr. Dipti P. Rana & Dr. Mukesh A. Zaveri (DoCSE)", "Student Chairperson — ACM SVNIT", "Annual flagship events: DotSlash Hackathon, CodeSprint, Epiphany & CS Winter of Code."),

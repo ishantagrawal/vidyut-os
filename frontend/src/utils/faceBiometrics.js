@@ -1,18 +1,56 @@
 import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
 
+const MODEL_CACHE_NAME = 'vidyut-ml-models-v1';
+
+function getModelsBaseUrl() {
+  const configured = String(import.meta.env.VITE_MODELS_BASE_URL || '/models').trim();
+  return configured.replace(/\/+$/, '') || '/models';
+}
+
+function modelAssetUrl(relativePath) {
+  const cleanPath = String(relativePath || '').replace(/^\/+/, '');
+  const base = getModelsBaseUrl();
+  const full = `${base}/${cleanPath}`;
+  if (/^https?:\/\//i.test(full)) return full;
+  return new URL(full, window.location.origin).toString();
+}
+
+async function fetchCachedModelArrayBuffer(relativePath, errorMessage) {
+  const url = modelAssetUrl(relativePath);
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(MODEL_CACHE_NAME);
+      const cached = await cache.match(url);
+      if (cached && cached.ok) {
+        return cached.arrayBuffer();
+      }
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(errorMessage);
+      cache.put(url, response.clone()).catch(() => {});
+      return response.arrayBuffer();
+    } catch (error) {
+      if (error?.message === errorMessage) throw error;
+    }
+  }
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(errorMessage);
+  return response.arrayBuffer();
+}
+
 let landmarkerPromise;
 
 async function loadFaceModel() {
-  const modelUrl = new URL('/models/face_landmarker.task', window.location.origin).toString();
-  const response = await fetch(modelUrl);
-  if (!response.ok) throw new Error('The on-device face model could not be loaded.');
-  return new Uint8Array(await response.arrayBuffer());
+  const buffer = await fetchCachedModelArrayBuffer(
+    'face_landmarker.task',
+    'The on-device face model could not be loaded.',
+  );
+  return new Uint8Array(buffer);
 }
 
 async function getFaceLandmarker() {
   if (!landmarkerPromise) {
     const loading = (async () => {
-      const vision = await FilesetResolver.forVisionTasks('/models/wasm');
+      const vision = await FilesetResolver.forVisionTasks(modelAssetUrl('wasm'));
       const modelAssetBuffer = await loadFaceModel();
       try {
         return await FaceLandmarker.createFromOptions(vision, {
