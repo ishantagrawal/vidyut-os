@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { AlertTriangle, ArrowLeft } from 'lucide-react';
 import { getCached, setCached } from '../../cache';
 import { extractErrorMessage } from '../../utils/errorParser.ts';
@@ -11,6 +11,12 @@ import {
 } from './attendanceApi';
 import { AttendanceCheckIn } from './AttendanceCheckInModal';
 import { DeviceEnrollment } from './DeviceEnrollmentModal';
+import {
+  getLiveSessionSnapshot,
+  initializeLiveSessionStore,
+  publishAttendanceSnapshot,
+  subscribeToLiveSession,
+} from '../../utils/liveSessionStore';
 
 export function formatUpdatedAgo(updatedAtMs, nowMs) {
   if (!updatedAtMs) return 'Updated just now';
@@ -93,6 +99,12 @@ export function StudentAttendance({
   const [offlineCached, setOfflineCached] = useState(false);
   const [reportDate, setReportDate] = useState(localDateString);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const activeSessions = openSessions.filter((session) => session.scope === (tab === 'class' ? 'CLASS' : 'HOSTEL'));
+  const liveSnapshot = useSyncExternalStore(
+    subscribeToLiveSession,
+    getLiveSessionSnapshot,
+    getLiveSessionSnapshot,
+  );
 
   const refreshInFlightRef = useRef(false);
   const refresh = useCallback(async ({ signal, skipIfInFlight = false, manualRetry = false } = {}) => {
@@ -166,13 +178,12 @@ export function StudentAttendance({
       });
     };
     poll(false);
-    const timer = window.setInterval(() => {
-      if (!document.hidden) poll(true);
-    }, 15000);
+    const refreshNow = () => poll(true);
+    window.addEventListener('vidyut-live-session-refresh', refreshNow);
     return () => {
       active = false;
-      window.clearInterval(timer);
       activeController?.abort();
+      window.removeEventListener('vidyut-live-session-refresh', refreshNow);
     };
   }, [refresh]);
   useEffect(() => {
@@ -190,7 +201,6 @@ export function StudentAttendance({
   const enrollmentSeconds = deviceStatus?.enrollment_window_expires_at
     ? Math.max(0, Math.ceil((new Date(deviceStatus.enrollment_window_expires_at).getTime() - now) / 1000))
     : 0;
-  const activeSessions = openSessions.filter((session) => session.scope === (tab === 'class' ? 'CLASS' : 'HOSTEL'));
   useEffect(() => {
     if (!activeSessions.length) return;
     void import('../../utils/faceBiometrics')
@@ -221,11 +231,63 @@ export function StudentAttendance({
     }
   };
 
-  const totalPresent = summary.reduce((sum, item) => sum + Number(item.present_count || 0), 0);
-  const totalHeld = summary.reduce((sum, item) => sum + Number(item.total_sessions || 0), 0);
-  const overallPct = totalHeld ? Math.round((totalPresent / totalHeld) * 100) : 0;
+  const sharedSummary = liveSnapshot.isInitialized ? liveSnapshot.subjects : summary;
+  const totalPresent = sharedSummary.reduce((sum, item) => sum + Number(item.present_count || 0), 0);
+  const totalHeld = sharedSummary.reduce((sum, item) => sum + Number(item.total_sessions || 0), 0);
+  const overallPct = liveSnapshot.overallPercentage ?? (totalHeld ? Math.round((totalPresent / totalHeld) * 100) : 0);
   const clampedOverallPct = Math.max(0, Math.min(100, overallPct));
   const belowTarget = totalHeld > 0 && overallPct < 75;
+  const liveClassSession = liveSnapshot.isInitialized
+    ? liveSnapshot.activeSession
+    : activeSessions.find((session) => session.scope === 'CLASS') || null;
+  const renderLiveSessionCard = (session) => (
+    <section className="av-st-live-card" aria-label="Live attendance session">
+      <div className="av-st-live-copy">
+        <span className="av-st-live-label"><i /> Live {session.scope === 'HOSTEL' ? 'roll call' : 'class'}</span>
+        <strong>
+          {session.course_code && session.course_title
+            ? `${session.course_code} · ${session.course_title}`
+            : session.course_code || session.course_title || session.wing_name || 'Attendance session'}
+        </strong>
+        <small>{[
+          session.class_group,
+          session.beacon?.name || session.room_code,
+          session.faculty_name,
+        ].filter(Boolean).join(' · ')}</small>
+      </div>
+      {checkIn?.id === session.id ? (
+        <AttendanceCheckIn
+          apiUrl={apiUrl}
+          session={checkIn}
+          user={user}
+          inline
+          onClose={() => setCheckIn(null)}
+          onDone={(result) => {
+            setCheckIn(null);
+            setMessage(result?.iosBleAdvertised
+              ? 'iPhone BLE proof broadcast for 5 seconds; attendance is recorded when the ESP32 uploads its batch.'
+              : 'Android BLE proof broadcast for 5 seconds; attendance is recorded when the ESP32 uploads its batch.');
+            void refresh();
+          }}
+        />
+      ) : (
+        <button type="button" className="av-st-check-in" onClick={() => setCheckIn(session)}>
+          Check In Now
+        </button>
+      )}
+    </section>
+  );
+
+  useEffect(() => {
+    initializeLiveSessionStore();
+    const present = summary.reduce((sum, item) => sum + Number(item.present_count || 0), 0);
+    const held = summary.reduce((sum, item) => sum + Number(item.total_sessions || 0), 0);
+    publishAttendanceSnapshot({
+      subjects: summary,
+      overallPercentage: held ? Math.round((present / held) * 100) : null,
+      activeSession: openSessions.find((session) => session.scope === 'CLASS') || null,
+    });
+  }, [openSessions, summary]);
 
   return (
     <div className="av-root av-student-overview">
@@ -271,12 +333,7 @@ export function StudentAttendance({
 
       {tab === 'class' ? (
         <>
-          {activeSessions.map((session) => (
-            <div className="av-live-banner" key={session.id}>
-              <span><i /> Live class · {session.course_code}{session.class_group ? ` · ${session.class_group}` : ''}{session.faculty_name ? ` · ${session.faculty_name}` : ''}</span>
-              <button onClick={() => setCheckIn(session)}>Mark Present</button>
-            </div>
-          ))}
+          {liveClassSession && renderLiveSessionCard(liveClassSession)}
 
           {/* Overall Attendance Summary Card */}
           <section className="av-st-summary-card" aria-label="Overall class attendance">
@@ -324,7 +381,7 @@ export function StudentAttendance({
           </div>
 
           <div className="av-st-subject-list">
-            {summary.map((course) => {
+            {sharedSummary.map((course) => {
               const info = subjectAllowance(course.present_count, course.total_sessions);
               const clampedSubjPct = Math.max(0, Math.min(100, info.pct));
               return (
@@ -355,19 +412,14 @@ export function StudentAttendance({
                 </button>
               );
             })}
-            {!summary.length && (
+            {!sharedSummary.length && (
               <p className="av-empty">Your profile-based class attendance will appear here once your division has an attendance session.</p>
             )}
           </div>
         </>
       ) : (
         <>
-          {activeSessions.map((session) => (
-            <div className="av-live-banner" key={session.id}>
-              <span><i /> Live wing check-in · {session.wing_name}</span>
-              <button onClick={() => setCheckIn(session)}>Mark Present</button>
-            </div>
-          ))}
+          {activeSessions[0] && renderLiveSessionCard(activeSessions[0])}
           <div className="av-panel av-hostel-summary">
             <div><span className="av-kicker">ASSIGNED WING</span><strong>{hostel?.wing_name || 'Not assigned'}</strong></div>
             <div><span className="av-kicker">ROOM</span><strong className="av-tabular">{hostel?.room_no || '--'}</strong></div>
@@ -401,13 +453,6 @@ export function StudentAttendance({
       {selected && (
         <AttendanceHistorySheet course={selected} onClose={() => setSelected(null)} />
       )}
-      {checkIn && <AttendanceCheckIn apiUrl={apiUrl} session={checkIn} user={user} onClose={() => setCheckIn(null)} onDone={(result) => {
-        setCheckIn(null);
-        setMessage(result?.iosBleAdvertised
-          ? 'iPhone BLE proof broadcast for 5 seconds; attendance is recorded when the ESP32 uploads its batch.'
-          : 'Android BLE proof broadcast for 5 seconds; attendance is recorded when the ESP32 uploads its batch.');
-        void refresh();
-      }} />}
       {enrolling && <DeviceEnrollment apiUrl={apiUrl} onClose={() => setEnrolling(false)} onComplete={() => { setEnrolling(false); setMessage('This device is now approved.'); void refresh(); }} />}
     </div>
   );

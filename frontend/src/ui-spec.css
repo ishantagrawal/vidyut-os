@@ -327,14 +327,14 @@
 .ptm-mini-card {
   min-width: 0;
   border: 1px solid var(--vidyut-border);
-  border-radius: var(--radius-lg);
+  border-radius: 14px;
   background: var(--vidyut-surface);
   color: var(--vidyut-ink);
   text-align: left;
 }
 
 .ptm-card {
-  padding: 20px;
+  padding: 16px;
   margin-bottom: 16px;
   overflow-wrap: anywhere;
 }

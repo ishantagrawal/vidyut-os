@@ -319,7 +319,7 @@ export function SessionCards({ apiUrl, sessions, onClose, onOverride, onResendAc
                 onClick={() => onClose(session)}
               >
                 <Icon name="file" size={18} />
-                End and get PDF
+                End Class &amp; Submit
               </button>
             </div>
           </article>

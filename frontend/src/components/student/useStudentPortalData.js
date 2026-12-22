@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../../api';
 import { getCached, setCached } from '../../cache';
 import { readSwrCache, writeSwrCache } from '../../utils/swrCache';
+import { publishAttendanceSnapshot } from '../../utils/liveSessionStore';
+import { hasLiveBleScanSupport, scanClassroomBeacons } from '../../utils/classroomBle';
 import { getHostelOptions, inferHostelWing } from '../../hostelOptions';
 
 export default function useStudentPortalData({
@@ -197,13 +199,17 @@ export default function useStudentPortalData({
         }
         const results = await Promise.all(requests);
         if (!active || controller.signal.aborted) return;
+        let currentSessions = [];
+        let currentSummary = [];
         results.forEach(([kind, data]) => {
           if (kind === 'sessions') {
+            currentSessions = data;
             setHomeOpenSessions(data);
             setCached(attSessionsKey, data);
             writeSwrCache(attSessionsKey, data);
           }
           if (kind === 'class') {
+            currentSummary = data;
             setHomeClassSummary(data);
             setCached(attSummaryKey, data);
             writeSwrCache(attSummaryKey, data);
@@ -213,6 +219,31 @@ export default function useStudentPortalData({
             setCached(attHostelKey, data);
             writeSwrCache(attHostelKey, data);
           }
+        });
+        const backendSession = (currentSessions || []).find((session) => session.scope === 'CLASS') || null;
+        let activeSession = backendSession;
+        if (backendSession && hasLiveBleScanSupport()) {
+          try {
+            const scan = await scanClassroomBeacons({ durationMs: 900, allowSimulator: false });
+            const room = String(backendSession.room_code || backendSession.beacon?.name || '').toLowerCase();
+            const nearbyBeacon = (scan.beacons || []).find((beacon) => (
+              beacon.state === 'ACTIVE'
+              && (
+                String(beacon.sessionId || '') === String(backendSession.id || backendSession.session_id || '')
+                || (room && String(beacon.room_id || '').toLowerCase() === room)
+              )
+            ));
+            if (nearbyBeacon) activeSession = { ...backendSession, nearbyBeacon };
+          } catch (bleError) {
+            console.warn('Could not refresh nearby classroom beacon state:', bleError);
+          }
+        }
+        const classPresent = (currentSummary || []).reduce((total, course) => total + Number(course.present_count || 0), 0);
+        const classHeld = (currentSummary || []).reduce((total, course) => total + Number(course.total_sessions || 0), 0);
+        publishAttendanceSnapshot({
+          subjects: currentSummary || [],
+          overallPercentage: classHeld ? Math.round((classPresent / classHeld) * 100) : null,
+          activeSession,
         });
         setOfflineCached(false);
         setSyncError((current) => (current.includes('attendance status') ? '' : current));
@@ -244,12 +275,11 @@ export default function useStudentPortalData({
       }
     };
     void loadHomeAttendance();
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void loadHomeAttendance();
-    }, 15000);
+    const refreshHandler = () => void loadHomeAttendance();
+    window.addEventListener('vidyut-live-session-refresh', refreshHandler);
     return () => {
       active = false;
-      window.clearInterval(timer);
+      window.removeEventListener('vidyut-live-session-refresh', refreshHandler);
       if (retryTimer) window.clearTimeout(retryTimer);
       activeController?.abort();
     };

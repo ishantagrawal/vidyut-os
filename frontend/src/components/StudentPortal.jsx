@@ -1,15 +1,19 @@
-import React, { lazy, Suspense, useState, useCallback, useMemo } from 'react';
-import { ArrowLeft, Bell, BluetoothConnected } from 'lucide-react';
+import React, { lazy, Suspense, useState, useCallback, useMemo, useEffect, useRef } from 'react';
+import { ArrowLeft, Bell } from 'lucide-react';
 import { switchToNextApiRoute } from '../api';
 import { isEventCompleted } from '../eventUtils';
 import { ListRowSkeleton } from './SkeletonLoader';
 import { StudentAttendance as StudentAttendanceV2 } from './AttendanceOnlyPortals';
+import {
+  initializeLiveSessionStore,
+  publishAttendanceSnapshot,
+  refreshLiveSessionData,
+} from '../utils/liveSessionStore';
 import StudentClassroomAttendance from './StudentClassroomAttendance';
 import usePortalBackNavigation from '../hooks/usePortalBackNavigation';
 import { ProgressBar, Sidebar, TabBar } from './ui/DesignSystem';
 import {
   StudentOverflowMenu,
-  formatWingLabel,
   getPassNavigationIntent,
 } from './student/StudentOverflowMenu';
 import useStudentPortalData from './student/useStudentPortalData';
@@ -53,7 +57,6 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const [selectedClub, setSelectedClub] = useState(null);
   const [clubSubView, setClubSubView] = useState('hub');
   const [selectedNotice, setSelectedNotice] = useState(null);
-  const [selectedLiveSession, setSelectedLiveSession] = useState(null);
   const [notificationsDrawerOpen, setNotificationsDrawerOpen] = useState(false);
   const [deviceCertOpen, setDeviceCertOpen] = useState(false);
   const [ticketDrawerItem, setTicketDrawerItem] = useState(null);
@@ -62,6 +65,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [settingsReturnPage, setSettingsReturnPage] = useState('home');
   const [deviceEnrollmentRequested, setDeviceEnrollmentRequested] = useState(false);
+  const previousPageRef = useRef(page);
 
   const [calYear, setCalYear] = useState(() => new Date().getFullYear());
   const [calMonth, setCalMonth] = useState(() => new Date().getMonth());
@@ -170,11 +174,21 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
     [data.homeOpenSessions]
   );
   const latestHomeSession = openClassSessions[0] || data.homeOpenSessions[0] || null;
+  useEffect(() => {
+    initializeLiveSessionStore();
+    publishAttendanceSnapshot({
+      subjects: data.homeClassSummary,
+      overallPercentage: classAttendancePercent,
+      activeSession: data.homeOpenSessions.find((session) => session.scope === 'CLASS') || null,
+    });
+  }, [classAttendancePercent, data.homeClassSummary, data.homeOpenSessions]);
+  useEffect(() => {
+    if (previousPageRef.current === page) return;
+    previousPageRef.current = page;
+    refreshLiveSessionData();
+  }, [page]);
   const hostelRecords = data.homeHostelHistory?.records || [];
   const latestHostelStatus = hostelRecords.length ? hostelRecords[hostelRecords.length - 1].status : '';
-  const homeSessionTime = latestHomeSession?.created_at
-    ? new Date(latestHomeSession.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    : '';
 
   const monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
   const firstDay = new Date(calYear, calMonth, 1).getDay();
@@ -424,9 +438,7 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
               heroModePref={heroModePref}
               onToggleHeroMode={() => setHeroModePref((m) => (m === 'online' ? 'offline' : 'online'))}
               latestHomeSession={latestHomeSession}
-              homeSessionTime={homeSessionTime}
               classAttendancePercent={classAttendancePercent}
-              openClassSessions={openClassSessions}
               latestHostelStatus={latestHostelStatus}
               homeHostelHistory={data.homeHostelHistory}
               openComplaintsCount={openComplaintsCount}
@@ -522,60 +534,6 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
             </Suspense>
           )}
           {showAttendanceV2 && page === 'attendance_v2' && (
-            <>
-              {openClassSessions.length > 0 ? (
-                <section className="rounded-2xl border border-emerald-500/35 bg-[var(--bg-surface)] p-4 mb-4 flex flex-col gap-3" aria-label="Live Class In Progress">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-emerald-700 dark:text-emerald-400 text-[11px] font-semibold">
-                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                      <span>Live Class In Progress</span>
-                    </span>
-                    <span className="text-[11px] text-[var(--text-secondary)]">Classroom</span>
-                  </div>
-                  <div>
-                    <h2 className="text-base font-semibold text-[var(--text-primary)]">
-                      {openClassSessions[0].course_title || openClassSessions[0].course_code || 'Live Class'}
-                    </h2>
-                    <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                      {[
-                        openClassSessions[0].class_group,
-                        openClassSessions[0].beacon?.name || 'Classroom',
-                        openClassSessions[0].faculty_name
-                      ].filter(Boolean).join(' · ')}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedLiveSession(openClassSessions[0]);
-                      setPage('classroom_ble');
-                    }}
-                    className="w-full min-h-[44px] rounded-xl bg-[#0F172A] dark:bg-emerald-500 text-white dark:text-slate-950 font-semibold text-xs flex items-center justify-center gap-2"
-                  >
-                    <BluetoothConnected className="w-4 h-4" />
-                    <span>Check In Now</span>
-                  </button>
-                </section>
-              ) : (
-                <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 mb-4 flex items-center justify-between gap-3" aria-label="Classroom Check-In (BLE)">
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold text-[var(--text-primary)]">Classroom Check-In (BLE)</div>
-                    <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                      Verify the nearby classroom beacon to check in.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedLiveSession(null);
-                      setPage('classroom_ble');
-                    }}
-                    className="shrink-0 px-3.5 min-h-[40px] rounded-xl bg-[#0F172A] dark:bg-emerald-500 text-white dark:text-slate-950 font-semibold text-xs"
-                  >
-                    Check In Now
-                  </button>
-                </section>
-              )}
               <StudentAttendanceV2
                 apiUrl={apiUrl}
                 modules={modules}
@@ -585,14 +543,12 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
                 enrollmentRequested={deviceEnrollmentRequested}
                 onEnrollmentRequestHandled={() => setDeviceEnrollmentRequested(false)}
               />
-            </>
           )}
           {page === 'classroom_ble' && (
             <StudentClassroomAttendance
               user={safeUser}
               apiUrl={apiUrl}
               initialOpenSessions={openClassSessions}
-              focusedSession={selectedLiveSession}
               classSummary={data.homeClassSummary}
               onOpenDailyReport={showAttendanceV2 ? () => setPage('attendance_v2') : null}
             />

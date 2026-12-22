@@ -433,7 +433,7 @@ test('Faculty can start class attendance and manually override an absent student
   await expect(page.getByText(/LIVE · Classroom 1/)).toBeVisible();
   await expect(page.getByText('1/3 Beacons Active')).toBeVisible();
   await expectNoHorizontalOverflow(page);
-  await page.getByRole('button', { name: 'End & Submit Now' }).click();
+  await page.getByRole('button', { name: 'End Class & Submit' }).click();
   await expect(page.getByText(/Attendance submitted: 1 present, 0 absent\./)).toBeVisible();
 });
 
@@ -449,7 +449,7 @@ test('Faculty BLE simulator offloads a session and the offline queue replays its
   await page.evaluate(() => {
     Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
   });
-  await page.getByRole('button', { name: 'End & Submit Now' }).click();
+  await page.getByRole('button', { name: 'End Class & Submit' }).click();
   await expect(page.getByText(/Will auto-submit when internet returns\./)).toBeVisible();
 
   const replay = await page.evaluate(async () => {
@@ -1559,7 +1559,7 @@ test('Student unified BLE check-in shows both matching Online Live sessions and 
   await expect(page.getByText('Face check')).toBeVisible();
 });
 
-test('Student Attendance tab shows Live Class In Progress and standard Chrome Verify Beacon via Bluetooth unlocks Check In Online', async ({ page }) => {
+test('Student Attendance tab shows one live card and inline face check flow', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await installApiMock(page, 'Student', true);
   await page.addInitScript(() => {
@@ -1599,17 +1599,22 @@ test('Student Attendance tab shows Live Class In Progress and standard Chrome Ve
   await expect(page.getByText('CS301 live now')).toBeVisible();
 
   await page.locator('.v-tab-bar button', { hasText: 'Attendance' }).click();
-  await expect(page.getByText('Live Class In Progress')).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Live attendance session' })).toBeVisible();
   await expect(page.getByText(/Operating Systems/)).toBeVisible();
   await expect(page.getByText('No attendance sessions yet')).toHaveCount(0);
 
+  await expect(page.getByRole('button', { name: 'Check In Now' })).toHaveCount(1);
   await page.getByRole('button', { name: 'Check In Now' }).click();
-  await expect(page.getByText('LIVE · Room-101')).toBeVisible();
-  await expect(page.getByText('CS301 · Operating Systems')).toBeVisible();
-  await expect(page.getByText('Prof. Sharma')).toBeVisible();
-
-  await page.getByRole('button', { name: 'Mark Present' }).click();
   await expect(page.getByText('Face check')).toBeVisible();
+  await expect(page.getByText('Blink once')).toBeVisible();
+  await expect(page.getByText('Verifying')).toBeVisible();
+  await expect(page.getByText('Broadcasting to Room-101')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Cancel' })).toBeVisible();
+  for (const width of [360, 768, 1280]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expectNoHorizontalOverflow(page);
+    await expect(page.getByRole('button', { name: 'Hostel Attendance' })).toBeVisible();
+  }
 });
 
 test('Light and Dark theme switcher persists cleanly with zero console errors or horizontal overflow', async ({ page }) => {

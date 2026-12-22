@@ -9,6 +9,7 @@ import {
   Users,
 } from 'lucide-react';
 import { safeExternalUrl } from '../../utils/html';
+import { getLiveSessionSnapshot, subscribeToLiveSession } from '../../utils/liveSessionStore';
 import { StudentOverflowMenu, formatWingLabel } from './StudentOverflowMenu';
 
 export default function StudentHomeView({
@@ -25,9 +26,7 @@ export default function StudentHomeView({
   heroModePref,
   onToggleHeroMode,
   latestHomeSession,
-  homeSessionTime,
   classAttendancePercent,
-  openClassSessions,
   latestHostelStatus,
   homeHostelHistory,
   openComplaintsCount,
@@ -45,6 +44,21 @@ export default function StudentHomeView({
   onSelectEvent,
   onSelectNotice,
 }) {
+  const liveSnapshot = React.useSyncExternalStore(
+    subscribeToLiveSession,
+    getLiveSessionSnapshot,
+    getLiveSessionSnapshot,
+  );
+  const sharedSession = liveSnapshot.isInitialized ? liveSnapshot.activeSession : latestHomeSession;
+  const sharedClassSessions = sharedSession ? [sharedSession] : [];
+  const sharedPresent = liveSnapshot.subjects.reduce((total, course) => total + Number(course.present_count || 0), 0);
+  const sharedHeld = liveSnapshot.subjects.reduce((total, course) => total + Number(course.total_sessions || 0), 0);
+  const sharedAttendancePercent = liveSnapshot.isInitialized
+    ? (liveSnapshot.overallPercentage ?? (sharedHeld ? Math.round((sharedPresent / sharedHeld) * 100) : null))
+    : classAttendancePercent;
+  const sharedSessionTime = sharedSession?.created_at
+    ? new Date(sharedSession.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : '';
   return (
     <div className="flex flex-col gap-4 pt-1">
       {/* Top Header */}
@@ -114,7 +128,7 @@ export default function StudentHomeView({
               )}
               <span className={`relative inline-flex rounded-full h-2 w-2 ${heroModePref === 'offline' ? 'bg-amber-500' : 'bg-emerald-500'}`} />
             </span>
-            <span>{heroModePref === 'offline' ? 'Offline BLE Mode' : (latestHomeSession ? 'Live Class Now' : 'Online · BLE Ready')}</span>
+            <span>{heroModePref === 'offline' ? 'Offline BLE Mode' : (sharedSession ? 'Live Class Now' : 'Online · BLE Ready')}</span>
             <RefreshCw className="w-3 h-3 opacity-70" />
           </button>
 
@@ -122,16 +136,16 @@ export default function StudentHomeView({
 
         <div className="mt-1">
           <p className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-secondary)]">
-            {latestHomeSession ? 'Detected Nearby Session' : 'Classroom Check-In'}
+            {sharedSession ? 'Detected Nearby Session' : 'Classroom Check-In'}
           </p>
           <h2 className="mt-1 text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
-            {latestHomeSession?.course_title || latestHomeSession?.course_code || (latestHomeSession ? 'Hostel roll call' : 'Your attendance')}
+            {sharedSession?.course_title || sharedSession?.course_code || (sharedSession ? 'Hostel roll call' : 'Your attendance')}
           </h2>
           <p className="mt-0.5 text-xs text-[var(--text-secondary)] tabular-nums">
             {heroModePref === 'offline'
               ? 'Offline check-in is ready'
-              : latestHomeSession
-              ? `${latestHomeSession.beacon?.name || latestHomeSession.wing_name || 'Classroom'}${homeSessionTime ? ` · ${homeSessionTime}` : ''}`
+              : sharedSession
+              ? `${sharedSession.beacon?.name || sharedSession.nearbyBeacon?.room_id || sharedSession.wing_name || 'Classroom'}${sharedSessionTime ? ` · ${sharedSessionTime}` : ''}`
               : 'Tap to verify your classroom BLE beacon'}
           </p>
         </div>
@@ -164,19 +178,19 @@ export default function StudentHomeView({
         >
           <span className="text-[11px] font-medium text-[var(--text-secondary)] leading-tight">Class</span>
           <span className="text-lg font-bold tracking-tight text-[var(--text-primary)] tabular-nums">
-            {classAttendancePercent === null ? '—' : `${classAttendancePercent}%`}
+            {sharedAttendancePercent === null ? '—' : `${sharedAttendancePercent}%`}
           </span>
           <span className={`inline-flex items-center self-start max-w-full px-1.5 py-0.5 rounded-md text-[10px] font-semibold tabular-nums whitespace-normal break-words leading-tight ${
-            openClassSessions.length > 0 || (classAttendancePercent !== null && classAttendancePercent >= 75)
+            sharedClassSessions.length > 0 || (sharedAttendancePercent !== null && sharedAttendancePercent >= 75)
               ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok-text)]'
-              : classAttendancePercent !== null
+              : sharedAttendancePercent !== null
               ? 'bg-[var(--status-danger-bg)] text-[var(--status-danger-text)]'
               : 'bg-[var(--vidyut-subtle)] text-[var(--text-secondary)]'
           }`}>
-            {openClassSessions.length > 0
-              ? `${openClassSessions[0].course_code || openClassSessions[0].course_title || 'Class'} live now`
-              : classAttendancePercent !== null
-              ? (classAttendancePercent >= 75 ? 'Safe · ≥75%' : 'Below 75%')
+            {sharedClassSessions.length > 0
+              ? `${sharedClassSessions[0].course_code || sharedClassSessions[0].course_title || 'Class'} live now`
+              : sharedAttendancePercent !== null
+              ? (sharedAttendancePercent >= 75 ? 'Safe · ≥75%' : 'Below 75%')
               : 'No sessions'}
           </span>
         </button>

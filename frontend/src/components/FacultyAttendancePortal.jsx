@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { motion } from 'framer-motion';
-import { ArrowLeft, CheckCircle2, Radio, RefreshCw, WifiOff } from 'lucide-react';
+import { ArrowLeft, Radio, RefreshCw, WifiOff } from 'lucide-react';
 import { apiFetch } from '../api';
-import { getOfflineQueueCount, replayOfflineQueue } from '../utils/offlineQueue';
+import { flushOfflineQueue, getOfflineQueueCount } from '../utils/offlineQueue';
 import {
   acknowledgeReverseBeaconBatch,
   addClassroomBleListener,
@@ -160,6 +161,9 @@ export default function FacultyAttendancePortal({
   const [notice, setNotice] = useState('');
   const [offlineQueueCount, setOfflineQueueCount] = useState(0);
   const [pendingCompletionsCount, setPendingCompletionsCount] = useState(() => listPendingAttendancePayloads().length);
+  const [completedSessionId, setCompletedSessionId] = useState('');
+  const [downloadingReport, setDownloadingReport] = useState(false);
+  const [syncRetrying, setSyncRetrying] = useState(false);
   const [beaconsMask, setBeaconsMask] = useState(1);
   const [remainingSeconds, setRemainingSeconds] = useState(SESSION_DURATION_MINUTES * 60);
   const [sessionPanelMode, setSessionPanelMode] = useState('grid');
@@ -293,6 +297,12 @@ export default function FacultyAttendancePortal({
     setPendingCompletionsCount(listPendingAttendancePayloads().length);
   }, []);
 
+  useEffect(() => {
+    const handleQueueChanged = () => void refreshQueueCount();
+    window.addEventListener('vidyut-offline-queue-changed', handleQueueChanged);
+    return () => window.removeEventListener('vidyut-offline-queue-changed', handleQueueChanged);
+  }, [refreshQueueCount]);
+
   const submitCompletionPayload = useCallback(async (sessionId, payload) => {
     const response = await apiFetch(
       `${apiUrl}/api/attendance/sessions/${encodeURIComponent(sessionId)}/complete`,
@@ -342,20 +352,57 @@ export default function FacultyAttendancePortal({
     return flushedCount;
   }, [apiUrl, queryClient, queryKey, refetch, submitCompletionPayload]);
 
+  const flushAndRefreshSync = useCallback(async ({ refreshSetup = true } = {}) => {
+    if (navigator.onLine === false) return;
+    setSyncRetrying(true);
+    try {
+      await flushOfflineQueue();
+      await flushPendingCompletions();
+      await refreshQueueCount();
+      if (refreshSetup) await refetch();
+    } catch (syncError) {
+      setError(syncError.message || 'Could not synchronize attendance updates.');
+    } finally {
+      setSyncRetrying(false);
+    }
+  }, [flushPendingCompletions, refetch, refreshQueueCount]);
+
   useEffect(() => {
     void refreshQueueCount();
-    if (navigator.onLine !== false) {
-      void flushPendingCompletions();
-    }
-    const handleOnline = () => {
-      void replayOfflineQueue().then(() => refreshQueueCount());
-      void flushPendingCompletions();
+    void flushAndRefreshSync({ refreshSetup: false });
+    const handleOnline = () => void flushAndRefreshSync();
+    const handleVisibility = () => {
+      if (!document.hidden) void flushAndRefreshSync();
     };
     window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibility);
+    let appStateListener = null;
+    let cancelled = false;
+    if (Capacitor.isNativePlatform?.()) {
+      void import('@capacitor/app').then(({ App }) => App.addListener('appStateChange', ({ isActive }) => {
+        if (isActive) void flushAndRefreshSync();
+      })).then((listener) => {
+        if (cancelled) void listener.remove();
+        else appStateListener = listener;
+      }).catch((listenerError) => {
+        setError(listenerError.message || 'Could not register attendance resume synchronization.');
+      });
+    }
     return () => {
+      cancelled = true;
       window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      void appStateListener?.remove?.();
     };
-  }, [flushPendingCompletions, refreshQueueCount]);
+  }, [flushAndRefreshSync, refreshQueueCount]);
+
+  useEffect(() => {
+    if (!effectiveSession && offlineQueueCount + pendingCompletionsCount === 0) return undefined;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void flushAndRefreshSync();
+    }, 12000);
+    return () => window.clearInterval(timer);
+  }, [effectiveSession, flushAndRefreshSync, offlineQueueCount, pendingCompletionsCount]);
 
   const startSession = async () => {
     if (!selectedCourse || !selectedBeacon || !selectedNode?.deviceAddress) {
@@ -473,7 +520,6 @@ export default function FacultyAttendancePortal({
   const endAndSubmitNow = useCallback(async ({
     stopChain = true,
     trigger = 'manual',
-    downloadReportPdf = false,
   } = {}) => {
     const sessionId = effectiveSession?.sessionId || effectiveSession?.session_id || effectiveSession?.id;
     const roomCode = effectiveSession?.room_code || effectiveSession?.roomId;
@@ -488,8 +534,16 @@ export default function FacultyAttendancePortal({
     setLoading('submit');
     setError('');
     setNotice('');
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      completingSessionRef.current = false;
+      setLoading('');
+      setError('Attendance submission timed out after 20 seconds. Retry when the connection is available.');
+    }, 20000);
     try {
       const deviceAddress = await resolveRoomDeviceAddress(effectiveSession);
+      if (timedOut) return;
       let batch;
       try {
         batch = await readReverseBeaconBatch({
@@ -516,6 +570,7 @@ export default function FacultyAttendancePortal({
               activationPayload,
               minRssi: -80,
             });
+            if (timedOut) return;
             setActivationStatus('activated');
             setActivationMessage('Beacon Activated ✓');
             batch = await readReverseBeaconBatch({
@@ -536,6 +591,7 @@ export default function FacultyAttendancePortal({
           throw batchError;
         }
       }
+      if (timedOut) return;
       const resolvedMask = Number(batch.beacons_mask ?? beaconsMask ?? 1);
       setBeaconsMask(resolvedMask);
       const detections = Array.isArray(batch.detections) ? batch.detections : [];
@@ -566,6 +622,7 @@ export default function FacultyAttendancePortal({
       } catch {
         // Ignore if beacon already disconnected; payload is safely persisted in localStorage.
       }
+      if (timedOut) return;
 
       await stopBatchReadyListener().catch(() => {});
 
@@ -576,6 +633,7 @@ export default function FacultyAttendancePortal({
           setGroupKey(`${effectiveSession.department}|${effectiveSession.year}|${effectiveSession.division}`);
         }
         setActiveSession(null);
+        setCompletedSessionId(sessionId);
         queryClient.setQueryData(queryKey, (current) => current && ({
           ...current,
           sessions: (current.sessions || []).filter(
@@ -594,6 +652,7 @@ export default function FacultyAttendancePortal({
 
       try {
         const result = await submitCompletionPayload(sessionId, payload);
+        if (timedOut) return;
         localStorage.removeItem(`${PENDING_ATT_PREFIX}${sessionId}`);
         setPendingCompletionsCount(listPendingAttendancePayloads().length);
         clearSessionUi();
@@ -604,16 +663,6 @@ export default function FacultyAttendancePortal({
         setNotice(
           `${trigger === 'auto' ? 'Session auto-submitted' : 'Attendance submitted'}: ${present} present, ${absent} absent.`,
         );
-        if (downloadReportPdf && apiUrl) {
-          const courseSlug = String(
-            effectiveSession?.courseCode || effectiveSession?.course_code || 'class',
-          ).toLowerCase().replace(/[^a-z0-9]+/g, '-');
-          void downloadPdf(
-            apiUrl,
-            `/reports/session/${encodeURIComponent(sessionId)}.pdf`,
-            `${localDateString()}-${courseSlug}-attendance.pdf`,
-          ).catch(() => {});
-        }
         return;
       } catch (networkError) {
         const isRetriable = navigator.onLine === false
@@ -634,6 +683,7 @@ export default function FacultyAttendancePortal({
       }
       setError(submitError.message || 'Could not pull and submit classroom attendance.');
     } finally {
+      window.clearTimeout(timeoutId);
       completingSessionRef.current = false;
       setLoading('');
     }
@@ -752,13 +802,23 @@ export default function FacultyAttendancePortal({
     setNotice('');
     setActivationStatus('activating');
     setActivationMessage('Sending signed activation to beacon…');
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      setLoading('');
+      setActivationStatus('failed');
+      setActivationMessage('Activation timed out — retry when the room device is reachable.');
+      setError('Room activation timed out after 20 seconds.');
+    }, 20000);
     try {
       const deviceAddress = await resolveRoomDeviceAddress(effectiveSession);
+      if (timedOut) return;
       await writeReverseBeaconActivation({
         deviceAddress,
         activationPayload,
         minRssi: -80,
       });
+      if (timedOut) return;
       setActivationStatus('activated');
       setActivationMessage('Beacon Activated ✓');
       setNotice(`Room activation resent to ${roomCode}.`);
@@ -767,6 +827,7 @@ export default function FacultyAttendancePortal({
       setActivationMessage('Activation Failed — Tap Re-send Room Activation');
       setError(activationError.message || 'Could not resend the room activation.');
     } finally {
+      window.clearTimeout(timeoutId);
       setLoading('');
     }
   };
@@ -920,7 +981,7 @@ export default function FacultyAttendancePortal({
         </div>
         {error && <div className="ptm-alert-error mt-3" role="alert">{error}</div>}
         {notice && <div className="ptm-alert-success mt-3" role="status">{notice}</div>}
-        {setupErrorMessage && (
+        {setupErrorMessage && !(portalData && (effectiveSession || sessions.length > 0)) && (
           <div className="ptm-alert-error mt-3 flex flex-wrap items-center justify-between gap-2" role="alert">
             <span>
               {portalData
@@ -1100,16 +1161,6 @@ export default function FacultyAttendancePortal({
                   {' · '}
                   {effectiveSession.courseTitle || effectiveSession.course_title || 'Class attendance'}
                 </span>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  className="shrink-0 whitespace-nowrap"
-                  onClick={() => void endAndSubmitNow({ stopChain: true, trigger: 'manual' })}
-                  disabled={loading !== ''}
-                >
-                  <CheckCircle2 className="mr-1.5 h-3.5 w-3.5" />
-                  {loading === 'submit' ? 'Ending & Submitting…' : 'End & Submit Now'}
-                </Button>
               </div>
 
               <input
@@ -1275,13 +1326,37 @@ export default function FacultyAttendancePortal({
                   type="button"
                   className="av-end-pdf-btn"
                   disabled={loading !== ''}
-                  onClick={() => void endAndSubmitNow({ stopChain: true, trigger: 'manual', downloadReportPdf: true })}
+                  onClick={() => void endAndSubmitNow({ stopChain: true, trigger: 'manual' })}
                 >
-                  {loading === 'submit' ? 'Ending & Generating PDF…' : 'End and get PDF'}
+                  {loading === 'submit' ? 'Ending & Submitting…' : 'End Class & Submit'}
                 </button>
               </div>
             </div>
           </div>
+        )}
+        {!effectiveSession && completedSessionId && (
+          <Button
+            type="button"
+            className="mt-3 w-full"
+            disabled={downloadingReport}
+            onClick={async () => {
+              setDownloadingReport(true);
+              setError('');
+              try {
+                await downloadPdf(
+                  apiUrl,
+                  `/reports/session/${encodeURIComponent(completedSessionId)}.pdf`,
+                  `${localDateString()}-class-attendance.pdf`,
+                );
+              } catch (downloadError) {
+                setError(downloadError.message || 'Could not download the session PDF.');
+              } finally {
+                setDownloadingReport(false);
+              }
+            }}
+          >
+            {downloadingReport ? 'Downloading…' : 'Download Session PDF'}
+          </Button>
         )}
         {(offlineQueueCount + pendingCompletionsCount) > 0 && (
           <div className="mt-3 flex items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] p-3 text-xs">
@@ -1292,14 +1367,10 @@ export default function FacultyAttendancePortal({
             <Button
               type="button"
               variant="secondary"
-              onClick={async () => {
-                await replayOfflineQueue();
-                await flushPendingCompletions();
-                await refreshQueueCount();
-                await refetch();
-              }}
+              disabled={syncRetrying}
+              onClick={() => void flushAndRefreshSync()}
             >
-              Retry
+              {syncRetrying ? 'Syncing…' : 'Retry'}
             </Button>
           </div>
         )}

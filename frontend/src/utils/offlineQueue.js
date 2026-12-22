@@ -272,6 +272,8 @@ export async function replayOfflineQueue(executor = registeredReplayExecutor) {
   }
 }
 
+export const flushOfflineQueue = replayOfflineQueue;
+
 export function initOfflineQueueAutoSync(executor) {
   if (executor) {
     registeredReplayExecutor = executor;

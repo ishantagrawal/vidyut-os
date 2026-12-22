@@ -208,7 +208,7 @@ export default function StudentClassroomAttendance({
             return (
               <section
                 key={session.id}
-                className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5"
+                className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4"
               >
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex min-w-0 items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
@@ -269,14 +269,14 @@ export default function StudentClassroomAttendance({
           })}
         </div>
       ) : (
-        <p className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 text-sm text-[var(--text-secondary)]">
+        <p className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-sm text-[var(--text-secondary)]">
           No active class session.
         </p>
       )}
 
       {/* Subject-Wise 75% Attendance Tracker */}
       {subjectStats.length > 0 && (
-        <div id="subject-tracker-card" className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex flex-col gap-3.5">
+        <div id="subject-tracker-card" className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex flex-col gap-3.5">
           <div className="flex items-center justify-between gap-2">
             <div>
               <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">Subject Attendance</h3>
@@ -338,7 +338,7 @@ export default function StudentClassroomAttendance({
       )}
 
       {/* Synced Classroom History */}
-      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex flex-col gap-3">
+      <div className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex flex-col gap-3">
         <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
           Synced classroom history
         </h3>
@@ -367,7 +367,7 @@ export default function StudentClassroomAttendance({
             ))}
           </div>
         ) : (
-          <p className="text-xs text-[var(--text-secondary)]">Synced records appear here when the device is online.</p>
+          <p className="text-xs text-[var(--text-secondary)]">No synced sessions yet</p>
         )}
       </div>
 

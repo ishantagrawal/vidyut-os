@@ -398,21 +398,14 @@ export function AttendanceCheckIn({
   if (inline) {
     const roomName = session.room_code || session.beacon?.name || 'classroom';
     const isBroadcasting = bleStatus?.stage === 'advertising';
-    const isBleBroadcasting = bleStatus?.stage === 'advertising' || bleStatus?.stage === 'starting_advertising';
-    const inlineStatus = isBroadcasting
-      ? `Broadcasting to ${roomName}… ${bleStatus.remainingSeconds ?? 5}s`
-      : busy
-        ? (faceStatus || 'Checking attendance…')
-        : error
-          ? 'Check-in needs another try.'
-          : 'Center your face and blink once to continue.';
-    const inlineSubtitle = isBleBroadcasting
-      ? 'Keep the app open while your phone broadcasts to the classroom beacon.'
-      : faceCaptured
-        ? 'Face captured — verifying with server, you can lower your phone.'
-        : 'Keep your face centered in the preview.';
+    const currentStep = isBroadcasting ? 3 : busy && (faceCaptured || phase === 'signing') ? 2 : 1;
+    const steps = [
+      { number: 1, label: 'Blink once' },
+      { number: 2, label: 'Verifying' },
+      { number: 3, label: `Broadcasting to ${roomName}` },
+    ];
     return (
-      <div className="mt-5 border-t border-[var(--border-subtle)] pt-6">
+      <div className="av-face-check">
         <div className="mb-3 flex items-center justify-between gap-3">
           <p className="text-sm font-semibold text-[var(--text-primary)]">Face check</p>
           <button
@@ -424,7 +417,7 @@ export function AttendanceCheckIn({
           </button>
         </div>
         <div className="flex items-center gap-4">
-          <div className="relative h-20 w-20 shrink-0 overflow-hidden rounded-xl bg-slate-900">
+          <div className="av-face-camera">
             <video
               ref={videoRef}
               autoPlay
@@ -434,15 +427,24 @@ export function AttendanceCheckIn({
               className="h-full w-full object-cover"
               style={{ transform: 'scaleX(-1)' }}
             />
-            <span className="pointer-events-none absolute inset-x-5 inset-y-3 rounded-[50%] border border-dashed border-white/60" />
+            <span className="av-face-camera-oval" />
           </div>
           <div className="min-w-0 flex-1">
-            <p className="text-sm font-medium text-[var(--text-primary)]" role="status" aria-live="polite">
-              {inlineStatus}
-            </p>
-            <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
-              {inlineSubtitle}
-            </p>
+            <ol className="av-face-steps" aria-label="Face check progress" aria-live="polite">
+              {steps.map((step) => (
+                <li
+                  key={step.number}
+                  className={step.number < currentStep ? 'is-complete' : step.number === currentStep ? 'is-current' : ''}
+                >
+                  <span>{step.number}</span>
+                  <span>{step.label}</span>
+                  {step.number === 3 && isBroadcasting && (
+                    <small>{bleStatus.remainingSeconds ?? 5}s</small>
+                  )}
+                </li>
+              ))}
+            </ol>
+            <p className="sr-only" role="status" aria-live="polite">{faceStatus}</p>
           </div>
         </div>
         {error && <p className="mt-3 text-xs text-rose-600 dark:text-rose-400" role="alert">{error}</p>}
@@ -463,7 +465,7 @@ export function AttendanceCheckIn({
               } : undefined}
             />
           )}
-          <span>{busy ? 'Please wait…' : !cameraReady ? 'Starting camera…' : error ? 'Try again' : 'Start face check'}</span>
+          <span>{busy ? 'Please wait…' : !cameraReady ? 'Starting camera…' : error ? 'Try again' : 'Blink once to start'}</span>
         </button>
       </div>
     );
