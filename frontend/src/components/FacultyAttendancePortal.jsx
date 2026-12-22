@@ -17,6 +17,8 @@ import { Button, Card, StatusPill } from './ui/DesignSystem';
 import { ListRowSkeleton } from './SkeletonLoader';
 import { FacultyAttendanceReports } from './AttendanceOnlyPortals';
 import { OverrideReasonDrawer } from './attendance-only/OverrideReasonDrawer';
+import { shortRollTileLabel } from './attendance-only/SessionCards';
+import { downloadPdf, localDateString } from './attendance-only/attendanceApi';
 
 const FACULTY_QUERY_INTERVAL_MS = 4000;
 const SESSION_DURATION_MINUTES = 10;
@@ -165,6 +167,8 @@ export default function FacultyAttendancePortal({
   const [rosterFilter, setRosterFilter] = useState('ALL');
   const [rosterSearch, setRosterSearch] = useState('');
   const [overrideTarget, setOverrideTarget] = useState(null);
+  const [activationStatus, setActivationStatus] = useState('idle');
+  const [activationMessage, setActivationMessage] = useState('');
   const autoCompletedSessionsRef = useRef(new Set());
   const completingSessionRef = useRef(false);
 
@@ -367,6 +371,8 @@ export default function FacultyAttendancePortal({
     setLoading('start');
     setError('');
     setNotice('');
+    setActivationStatus('activating');
+    setActivationMessage('Sending signed activation to beacon…');
     let startedSession = null;
     try {
       const response = await apiFetch(`${apiUrl}/api/attendance-v2/sessions`, {
@@ -425,6 +431,8 @@ export default function FacultyAttendancePortal({
         activationPayload: bleActivationPayload,
         minRssi: -80,
       });
+      setActivationStatus('activated');
+      setActivationMessage('Beacon Activated ✓');
       setBeaconsMask(Number(activationResult?.beacons_mask || 1));
       setRemainingSeconds(SESSION_DURATION_MINUTES * 60);
       setActiveSession({
@@ -456,13 +464,19 @@ export default function FacultyAttendancePortal({
           return;
         }
       }
+      setActivationStatus('failed');
+      setActivationMessage('Activation Failed — Tap Re-send Room Activation');
       setError(startError.message || 'Could not start attendance on the room device.');
     } finally {
       setLoading('');
     }
   };
 
-  const endAndSubmitNow = useCallback(async ({ stopChain = true, trigger = 'manual' } = {}) => {
+  const endAndSubmitNow = useCallback(async ({
+    stopChain = true,
+    trigger = 'manual',
+    downloadReportPdf = false,
+  } = {}) => {
     const sessionId = effectiveSession?.sessionId || effectiveSession?.session_id || effectiveSession?.id;
     const roomCode = effectiveSession?.room_code || effectiveSession?.roomId;
     const sessionNonce = effectiveSession?.session_nonce;
@@ -478,13 +492,52 @@ export default function FacultyAttendancePortal({
     setNotice('');
     try {
       const deviceAddress = await resolveRoomDeviceAddress(effectiveSession);
-      const batch = await readReverseBeaconBatch({
-        deviceAddress,
-        sessionId,
-        sessionNonce,
-        minRssi: -80,
-        stopChain,
-      });
+      let batch;
+      try {
+        batch = await readReverseBeaconBatch({
+          deviceAddress,
+          sessionId,
+          sessionNonce,
+          minRssi: -80,
+          stopChain,
+        });
+      } catch (batchError) {
+        const batchErrorMsg = String(batchError?.message || '');
+        const activationPayload = buildRoomActivationPayload(effectiveSession);
+        if (
+          /SESSION_NOT_ACTIVE|not active on this board/i.test(batchErrorMsg)
+          && activationPayload?.session_nonce
+          && activationPayload?.ble_nonce
+          && activationPayload?.room_sig
+        ) {
+          setActivationStatus('activating');
+          setActivationMessage('Re-syncing room activation before batch offload…');
+          try {
+            await writeReverseBeaconActivation({
+              deviceAddress,
+              activationPayload,
+              minRssi: -80,
+            });
+            setActivationStatus('activated');
+            setActivationMessage('Beacon Activated ✓');
+            batch = await readReverseBeaconBatch({
+              deviceAddress,
+              sessionId,
+              sessionNonce,
+              minRssi: -80,
+              stopChain,
+            });
+          } catch (reactivateError) {
+            setActivationStatus('failed');
+            setActivationMessage('Activation Failed — Tap Re-send Room Activation');
+            throw new Error(
+              `Activation Failed — Tap Re-send Room Activation (${reactivateError?.message || batchErrorMsg}).`,
+            );
+          }
+        } else {
+          throw batchError;
+        }
+      }
       const resolvedMask = Number(batch.beacons_mask ?? beaconsMask ?? 1);
       setBeaconsMask(resolvedMask);
       const detections = Array.isArray(batch.detections) ? batch.detections : [];
@@ -553,6 +606,17 @@ export default function FacultyAttendancePortal({
         setNotice(
           `${trigger === 'auto' ? 'Session auto-submitted' : 'Attendance submitted'}: ${present} present, ${absent} absent.`,
         );
+        if (downloadReportPdf && apiUrl) {
+          const courseSlug = String(
+            effectiveSession?.courseCode || effectiveSession?.course_code || 'class',
+          ).toLowerCase().replace(/[^a-z0-9]+/g, '-');
+          void downloadPdf(
+            apiUrl,
+            `/reports/session/${encodeURIComponent(sessionId)}.pdf`,
+            `${localDateString()}-${courseSlug}-attendance.pdf`,
+          ).catch(() => {});
+        }
+        return;
       } catch (networkError) {
         const isRetriable = navigator.onLine === false
           || networkError instanceof TypeError
@@ -688,6 +752,8 @@ export default function FacultyAttendancePortal({
     setLoading('activation');
     setError('');
     setNotice('');
+    setActivationStatus('activating');
+    setActivationMessage('Sending signed activation to beacon…');
     try {
       const deviceAddress = await resolveRoomDeviceAddress(effectiveSession);
       await writeReverseBeaconActivation({
@@ -695,8 +761,12 @@ export default function FacultyAttendancePortal({
         activationPayload,
         minRssi: -80,
       });
+      setActivationStatus('activated');
+      setActivationMessage('Beacon Activated ✓');
       setNotice(`Room activation resent to ${roomCode}.`);
     } catch (activationError) {
+      setActivationStatus('failed');
+      setActivationMessage('Activation Failed — Tap Re-send Room Activation');
       setError(activationError.message || 'Could not resend the room activation.');
     } finally {
       setLoading('');
@@ -726,6 +796,9 @@ export default function FacultyAttendancePortal({
   ), [effectiveSession?.students, sessionDetail?.students]);
   const rosterPresentCount = rosterStudents.filter((student) => student.status === 'PRESENT').length;
   const rosterAbsentCount = rosterStudents.filter((student) => student.status !== 'PRESENT').length;
+  const rosterManualCount = rosterStudents.filter(
+    (student) => student.status === 'PRESENT' && student.method === 'MANUAL_OVERRIDE',
+  ).length;
   const filteredRosterStudents = useMemo(() => {
     const query = rosterSearch.trim().toLowerCase();
     return rosterStudents.filter((student) => {
@@ -1010,6 +1083,20 @@ export default function FacultyAttendancePortal({
             </div>
             {sessionPanelMode === 'live' && (
               <>
+                {activationStatus !== 'idle' && (
+                  <div
+                    role="status"
+                    className={`mt-3 flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs font-semibold ${
+                      activationStatus === 'failed'
+                        ? 'border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-text)]'
+                        : activationStatus === 'activated'
+                          ? 'border-[var(--status-ok-border)] bg-[var(--status-ok-bg)] text-[var(--status-ok-text)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    <span>{activationMessage}</span>
+                  </div>
+                )}
                 <Button
                   type="button"
                   className="mt-4 w-full"
@@ -1035,15 +1122,23 @@ export default function FacultyAttendancePortal({
               </>
             )}
             <div className="mt-4 border-t border-[var(--border-subtle)] pt-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-xs font-bold uppercase tracking-wide text-[var(--text-secondary)]">
-                  Manual Attendance Roster Grid
-                </h3>
-                <span className="text-xs tabular-nums text-[var(--text-secondary)]">
-                  {rosterPresentCount} present · {rosterAbsentCount} absent
-                </span>
+              <div className="av-live-grid-stats">
+                <div className="av-live-grid-count">
+                  <strong className="av-tabular">{rosterPresentCount}</strong>
+                  <span className="av-tabular">of {rosterStudents.length} present</span>
+                </div>
+                <div className="av-live-grid-pills">
+                  <span className="av-pill-absent av-tabular">{rosterAbsentCount} absent</span>
+                  <span className="av-pill-manual av-tabular">{rosterManualCount} marked by you</span>
+                </div>
               </div>
-              <div className="mt-2.5 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto]">
+              <div className="av-live-grid-legend mt-3">
+                <span><i className="is-present" /> Present</span>
+                <span><i className="is-absent" /> Absent</span>
+                <span><i className="is-manual" /> Manual</span>
+                <small>Tap to change</small>
+              </div>
+              <div className="mt-3 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto]">
                 <input
                   type="search"
                   className="box-border min-h-10 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 text-sm text-[var(--text-primary)]"
@@ -1073,51 +1168,50 @@ export default function FacultyAttendancePortal({
                   ))}
                 </div>
               </div>
-              <div className="mt-3 max-h-96 divide-y divide-[var(--border-subtle)] overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
+              <div className="mt-3">
                 {rosterLoading && !rosterStudents.length && (
-                  <div className="p-3"><ListRowSkeleton count={3} /></div>
+                  <div className="p-2"><ListRowSkeleton count={3} /></div>
                 )}
-                {filteredRosterStudents.map((student) => {
-                  const isPresent = student.status === 'PRESENT';
-                  return (
-                    <div
-                      key={`${effectiveSessionId}-${student.roll_no || student.student_id}`}
-                      className="flex items-center justify-between gap-2 px-3 py-2.5"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono text-xs font-bold tabular-nums text-[var(--text-primary)]">
-                            {student.roll_no || student.student_id}
-                          </span>
-                          <StatusPill tone={isPresent ? 'success' : 'warning'}>
-                            {isPresent ? 'PRESENT' : 'ABSENT'}
-                          </StatusPill>
-                        </div>
-                        <p className="mt-0.5 truncate text-xs text-[var(--text-secondary)]">
-                          {student.student_name || student.student_id || 'Student'}
-                        </p>
-                      </div>
-                      {student.student_id && (
-                        <Button
+                {filteredRosterStudents.length > 0 && (
+                  <div className="av-roll-matrix" role="grid" aria-label="Manual Attendance Roster Grid">
+                    {filteredRosterStudents.map((student, idx) => {
+                      const isPresent = student.status === 'PRESENT';
+                      const isManual = isPresent && student.method === 'MANUAL_OVERRIDE';
+                      const stateClass = isManual ? 'is-manual' : isPresent ? 'is-present' : 'is-absent';
+                      const rollDisplay = student.roll_no || student.student_id;
+                      return (
+                        <button
                           type="button"
-                          variant={isPresent ? 'secondary' : 'primary'}
-                          className="shrink-0 whitespace-nowrap"
+                          key={`${effectiveSessionId}-${rollDisplay}-${idx}`}
+                          className={`av-roll-tile av-tabular ${stateClass}`}
+                          title={`${rollDisplay} · ${student.student_name || 'Student'}`}
                           aria-label={isPresent
-                            ? `Mark ${student.roll_no} absent`
-                            : `Manual mark present ${student.roll_no}`}
-                          onClick={() => setOverrideTarget({ session: effectiveSession, item: student })}
+                            ? `Mark ${rollDisplay} absent`
+                            : `Manual mark present ${rollDisplay}`}
+                          disabled={!student.student_id}
+                          onClick={() => student.student_id && setOverrideTarget({ session: effectiveSession, item: student })}
                         >
-                          {isPresent ? 'Mark absent' : 'Mark present'}
-                        </Button>
-                      )}
-                    </div>
-                  );
-                })}
+                          {shortRollTileLabel(rollDisplay, idx)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
                 {!rosterLoading && !filteredRosterStudents.length && (
                   <p className="p-3 text-xs text-[var(--text-secondary)]">
                     {rosterStudents.length ? 'No students match this filter.' : 'No students are enrolled in this session roster yet.'}
                   </p>
                 )}
+              </div>
+              <div className="mt-4 border-t border-[var(--border-subtle)] pt-3">
+                <button
+                  type="button"
+                  className="av-end-pdf-btn"
+                  disabled={loading !== ''}
+                  onClick={() => void endAndSubmitNow({ stopChain: true, trigger: 'manual', downloadReportPdf: true })}
+                >
+                  {loading === 'submit' ? 'Ending & Generating PDF…' : 'End and get PDF'}
+                </button>
               </div>
             </div>
           </div>

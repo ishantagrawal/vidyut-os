@@ -2088,8 +2088,8 @@
 }
 
 .av-live-grid-legend i.is-present {
-  background: var(--status-ok-bg);
-  border: 1px solid var(--status-ok-border);
+  background: var(--vidyut-subtle);
+  border: 1px solid var(--vidyut-border);
 }
 
 .av-live-grid-legend i.is-absent {
@@ -2098,7 +2098,7 @@
 }
 
 .av-live-grid-legend i.is-manual {
-  background: var(--vidyut-primary);
+  background: #0f172a;
 }
 
 .av-live-grid-legend small {
@@ -2110,19 +2110,21 @@
 .av-roll-matrix {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 7px;
+  gap: 8px;
 }
 
 .av-roll-tile {
   display: grid;
   place-items: center;
   min-height: var(--ctl-md);
-  padding: 4px;
+  padding: 4px 2px;
   border-radius: 11px;
   font: inherit;
   font-size: 13px;
   font-weight: 650;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
   cursor: pointer;
   transition: transform 100ms ease, border-color 140ms ease;
 }
@@ -2132,9 +2134,9 @@
 }
 
 .av-roll-tile.is-present {
-  border: 1px solid var(--status-ok-border);
-  background: var(--status-ok-bg);
-  color: var(--status-ok-text);
+  border: 1px solid var(--vidyut-border);
+  background: var(--vidyut-subtle);
+  color: var(--av-ink);
 }
 
 .av-roll-tile.is-absent {
@@ -2144,9 +2146,9 @@
 }
 
 .av-roll-tile.is-manual {
-  border: 1px solid var(--vidyut-primary);
-  background: var(--vidyut-primary);
-  color: var(--accent-primary-ink);
+  border: 1px solid #0f172a;
+  background: #0f172a;
+  color: #ffffff;
 }
 
 .av-live-audit-wrap {
@@ -2185,9 +2187,10 @@
    STUDENT ATTENDANCE OVERVIEW
    ═══════════════════════════════════════════════════════════════ */
 
+.av-main,
 .av-student-overview {
   max-width: 680px;
-  padding: 18px 16px calc(108px + env(safe-area-inset-bottom));
+  padding: 18px 16px calc(96px + env(safe-area-inset-bottom, 0px));
   background: var(--av-bg);
 }
 
@@ -2602,7 +2605,8 @@
   }
 
   .av-roll-matrix {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 8px;
   }
 }
 

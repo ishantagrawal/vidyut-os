@@ -74,6 +74,7 @@ struct ReverseActiveSessionState {
   String expiresAt;
   uint8_t nonceBytes[4] = {0, 0, 0, 0};
   time_t startedEpoch = 0;
+  time_t expiresEpoch = 0;
   uint32_t activatedAtMs = 0;
   uint32_t activeUntilMs = 0;
   int8_t minRssi = REVERSE_DEFAULT_MIN_RSSI;
@@ -341,8 +342,108 @@ bool removeSessionFiles() {
   return true;
 }
 
+bool fromHex(const String &hex, uint8_t *out, size_t expectedLength);
+uint64_t currentEpochSec();
+bool isClockSynced();
+bool syncInternalClock(uint64_t epochSec);
+
+void saveReverseSessionToNvs() {
+  configPreferences.putBool("rev_active", reverseSession.active);
+  configPreferences.putBool("rev_ready", reverseSession.ready);
+  configPreferences.putString("rev_sid", reverseSession.id);
+  configPreferences.putString("rev_room", reverseSession.roomCode);
+  configPreferences.putString("rev_snonce", reverseSession.sessionNonce);
+  configPreferences.putString("rev_bnonce", reverseSession.bleNonce);
+  configPreferences.putString("rev_start", reverseSession.startedAt);
+  configPreferences.putString("rev_exp", reverseSession.expiresAt);
+  configPreferences.putLong64("rev_start_ep", static_cast<int64_t>(reverseSession.startedEpoch));
+  configPreferences.putLong64("rev_exp_ts", static_cast<int64_t>(reverseSession.expiresEpoch));
+  configPreferences.putInt("rev_rssi", static_cast<int32_t>(reverseSession.minRssi));
+}
+
+void clearReverseSessionNvs() {
+  reverseSession.active = false;
+  reverseSession.ready = false;
+  reverseSession.id = "";
+  reverseSession.roomCode = "";
+  reverseSession.sessionNonce = "";
+  reverseSession.bleNonce = "";
+  reverseSession.startedAt = "";
+  reverseSession.expiresAt = "";
+  reverseSession.startedEpoch = 0;
+  reverseSession.expiresEpoch = 0;
+  reverseSession.activatedAtMs = 0;
+  reverseSession.activeUntilMs = 0;
+  configPreferences.putBool("rev_active", false);
+  configPreferences.putBool("rev_ready", false);
+  configPreferences.remove("rev_sid");
+  configPreferences.remove("rev_room");
+  configPreferences.remove("rev_snonce");
+  configPreferences.remove("rev_bnonce");
+  configPreferences.remove("rev_start");
+  configPreferences.remove("rev_exp");
+  configPreferences.remove("rev_start_ep");
+  configPreferences.remove("rev_exp_ts");
+  configPreferences.remove("rev_rssi");
+}
+
+void restoreReverseSessionFromNvs() {
+  const bool savedReady = configPreferences.getBool("rev_ready", false);
+  const bool savedActive = configPreferences.getBool("rev_active", false);
+  if (!savedReady && !savedActive) return;
+  const String savedId = configPreferences.getString("rev_sid", "");
+  const String savedRoom = configPreferences.getString("rev_room", "");
+  const String savedSessionNonce = configPreferences.getString("rev_snonce", "");
+  const String savedBleNonce = configPreferences.getString("rev_bnonce", "");
+  uint8_t nonceBytes[4] = {0};
+  if (savedId.isEmpty() || savedRoom.isEmpty() || savedSessionNonce.length() < 16
+      || !fromHex(savedBleNonce, nonceBytes, sizeof(nonceBytes))) {
+    clearReverseSessionNvs();
+    return;
+  }
+  const time_t savedStartedEp = static_cast<time_t>(configPreferences.getLong64("rev_start_ep", 0));
+  const time_t savedExpTs = static_cast<time_t>(configPreferences.getLong64("rev_exp_ts", 0));
+  const uint64_t nowEpoch = currentEpochSec();
+  if (savedExpTs > 0 && nowEpoch >= 1700000000ULL && static_cast<time_t>(nowEpoch) > savedExpTs + 3600) {
+    clearReverseSessionNvs();
+    return;
+  }
+  reverseSession.id = savedId;
+  reverseSession.roomCode = savedRoom;
+  reverseSession.sessionNonce = savedSessionNonce;
+  reverseSession.bleNonce = savedBleNonce;
+  reverseSession.startedAt = configPreferences.getString("rev_start", "");
+  reverseSession.expiresAt = configPreferences.getString("rev_exp", "");
+  memcpy(reverseSession.nonceBytes, nonceBytes, sizeof(reverseSession.nonceBytes));
+  reverseSession.startedEpoch = savedStartedEp;
+  reverseSession.expiresEpoch = savedExpTs;
+  reverseSession.minRssi = static_cast<int8_t>(configPreferences.getInt("rev_rssi", REVERSE_DEFAULT_MIN_RSSI));
+  reverseSession.ready = true;
+  reverseSession.activatedAtMs = millis();
+
+  bool stillWithinWindow = savedActive;
+  time_t remaining = 600;
+  if (savedExpTs > 0) {
+    if (nowEpoch >= 1700000000ULL) {
+      remaining = savedExpTs - static_cast<time_t>(nowEpoch);
+      if (remaining <= 0) {
+        stillWithinWindow = false;
+        remaining = 0;
+      }
+    } else if (savedStartedEp > 0 && savedExpTs > savedStartedEp) {
+      remaining = savedExpTs - savedStartedEp;
+    }
+  }
+  if (remaining > 86400) remaining = 86400;
+  reverseSession.active = stillWithinWindow && remaining > 0;
+  reverseSession.activeUntilMs = reverseSession.active ? static_cast<uint32_t>(remaining) * 1000U : 0;
+  Serial.printf("[ReverseBLE] Restored session %s from NVS (active=%d, ready=%d).\n",
+      reverseSession.id.c_str(), reverseSession.active ? 1 : 0, reverseSession.ready ? 1 : 0);
+}
+
 bool resetSessionState() {
   if (!removeSessionFiles()) return false;
+  clearReverseSessionNvs();
   activeSession = false;
   dumpStreamed = false;
   sessionId = "";
@@ -1071,8 +1172,11 @@ void activateReverseSession(const JsonDocument &doc) {
     return;
   }
   time_t startedEpoch = 0, expiresEpoch = 0;
-  if (!parseIsoEpoch(reqStartedAt, startedEpoch) || !parseIsoEpoch(reqExpiresAt, expiresEpoch)
-      || expiresEpoch <= startedEpoch || expiresEpoch - startedEpoch > 86400) {
+  const uint64_t expTs = doc["exp_ts"] | 0ULL;
+  const bool parsedStarted = parseIsoEpoch(reqStartedAt, startedEpoch);
+  const bool parsedExpires = parseIsoEpoch(reqExpiresAt, expiresEpoch)
+      || (expTs >= 1700000000ULL && ((expiresEpoch = static_cast<time_t>(expTs)) > 0));
+  if (!parsedStarted || !parsedExpires || expiresEpoch <= startedEpoch || expiresEpoch - startedEpoch > 86400) {
     sendReverseControl("ERROR", "ERR:CLOCK: Invalid started_at or expires_at timestamp window.");
     return;
   }
@@ -1108,14 +1212,19 @@ void activateReverseSession(const JsonDocument &doc) {
     sendReverseControl("ERROR", "ERR:BAD_SIG: Activation HMAC signature does not match board signing_secret.");
     return;
   }
-  uint64_t nowEpoch = currentEpochSec();
-  if (nowEpoch < 1700000000ULL) {
-    const uint64_t incomingEpoch = doc["epoch_sec"] | 0ULL;
-    if (incomingEpoch >= 1700000000ULL) {
-      syncInternalClock(incomingEpoch);
-      nowEpoch = currentEpochSec();
+  if (!isClockSynced()) {
+    uint64_t syncEpoch = doc["now_ts"] | 0ULL;
+    if (syncEpoch < 1700000000ULL) {
+      syncEpoch = doc["epoch_sec"] | 0ULL;
+    }
+    if (syncEpoch < 1700000000ULL && startedEpoch >= 1700000000L) {
+      syncEpoch = static_cast<uint64_t>(startedEpoch);
+    }
+    if (syncEpoch >= 1700000000ULL) {
+      syncInternalClock(syncEpoch);
     }
   }
+  uint64_t nowEpoch = currentEpochSec();
   if (nowEpoch >= 1700000000ULL
       && (static_cast<time_t>(nowEpoch) >= expiresEpoch || startedEpoch > static_cast<time_t>(nowEpoch) + 300)) {
     sendReverseControl("ERROR", "ERR:CLOCK: Signed activation has expired or board clock is out of range.");
@@ -1141,6 +1250,7 @@ void activateReverseSession(const JsonDocument &doc) {
   reverseSession.expiresAt = reqExpiresAt;
   memcpy(reverseSession.nonceBytes, nonceBytes, sizeof(reverseSession.nonceBytes));
   reverseSession.startedEpoch = startedEpoch;
+  reverseSession.expiresEpoch = expiresEpoch;
   reverseSession.activatedAtMs = millis();
   time_t elapsedBeforeActivation = 0;
   if (nowEpoch >= 1700000000ULL && static_cast<time_t>(nowEpoch) > startedEpoch) {
@@ -1152,6 +1262,7 @@ void activateReverseSession(const JsonDocument &doc) {
   reverseSession.minRssi = REVERSE_DEFAULT_MIN_RSSI;
   reverseSession.ready = true;
   reverseSession.active = true;
+  saveReverseSessionToNvs();
   startReverseScanner();
   sendReverseControl("OK", nullptr, 0, "", reverseSession.id);
 }
@@ -1200,6 +1311,7 @@ void acknowledgeReverseBatch(const JsonDocument &doc) {
   reverseDumpSignature = "";
   reverseDumpReady = false;
   reverseDumpOffset = 0;
+  clearReverseSessionNvs();
   JsonDocument response;
   response["status"] = "OK";
   response["cleared_count"] = clearedCount;
@@ -2005,6 +2117,7 @@ void setup() {
   rtcReady = initializeTrustedClock();
   reverseRecordsMutex = xSemaphoreCreateMutex();
   restoreSession();
+  restoreReverseSessionFromNvs();
   esp_fill_random(rollingNonce, sizeof(rollingNonce));
   nonceStartedMs = millis();
 
@@ -2039,6 +2152,9 @@ void setup() {
         reverseScanner = NimBLEDevice::getScan();
         if (reverseScanner) {
           reverseScanner->setScanCallbacks(&reverseScanCallbacks, false);
+          if (reverseSession.active) {
+            startReverseScanner();
+          }
         }
         updateTimeSyncCharacteristicValue();
         server->start();
@@ -2098,6 +2214,7 @@ void loop() {
       && millis() - reverseSession.activatedAtMs >= reverseSession.activeUntilMs) {
     stopReverseScanner();
     reverseSession.active = false;
+    configPreferences.putBool("rev_active", false);
     Serial.printf("[ReverseBLE] Scan window ended for session %s (%u detections queued).\n",
         reverseSession.id.c_str(), static_cast<unsigned>(reverseRecords.size()));
   }

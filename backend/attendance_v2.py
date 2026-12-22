@@ -34,7 +34,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/attendance-v2", tags=["attendance-v2"])
 reverse_ble_router = APIRouter(prefix="/api/attendance", tags=["reverse-ble"])
-SCHEMA_VERSION = "2026-12-09-v2-ble"
+SCHEMA_VERSION = "2026-12-22-v2-reverse-ble-tables"
 
 TABLES = {
     "attendance_v2_beacons": """
@@ -612,11 +612,11 @@ def _verify_ecdsa_device_key_credential(credential: dict, stored_key_id: str, st
     presented_key_id = credential.get("key_id", "")
     if stored_key_id and presented_key_id != stored_key_id:
         raise HTTPException(status_code=403, detail="This account is locked to another registered device.")
-    public_key = _load_p256_public_key_spki(stored_spki_b64)
     sig = credential.get("signature", "")
     if not sig:
         raise HTTPException(status_code=403, detail="Device-key signature is missing.")
     try:
+        public_key = _load_p256_public_key_spki(stored_spki_b64)
         _verify_p256_signature(public_key, challenge_b64url, sig)
     except InvalidSignature as exc:
         raise HTTPException(status_code=403, detail="Device-key signature could not be verified.") from exc
@@ -1171,7 +1171,8 @@ def _sync_v2_rls(conn, backend):
 
 
 def _ensure_column(conn, backend, table_name, column_name, definition):
-    if backend["USE_POSTGRES"]:
+    use_postgres = bool(backend.get("USE_POSTGRES"))
+    if use_postgres:
         exists = backend["db_exec"](
             conn,
             "SELECT 1 FROM information_schema.columns "
@@ -1183,12 +1184,56 @@ def _ensure_column(conn, backend, table_name, column_name, definition):
         exists = next((column for column in columns if column["name"] == column_name), None)
     if exists:
         return True
+    add_clause = "ADD COLUMN IF NOT EXISTS" if use_postgres else "ADD COLUMN"
     return _exec_v2_non_critical(
         conn,
         backend,
-        f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}",
+        f"ALTER TABLE {table_name} {add_clause} {column_name} {definition}",
         f"{table_name}.{column_name}",
     )
+
+
+def _run_v2_runtime_savepoint(conn, backend, label, fn):
+    """Run a non-fatal runtime DDL/audit statement inside a PostgreSQL savepoint."""
+    db_exec = backend["db_exec"]
+    use_postgres = bool(backend.get("USE_POSTGRES"))
+    if use_postgres:
+        sp_name = "vidyut_v2_runtime_op"
+        try:
+            db_exec(conn, f"SAVEPOINT {sp_name}")
+            result = fn()
+            db_exec(conn, f"RELEASE SAVEPOINT {sp_name}")
+            return True, result
+        except Exception as exc:
+            logger.warning("Runtime attendance-v2 operation skipped (%s): %s: %s", label, type(exc).__name__, exc)
+            try:
+                db_exec(conn, f"ROLLBACK TO SAVEPOINT {sp_name}")
+                db_exec(conn, f"RELEASE SAVEPOINT {sp_name}")
+            except Exception:
+                pass
+            return False, None
+    try:
+        return True, fn()
+    except Exception as exc:
+        logger.warning("Runtime attendance-v2 operation skipped (%s): %s: %s", label, type(exc).__name__, exc)
+        return False, None
+
+
+def _ensure_reverse_ble_runtime_tables(conn, backend) -> None:
+    """Lazily guarantee reverse-BLE runtime tables exist on unmigrated DB instances."""
+    for table_name in (
+        "attendance_v2_ios_ble_tokens",
+        "attendance_v2_face_replay_hashes",
+        "attendance_v2_record_audit",
+    ):
+        ddl = TABLES.get(table_name)
+        if ddl:
+            _run_v2_runtime_savepoint(
+                conn,
+                backend,
+                f"{table_name}.lazy_create",
+                lambda stmt=ddl: backend["db_exec"](conn, stmt),
+            )
 
 
 def _course_for_user(conn, backend, course_id, actor, allow_admin=False):
@@ -2622,28 +2667,67 @@ def _validate_optional_liveness_metrics(liveness: Optional[dict]) -> None:
 
 def _check_and_record_checkin_image_hash(conn, backend, college_id: str, student_id: str, image_sha256: str) -> None:
     student_upper = str(student_id or "").strip().upper()
-    existing = backend["db_exec"](
+    _ensure_reverse_ble_runtime_tables(conn, backend)
+    lookup_ok, existing = _run_v2_runtime_savepoint(
         conn,
-        """
-        SELECT 1 FROM attendance_v2_face_replay_hashes
-        WHERE college_id = ? AND UPPER(student_id) = ? AND image_sha256 = ?
-        """,
-        (college_id, student_upper, image_sha256),
-    ).fetchone()
-    if existing:
+        backend,
+        "face_replay_hashes.select",
+        lambda: backend["db_exec"](
+            conn,
+            """
+            SELECT 1 FROM attendance_v2_face_replay_hashes
+            WHERE college_id = ? AND UPPER(student_id) = ? AND image_sha256 = ?
+            """,
+            (college_id, student_upper, image_sha256),
+        ).fetchone(),
+    )
+    if lookup_ok and existing:
         raise HTTPException(
             status_code=403,
             detail="This face image was already used. Capture a live image and try again.",
         )
-    backend["db_exec"](
-        conn,
-        """
-        INSERT INTO attendance_v2_face_replay_hashes
-            (college_id, student_id, image_sha256, created_at)
-        VALUES (?, ?, ?, ?)
-        """,
-        (college_id, student_upper, image_sha256, _now_text()),
-    )
+
+    def _insert_hash():
+        backend["db_exec"](
+            conn,
+            """
+            INSERT INTO attendance_v2_face_replay_hashes
+                (college_id, student_id, image_sha256, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (college_id, student_upper, image_sha256, _now_text()),
+        )
+
+    if bool(backend.get("USE_POSTGRES")):
+        sp_name = "vidyut_v2_replay_hash_insert"
+        try:
+            backend["db_exec"](conn, f"SAVEPOINT {sp_name}")
+            _insert_hash()
+            backend["db_exec"](conn, f"RELEASE SAVEPOINT {sp_name}")
+        except Exception as exc:
+            try:
+                backend["db_exec"](conn, f"ROLLBACK TO SAVEPOINT {sp_name}")
+                backend["db_exec"](conn, f"RELEASE SAVEPOINT {sp_name}")
+            except Exception:
+                pass
+            err_text = f"{type(exc).__name__} {exc}".lower()
+            if "unique" in err_text or "duplicate" in err_text or "integrity" in err_text:
+                raise HTTPException(
+                    status_code=403,
+                    detail="This face image was already used. Capture a live image and try again.",
+                ) from exc
+            logger.warning("Optional face replay hash write skipped: %s: %s", type(exc).__name__, exc)
+    else:
+        try:
+            _insert_hash()
+        except Exception as exc:
+            err_text = f"{type(exc).__name__} {exc}".lower()
+            if "unique" in err_text or "constraint" in err_text or "integrity" in err_text:
+                raise HTTPException(
+                    status_code=403,
+                    detail="This face image was already used. Capture a live image and try again.",
+                ) from exc
+            logger.warning("Optional face replay hash write skipped: %s: %s", type(exc).__name__, exc)
 
 
 def _issue_reverse_ble_token(session_id, body, request, ios):
@@ -2686,7 +2770,10 @@ def _issue_reverse_ble_token(session_id, body, request, ios):
             or student.get("roll_id"),
         )
 
-        ble_nonce = bytes.fromhex(session["ble_nonce"])
+        try:
+            ble_nonce = bytes.fromhex(str(session.get("ble_nonce") or ""))
+        except (TypeError, ValueError) as error:
+            raise HTTPException(status_code=409, detail="This session no longer accepts BLE attendance.") from error
         ble_nonce_expiry = _parse_time(session["ble_nonce_expires_at"])
         if len(ble_nonce) != 4 or not ble_nonce_expiry or ble_nonce_expiry <= _now():
             raise HTTPException(status_code=409, detail="This session no longer accepts BLE attendance.")
@@ -2740,11 +2827,17 @@ def _issue_reverse_ble_token(session_id, body, request, ios):
 
         embedding_enc = backend["_compute_enrollment_embedding"](live_image)
         live_image = None
-        candidate_bytes = backend["_embedding_cipher"]().decrypt(embedding_enc.encode("ascii"))
-        import numpy as np
-        candidate = np.frombuffer(candidate_bytes, dtype=np.float32)
-        matched = backend["_verify_embedding"](candidate.tolist(), device["reference_face_embedding_enc"])
-        del candidate, candidate_bytes, embedding_enc
+        try:
+            candidate_bytes = backend["_embedding_cipher"]().decrypt(embedding_enc.encode("ascii"))
+            import numpy as np
+            candidate = np.frombuffer(candidate_bytes, dtype=np.float32)
+            matched = backend["_verify_embedding"](candidate.tolist(), device["reference_face_embedding_enc"])
+            del candidate, candidate_bytes, embedding_enc
+        except (ValueError, TypeError, InvalidToken) as error:
+            raise HTTPException(
+                status_code=403,
+                detail="Enrolled face reference could not be verified. Ask faculty to unlock re-enrollment.",
+            ) from error
         if not matched:
             raise HTTPException(status_code=403, detail="Face verification did not match the enrolled reference.")
         _check_and_record_checkin_image_hash(conn, backend, college_id, student["user_id"], image_sha256)
@@ -2754,6 +2847,7 @@ def _issue_reverse_ble_token(session_id, body, request, ios):
         created_at = _now_text()
         token = None
         if ios:
+            _ensure_reverse_ble_runtime_tables(conn, backend)
             token = secrets.token_bytes(8)
             token_hash = hashlib.sha256(token).hexdigest()
             backend["db_exec"](
@@ -2780,8 +2874,10 @@ def _issue_reverse_ble_token(session_id, body, request, ios):
         response = {
             "success": True,
             "session_nonce": ble_nonce.hex(),
+            "ble_nonce": ble_nonce.hex(),
             "expires_at": int(expires_at.timestamp()),
             "roll_id": roll_id,
+            "ble_roll_id": roll_id,
         }
         if token:
             response["attendance_token"] = token.hex()
@@ -2953,6 +3049,7 @@ def _process_reverse_ble_batch(body, request):
             if current and current["measured_rssi"] is not None and int(current["measured_rssi"]) >= rssi:
                 continue
             if token_hash:
+                _ensure_reverse_ble_runtime_tables(conn, backend)
                 consumed = backend["db_exec"](
                     conn,
                     """
@@ -3244,6 +3341,7 @@ def _valid_reverse_beacon_ble_proof(conn, backend, college_id, student, session,
     if not row:
         return False
     if not row["ble_secret_enc"]:
+        _ensure_reverse_ble_runtime_tables(conn, backend)
         token_hash = hashlib.sha256(proof).hexdigest()
         now_text = _now_text()
         consumed = backend["db_exec"](
@@ -3289,22 +3387,28 @@ def _record_relay_suspect_pair(
         rssi,
         delta_seconds,
     )
-    backend["db_exec"](
+    _ensure_reverse_ble_runtime_tables(conn, backend)
+    _run_v2_runtime_savepoint(
         conn,
-        """
-        INSERT INTO attendance_v2_record_audit
-            (college_id, tenant_id, id, session_id, student_id, previous_status,
-             new_status, reason, actor_id, created_at)
-        VALUES (?, ?, ?, ?, ?, NULL, 'PRESENT', ?, 'SYSTEM_RELAY_GUARD', ?)
-        """,
-        (
-            college_id,
-            str(session.get("tenant_id") or college_id),
-            _new_id("AUD"),
-            session["id"],
-            student_a,
-            reason,
-            _now_text(),
+        backend,
+        "record_audit.relay_suspect_pair",
+        lambda: backend["db_exec"](
+            conn,
+            """
+            INSERT INTO attendance_v2_record_audit
+                (college_id, tenant_id, id, session_id, student_id, previous_status,
+                 new_status, reason, actor_id, created_at)
+            VALUES (?, ?, ?, ?, ?, NULL, 'PRESENT', ?, 'SYSTEM_RELAY_GUARD', ?)
+            """,
+            (
+                college_id,
+                str(session.get("tenant_id") or college_id),
+                _new_id("AUD"),
+                session["id"],
+                student_a,
+                reason,
+                _now_text(),
+            ),
         ),
     )
 

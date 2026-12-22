@@ -23,13 +23,20 @@ export function formatElapsedTimer(createdAt, nowMs) {
 export function shortRollTileLabel(rollNo, fallbackIndex) {
   const raw = String(rollNo || '').trim();
   if (!raw) return String(fallbackIndex + 1).padStart(2, '0');
-  const trailingDigits = raw.match(/(\d{2,3})$/);
-  if (trailingDigits) return trailingDigits[1].slice(-2);
-  return raw.slice(-3);
+  const trailingDigits = raw.match(/(\d+)$/);
+  if (trailingDigits) {
+    const parsed = Number.parseInt(trailingDigits[1], 10);
+    if (Number.isFinite(parsed)) {
+      if (parsed < 100) return String(parsed).padStart(2, '0');
+      if (parsed <= 999) return String(parsed);
+    }
+    return trailingDigits[1].slice(-3);
+  }
+  return raw.slice(-4);
 }
 
 export function SessionCards({ apiUrl, sessions, onClose, onOverride }) {
-  const [viewMode, setViewMode] = useState('list');
+  const [viewMode, setViewMode] = useState('grid');
   const [rosterFilter, setRosterFilter] = useState('ALL');
   const [rosterSearch, setRosterSearch] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -208,9 +215,9 @@ export function SessionCards({ apiUrl, sessions, onClose, onOverride }) {
                     type="button"
                     className="av-live-grid-back"
                     onClick={() => setViewMode('list')}
-                    aria-label="Switch to absent list view"
+                    aria-label="Switch to detailed roster list view"
                   >
-                    <Icon name="arrow" size={18} />
+                    <Icon name="list" size={16} />
                   </button>
                   <span className="av-live-timer-pill is-dark">
                     <i className="av-live-timer-dot" />
@@ -222,7 +229,7 @@ export function SessionCards({ apiUrl, sessions, onClose, onOverride }) {
                 <div className="av-live-grid-stats">
                   <div className="av-live-grid-count">
                     <strong className="av-tabular">{presentCount}</strong>
-                    <span>of {students.length} present</span>
+                    <span className="av-tabular">of {students.length} present</span>
                   </div>
                   <div className="av-live-grid-pills">
                     <span className="av-pill-absent av-tabular">{absentStudents.length} absent</span>
@@ -237,8 +244,17 @@ export function SessionCards({ apiUrl, sessions, onClose, onOverride }) {
                   <small>Tap to change</small>
                 </div>
 
+                <input
+                  type="search"
+                  className="box-border min-h-10 w-full rounded-xl border border-[var(--av-line)] bg-[var(--av-surface)] px-3 text-sm text-[var(--av-ink)]"
+                  placeholder="Search roll number or name…"
+                  value={rosterSearch}
+                  onChange={(event) => setRosterSearch(event.target.value)}
+                  aria-label="Search roll-number grid"
+                />
+
                 <div className="av-roll-matrix" role="grid" aria-label="Roll-number attendance matrix">
-                  {students.map((item, idx) => {
+                  {filteredStudents.map((item, idx) => {
                     const isPresent = item.status === 'PRESENT';
                     const isManual = isPresent && item.method === 'MANUAL_OVERRIDE';
                     const stateClass = isManual ? 'is-manual' : isPresent ? 'is-present' : 'is-absent';
@@ -259,6 +275,9 @@ export function SessionCards({ apiUrl, sessions, onClose, onOverride }) {
                     );
                   })}
                 </div>
+                {!filteredStudents.length && (
+                  <p className="av-empty">No students match this search.</p>
+                )}
               </div>
             )}
 

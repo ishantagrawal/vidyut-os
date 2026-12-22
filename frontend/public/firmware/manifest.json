@@ -4,8 +4,8 @@
   "mcu": "esp32s3",
   "pio_env": "esp32s3",
   "partition_scheme": "default",
-  "commit": "ff89a43a9e18ff57d9024f46820f38bc0a772878",
-  "built_at": "2026-12-22T15:52:02.707606+00:00",
+  "commit": "ba234f368ba908020ebfa69ef949365f882d3d18",
+  "built_at": "2026-12-22T17:02:12.722796+00:00",
   "files": {
     "bootloader.bin": {
       "address": "0x0",
@@ -24,8 +24,8 @@
     },
     "firmware.bin": {
       "address": "0x10000",
-      "size_bytes": 1248256,
-      "sha256": "fe523e5c6854894e86adeefa7eced6b62909d84f50d17190f49372d00c3daa64"
+      "size_bytes": 1251376,
+      "sha256": "6a0222234bc724d63b2e0dbdacdd0e89b5705a9af418e0e2d76af4e30dfabc5e"
     }
   }
 }

@@ -1,6 +1,8 @@
+import asyncio
 import base64
 import hashlib
 import hmac
+import json
 import os
 import sqlite3
 import sys
@@ -878,3 +880,193 @@ def test_ensure_session_nonce_keeps_valid_nonce_above_30s_and_rotates_with_120s_
         assert 115 <= ttl_s <= 125
     finally:
         conn.close()
+
+
+def _post_json_asgi(app, path: str, payload: dict) -> tuple[int, dict]:
+    raw_body = json.dumps(payload).encode("utf-8")
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "headers": [
+            (b"host", b"localhost"),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(raw_body)).encode("ascii")),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("localhost", 80),
+        "state": {},
+    }
+    sent = False
+    status_code = 500
+    chunks: list[bytes] = []
+
+    async def receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": raw_body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = int(message["status"])
+        elif message["type"] == "http.response.body":
+            chunks.append(message.get("body", b""))
+
+    asyncio.run(app(scope, receive, send))
+    body = json.loads(b"".join(chunks).decode("utf-8")) if chunks else {}
+    return status_code, body
+
+
+def test_android_ble_nonce_endpoint_e2e_creates_missing_replay_table_without_500():
+    import numpy as np
+
+    raw_connection = sqlite3.connect(":memory:", check_same_thread=False)
+    raw_connection.row_factory = sqlite3.Row
+    for ddl in attendance_v2.TABLES.values():
+        raw_connection.execute(ddl)
+    # Simulate an unmigrated database where attendance_v2_face_replay_hashes does not yet exist.
+    raw_connection.execute("DROP TABLE attendance_v2_face_replay_hashes")
+    raw_connection.execute("DROP TABLE attendance_v2_ios_ble_tokens")
+    raw_connection.execute(
+        "CREATE TABLE users (college_id TEXT NOT NULL, user_id TEXT NOT NULL, role TEXT NOT NULL, full_name TEXT NOT NULL DEFAULT '')"
+    )
+    raw_connection.execute(
+        "INSERT INTO users (college_id, user_id, role, full_name) VALUES (?, ?, 'Student', 'Student One')",
+        (COLLEGE_ID, STUDENT_ID),
+    )
+
+    now = attendance_v2._now()
+    created_at = now.isoformat(timespec="seconds")
+    fernet = Fernet(Fernet.generate_key())
+    session_nonce = "challenge-nonce-e2e-123456"
+    raw_connection.execute(
+        """
+        INSERT INTO attendance_v2_beacons
+            (college_id, tenant_id, id, name, scope, owner_id, uuid, major, minor, min_rssi,
+             is_active, beacon_code, signing_secret_enc, created_at)
+        VALUES (?, ?, 'BEACON-1', ?, 'CLASS', ?, '00000000-0000-0000-0000-000000000000', 1, 1, -78, 1, ?, ?, ?)
+        """,
+        (COLLEGE_ID, COLLEGE_ID, ROOM_CODE, FACULTY_ID, ROOM_CODE, fernet.encrypt(ROOM_SECRET.hex().encode()).decode(), created_at),
+    )
+    raw_connection.execute(
+        """
+        INSERT INTO attendance_v2_courses
+            (college_id, tenant_id, id, code, title, faculty_id, default_beacon_id, created_at)
+        VALUES (?, ?, 'COURSE-1', 'CS101', 'Systems', ?, 'BEACON-1', ?)
+        """,
+        (COLLEGE_ID, COLLEGE_ID, FACULTY_ID, created_at),
+    )
+    raw_connection.execute(
+        """
+        INSERT INTO attendance_v2_course_enrollments
+            (college_id, tenant_id, id, course_id, student_id, roll_no, student_name, created_at)
+        VALUES (?, ?, 'ENR-1', 'COURSE-1', ?, 'U26CE011', 'Student One', ?)
+        """,
+        (COLLEGE_ID, COLLEGE_ID, STUDENT_ID, created_at),
+    )
+    raw_connection.execute(
+        """
+        INSERT INTO attendance_v2_sessions
+            (college_id, tenant_id, id, scope, course_id, beacon_id, beacon_ids_json,
+             created_by, status, expires_at, current_nonce, nonce_expires_at,
+             ble_nonce, ble_nonce_expires_at, session_nonce, created_at)
+        VALUES (?, ?, ?, 'CLASS', 'COURSE-1', 'BEACON-1', '["BEACON-1"]', ?, 'OPEN', ?, ?, ?, ?, ?, 'ses-nonce-e2e-0001', ?)
+        """,
+        (
+            COLLEGE_ID,
+            COLLEGE_ID,
+            SESSION_ID,
+            FACULTY_ID,
+            (now + timedelta(minutes=10)).isoformat(timespec="seconds"),
+            session_nonce,
+            (now + timedelta(seconds=120)).isoformat(timespec="seconds"),
+            BLE_NONCE,
+            (now + timedelta(minutes=10)).isoformat(timespec="seconds"),
+            created_at,
+        ),
+    )
+
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    spki_der = private_key.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    spki_b64 = base64.b64encode(spki_der).decode("ascii")
+    key_id = hashlib.sha256(spki_der).hexdigest()[:32]
+    ref_vec = np.ones(128, dtype=np.float32)
+    ref_enc = fernet.encrypt(ref_vec.tobytes()).decode("ascii")
+    ble_secret_enc = fernet.encrypt(STUDENT_BLE_SECRET).decode("ascii")
+    raw_connection.execute(
+        """
+        INSERT INTO attendance_v2_student_devices
+            (college_id, student_id, webauthn_credential_id, public_key_cbor,
+             reference_face_embedding_enc, ble_secret_enc, locked_at, approved_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (COLLEGE_ID, STUDENT_ID, key_id, spki_b64, ref_enc, ble_secret_enc, created_at, FACULTY_ID),
+    )
+    raw_connection.commit()
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def attach_test_context(request, call_next):
+        request.state.college_id = COLLEGE_ID
+        request.state.user = {"user_id": STUDENT_ID, "role": "Student", "roll_number": "U26CE011"}
+        request.state.tenant = {"modules": {"class_attendance": True}}
+        return await call_next(request)
+
+    app.include_router(attendance_v2.reverse_ble_router)
+    app.state.attendance_v2_backend = {
+        "ACTIVE_COLLEGE_ID": SimpleNamespace(get=lambda: COLLEGE_ID),
+        "get_conn": lambda: _Connection(raw_connection),
+        "db_exec": lambda conn, query, params=(): conn.exec(query, params),
+        "_embedding_cipher": lambda: fernet,
+        "_compute_enrollment_embedding": lambda _img: ref_enc,
+        "_verify_embedding": lambda _cand, _ref: True,
+    }
+
+    sig = base64.urlsafe_b64encode(
+        private_key.sign(session_nonce.encode("utf-8"), ec.ECDSA(hashes.SHA256()))
+    ).rstrip(b"=").decode("ascii")
+    payload = {
+        "session_nonce": session_nonce,
+        "credential": {
+            "id": key_id,
+            "key_id": key_id,
+            "signature": sig,
+            "type": "ecdsa-device-key",
+        },
+        "live_image_base64": "D" * 160,
+    }
+
+    try:
+        status, body = _post_json_asgi(
+            app,
+            f"/api/attendance/sessions/{SESSION_ID}/android-ble-nonce",
+            payload,
+        )
+        assert status == 200
+        assert body["success"] is True
+        assert body["ble_nonce"] == BLE_NONCE
+        assert body["session_nonce"] == BLE_NONCE
+        assert isinstance(body["ble_roll_id"], int) and body["ble_roll_id"] > 0
+        assert body["roll_id"] == body["ble_roll_id"]
+
+        # Exact same live_image_base64 replay is cleanly rejected with 403, never 500.
+        replay_status, _replay_body = _post_json_asgi(
+            app,
+            f"/api/attendance/sessions/{SESSION_ID}/android-ble-nonce",
+            payload,
+        )
+        assert replay_status == 403
+    finally:
+        raw_connection.close()

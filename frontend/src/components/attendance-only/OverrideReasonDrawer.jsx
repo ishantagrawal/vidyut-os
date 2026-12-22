@@ -10,6 +10,13 @@ import {
   Input,
 } from '../ui/primitives';
 
+const QUICK_REASONS = [
+  'Verified in class',
+  'Late arrival',
+  'Device / BLE issue',
+  'Marked by mistake',
+];
+
 export function OverrideReasonDrawer({ target, onClose, onSubmit }) {
   const [reason, setReason] = useState('');
   const [validationError, setValidationError] = useState('');
@@ -23,9 +30,8 @@ export function OverrideReasonDrawer({ target, onClose, onSubmit }) {
   const session = target?.session;
   const nextStatus = item?.status === 'PRESENT' ? 'ABSENT' : 'PRESENT';
 
-  const handleConfirm = (event) => {
-    event.preventDefault();
-    const trimmed = reason.trim();
+  const submitWithReason = (rawReason) => {
+    const trimmed = String(rawReason || '').trim();
     if (trimmed.length < 3) {
       setValidationError('Enter an audit reason of at least 3 characters.');
       return;
@@ -34,17 +40,34 @@ export function OverrideReasonDrawer({ target, onClose, onSubmit }) {
     void onSubmit(session, item, trimmed);
   };
 
+  const handleConfirm = (event) => {
+    event.preventDefault();
+    submitWithReason(reason);
+  };
+
   return (
     <Drawer open={Boolean(target)} onOpenChange={(open) => { if (!open) onClose(); }}>
       <DrawerContent>
         <DrawerHeader>
           <DrawerTitle className="tabular-nums">
-            {item ? `Mark ${item.roll_no} ${nextStatus}` : 'Manual attendance override'}
+            {item ? `${item.roll_no || item.student_id} · Mark ${nextStatus}` : 'Manual attendance override'}
           </DrawerTitle>
           <DrawerDescription>
             {item?.student_name ? `${item.student_name} · ` : ''}Recorded in the session audit trail.
           </DrawerDescription>
         </DrawerHeader>
+        <div className="mb-3 flex flex-wrap gap-1.5" role="group" aria-label="Quick preset notes">
+          {QUICK_REASONS.map((preset) => (
+            <button
+              key={preset}
+              type="button"
+              className="rounded-full border border-[var(--vidyut-border)] bg-[var(--vidyut-subtle)] px-3 py-1.5 text-xs font-semibold text-[var(--vidyut-ink)] transition hover:border-[var(--vidyut-primary)]"
+              onClick={() => submitWithReason(preset)}
+            >
+              {preset}
+            </button>
+          ))}
+        </div>
         <form className="grid gap-3" onSubmit={handleConfirm}>
           <label className="grid gap-1.5 text-xs font-semibold text-[var(--vidyut-ink-2)]">
             Audit reason (minimum 3 characters)
