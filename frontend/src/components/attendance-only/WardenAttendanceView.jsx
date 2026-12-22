@@ -7,7 +7,6 @@ import StaffAccountAccess from '../StaffAccountAccess';
 import { AttendanceShell, applyOptimisticOverride, applyOptimisticSessionClose } from './AttendanceShell';
 import { STATUS_POLL_TIMEOUT_MS, downloadPdf, localDateString, requestJson } from './attendanceApi';
 import { DailyReportsPanel } from './DailyReportsPanel';
-import { OverrideReasonDrawer } from './OverrideReasonDrawer';
 import { SessionCards } from './SessionCards';
 
 export function WardenAttendance({ apiUrl, modules, user }) {
@@ -21,7 +20,6 @@ export function WardenAttendance({ apiUrl, modules, user }) {
   const [selectedBeaconIds, setSelectedBeaconIds] = useState([]);
   const [duration, setDuration] = useState('3');
   const [starting, setStarting] = useState(false);
-  const [overrideTarget, setOverrideTarget] = useState(null);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const reloadInFlightRef = useRef(false);
@@ -129,11 +127,7 @@ export function WardenAttendance({ apiUrl, modules, user }) {
       setError(extractErrorMessage(closeError));
     }
   };
-  const override = (session, item) => {
-    setOverrideTarget({ session, item });
-  };
-
-  const submitOverride = async (session, item, reason) => {
+  const override = async (session, item) => {
     const nextStatus = item.status === 'PRESENT' ? 'ABSENT' : 'PRESENT';
     const prevSessions = sessions;
     setSessions((current) => applyOptimisticOverride(current, session.id, item.student_id, nextStatus));
@@ -141,9 +135,13 @@ export function WardenAttendance({ apiUrl, modules, user }) {
     try {
       await requestJson(apiUrl, `/sessions/${encodeURIComponent(session.id)}/override`, {
         method: 'POST',
-        body: JSON.stringify({ student_id: item.student_id, status: nextStatus, reason }),
+        body: JSON.stringify({
+          student_id: item.student_id,
+          status: nextStatus,
+          reason: 'Faculty manual mark',
+        }),
       });
-      setMessage('Roll-call override recorded.');
+      setMessage(`${item.roll_no || item.student_id} marked ${nextStatus === 'PRESENT' ? 'Present' : 'Absent'}`);
       void reload().catch(() => {});
     } catch (overrideError) {
       setSessions(prevSessions);
@@ -208,11 +206,6 @@ export function WardenAttendance({ apiUrl, modules, user }) {
         )}
       </section>}
       {tab === 'reports' && <DailyReportsPanel apiUrl={apiUrl} scope="HOSTEL" />}
-      <OverrideReasonDrawer
-        target={overrideTarget}
-        onClose={() => setOverrideTarget(null)}
-        onSubmit={submitOverride}
-      />
     </AttendanceShell>
   );
 }

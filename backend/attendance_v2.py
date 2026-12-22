@@ -253,7 +253,7 @@ class SessionInput(BaseModel):
 class OverrideInput(BaseModel):
     student_id: str
     status: str
-    reason: str = Field(min_length=3, max_length=500)
+    reason: Optional[str] = Field(default="", max_length=500)
 
 
 class EnrollmentWindowInput(BaseModel):
@@ -4229,9 +4229,7 @@ def override_attendance(session_id: str, body: OverrideInput, request: Request):
     status = str(body.status).upper()
     if status not in {"PRESENT", "ABSENT"}:
         raise HTTPException(status_code=400, detail="Status must be PRESENT or ABSENT.")
-    reason = body.reason.strip()
-    if len(reason) < 3:
-        raise HTTPException(status_code=422, detail="Enter an audit reason of at least 3 non-space characters.")
+    reason = str(body.reason or "").strip() or "Faculty manual mark"
     backend = request.app.state.attendance_v2_backend
     conn = backend["get_conn"]()
     try:

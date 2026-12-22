@@ -669,9 +669,7 @@ test('Faculty manual override and Warden roll-call controls are reachable on mob
   await expect(page.getByRole('heading', { name: 'Warden attendance' })).toBeVisible();
   await expect(page.getByRole('button', { name: /Manual mark present/ })).toBeVisible();
   await page.getByRole('button', { name: /Manual mark present/ }).click();
-  await page.getByLabel(/Audit reason/i).fill('Student phone unavailable');
-  await page.getByRole('button', { name: 'Confirm PRESENT' }).click();
-  await expect(page.getByText('Roll-call override recorded.')).toBeVisible();
+  await expect(page.getByText(/marked Present/i)).toBeVisible();
   await expectNoHorizontalOverflow(page);
 });
 

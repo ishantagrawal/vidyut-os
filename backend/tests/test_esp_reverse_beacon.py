@@ -1070,3 +1070,28 @@ def test_android_ble_nonce_endpoint_e2e_creates_missing_replay_table_without_500
         assert replay_status == 403
     finally:
         raw_connection.close()
+
+
+def test_override_attendance_allows_omitted_reason_and_audits_default_faculty_mark(reverse_beacon):
+    raw_connection, request, _created_at, _now = reverse_beacon
+    marked = attendance_v2.override_attendance(
+        SESSION_ID,
+        attendance_v2.OverrideInput(student_id=STUDENT_ID, status="PRESENT"),
+        request,
+    )
+    assert marked["success"] is True
+    assert marked["status"] == "PRESENT"
+    assert marked["method"] == "MANUAL_OVERRIDE"
+
+    record = raw_connection.execute(
+        "SELECT override_reason FROM attendance_v2_records WHERE session_id = ? AND student_id = ?",
+        (SESSION_ID, STUDENT_ID),
+    ).fetchone()
+    assert record["override_reason"] == "Faculty manual mark"
+    audit = raw_connection.execute(
+        "SELECT reason, actor_id, created_at FROM attendance_v2_record_audit WHERE session_id = ? AND student_id = ?",
+        (SESSION_ID, STUDENT_ID),
+    ).fetchone()
+    assert audit["reason"] == "Faculty manual mark"
+    assert audit["actor_id"] == FACULTY_ID
+    assert audit["created_at"]

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { motion } from 'framer-motion';
-import { CheckCircle2, Radio, RefreshCw, WifiOff } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Radio, RefreshCw, WifiOff } from 'lucide-react';
 import { apiFetch } from '../api';
 import { getOfflineQueueCount, replayOfflineQueue } from '../utils/offlineQueue';
 import {
@@ -16,7 +16,6 @@ import {
 import { Button, Card, StatusPill } from './ui/DesignSystem';
 import { ListRowSkeleton } from './SkeletonLoader';
 import { FacultyAttendanceReports } from './AttendanceOnlyPortals';
-import { OverrideReasonDrawer } from './attendance-only/OverrideReasonDrawer';
 import { shortRollTileLabel } from './attendance-only/SessionCards';
 import { downloadPdf, localDateString } from './attendance-only/attendanceApi';
 
@@ -163,10 +162,9 @@ export default function FacultyAttendancePortal({
   const [pendingCompletionsCount, setPendingCompletionsCount] = useState(() => listPendingAttendancePayloads().length);
   const [beaconsMask, setBeaconsMask] = useState(1);
   const [remainingSeconds, setRemainingSeconds] = useState(SESSION_DURATION_MINUTES * 60);
-  const [sessionPanelMode, setSessionPanelMode] = useState('live');
-  const [rosterFilter, setRosterFilter] = useState('ALL');
+  const [sessionPanelMode, setSessionPanelMode] = useState('grid');
+  const [rosterFilter, setRosterFilter] = useState('ABSENT');
   const [rosterSearch, setRosterSearch] = useState('');
-  const [overrideTarget, setOverrideTarget] = useState(null);
   const [activationStatus, setActivationStatus] = useState('idle');
   const [activationMessage, setActivationMessage] = useState('');
   const autoCompletedSessionsRef = useRef(new Set());
@@ -814,10 +812,11 @@ export default function FacultyAttendancePortal({
     });
   }, [rosterFilter, rosterSearch, rosterStudents]);
 
-  const submitManualOverride = useCallback(async (session, item, reason) => {
+  const submitManualOverride = useCallback(async (session, item, reason = 'Faculty manual mark') => {
     const targetSessionId = session?.sessionId || session?.session_id || session?.id || effectiveSessionId;
     if (!targetSessionId || !item?.student_id) return;
     const nextStatus = item.status === 'PRESENT' ? 'ABSENT' : 'PRESENT';
+    const rollDisplay = item.roll_no || item.student_id;
     const detailKey = ['faculty', 'session-detail', targetSessionId, apiUrl];
     const previousDetail = queryClient.getQueryData(detailKey);
     if (previousDetail?.students) {
@@ -831,6 +830,7 @@ export default function FacultyAttendancePortal({
       });
     }
     setError('');
+    setNotice(`${rollDisplay} marked ${nextStatus === 'PRESENT' ? 'Present' : 'Absent'}`);
     try {
       const response = await apiFetch(`${apiUrl}/api/attendance-v2/sessions/${encodeURIComponent(targetSessionId)}/override`, {
         method: 'POST',
@@ -845,7 +845,6 @@ export default function FacultyAttendancePortal({
       if (!response.ok) {
         throw new Error(data.detail || `Manual override failed (${response.status}).`);
       }
-      setNotice(`Marked ${item.roll_no || item.student_id} ${nextStatus}.`);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: detailKey }),
         queryClient.invalidateQueries({ queryKey }),
@@ -854,6 +853,7 @@ export default function FacultyAttendancePortal({
       if (previousDetail) {
         queryClient.setQueryData(detailKey, previousDetail);
       }
+      setNotice('');
       setError(overrideError.message || 'Could not save the manual attendance override.');
     }
   }, [apiUrl, effectiveSessionId, queryClient, queryKey]);
@@ -1021,189 +1021,256 @@ export default function FacultyAttendancePortal({
             </Button>
           </>
         ) : (
-          <div className="mt-4 border-t border-[var(--border-subtle)] pt-4">
-            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-              <span className="inline-flex min-w-0 items-center gap-2 text-sm font-semibold text-[var(--status-ok-text)]">
-                <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-500" />
-                <span className="truncate">LIVE · {effectiveRoomName}</span>
-                <span className="rounded-md bg-[var(--status-ok-bg)] px-1.5 py-0.5 font-mono text-xs tabular-nums">
-                  {formatCountdown(remainingSeconds)}
-                </span>
-              </span>
-              <div className="flex shrink-0 flex-wrap items-center gap-2">
-                <StatusPill
-                  className="whitespace-nowrap tabular-nums"
-                  tone={activeBeaconCount === 3 ? 'success' : 'warning'}
+          <div className="av-live-session-shell mt-4">
+            <header className="av-live-navy-header">
+              <div className="av-live-navy-top">
+                <div className="flex min-w-0 items-center gap-2">
+                  <button
+                    type="button"
+                    className="av-live-hero-back"
+                    onClick={() => setSessionPanelMode((mode) => (mode === 'list' ? 'grid' : 'list'))}
+                    aria-label={sessionPanelMode === 'list' ? 'Switch to Roll Grid' : 'Switch to Student List'}
+                  >
+                    <ArrowLeft size={16} />
+                  </button>
+                  <span className="av-live-timer-pill">
+                    <i className="av-live-timer-dot" />
+                    Live · <span className="av-tabular">{formatCountdown(remainingSeconds)}</span>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="av-live-view-switch"
+                  onClick={resendRoomActivation}
+                  disabled={loading !== ''}
                 >
+                  {loading === 'activation' ? 'Re-sending…' : 'Re-send Activation'}
+                </button>
+              </div>
+              <p className="av-live-context-label">
+                {effectiveSession.section || effectiveSession.division || effectiveSession.courseCode || effectiveSession.course_code || 'Course roster'}
+                {' · '}
+                {effectiveRoomName || 'Classroom'}
+              </p>
+              <div className="mt-1 flex flex-wrap items-baseline justify-between gap-2">
+                <div className="av-live-big-counter">
+                  <strong className="av-tabular">{rosterStudents.length ? rosterPresentCount : presentCount}</strong>
+                  <span className="av-tabular">/ {rosterStudents.length} present</span>
+                </div>
+                <span className="rounded-full bg-white/10 px-2.5 py-1 text-[11px] font-semibold tabular-nums text-slate-200">
                   <Radio className="mr-1 inline h-3 w-3" />
                   {activeBeaconCount}/3 Beacons Active
-                </StatusPill>
-                <StatusPill className="whitespace-nowrap tabular-nums" tone="success">
-                  Present: {presentCount}
-                </StatusPill>
+                </span>
               </div>
-            </div>
-            <p className="mt-4 text-sm font-semibold text-[var(--text-primary)]">
-              {effectiveSession.courseCode || effectiveSession.course_code || 'Attendance'}
-              {' · '}
-              {effectiveSession.courseTitle || effectiveSession.course_title || 'Class attendance'}
-            </p>
-            <p className="mt-1 text-xs text-[var(--text-secondary)]">
-              {effectiveSession.section || effectiveSession.division || 'Course roster'}
-              {' · '}
-              {user?.full_name || user?.name || 'Faculty'}
-            </p>
-            <div className="mt-4 inline-grid w-full grid-cols-2 gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1" role="tablist" aria-label="Session control views">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={sessionPanelMode === 'live'}
-                onClick={() => setSessionPanelMode('live')}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                  sessionPanelMode === 'live'
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
-                    : 'text-[var(--text-secondary)]'
-                }`}
+              <div
+                className="av-live-bar-track"
+                role="progressbar"
+                aria-valuenow={rosterStudents.length ? Math.round((rosterPresentCount / rosterStudents.length) * 100) : 0}
+                aria-valuemin={0}
+                aria-valuemax={100}
               >
-                Live BLE
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={sessionPanelMode === 'manual'}
-                onClick={() => setSessionPanelMode('manual')}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold tabular-nums transition ${
-                  sessionPanelMode === 'manual'
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
-                    : 'text-[var(--text-secondary)]'
-                }`}
-              >
-                Manual Grid ({rosterStudents.length})
-              </button>
-            </div>
-            {sessionPanelMode === 'live' && (
-              <>
-                {activationStatus !== 'idle' && (
-                  <div
-                    role="status"
-                    className={`mt-3 flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs font-semibold ${
-                      activationStatus === 'failed'
-                        ? 'border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-text)]'
-                        : activationStatus === 'activated'
-                          ? 'border-[var(--status-ok-border)] bg-[var(--status-ok-bg)] text-[var(--status-ok-text)]'
-                          : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)]'
-                    }`}
-                  >
-                    <span>{activationMessage}</span>
-                  </div>
-                )}
+                <span
+                  style={{
+                    width: `${rosterStudents.length ? Math.round((rosterPresentCount / rosterStudents.length) * 100) : 0}%`,
+                  }}
+                />
+              </div>
+              <span className="sr-only">LIVE · {effectiveRoomName}</span>
+            </header>
+
+            <div className="av-live-body">
+              {activationStatus !== 'idle' && (
+                <div
+                  role="status"
+                  className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs font-semibold ${
+                    activationStatus === 'failed'
+                      ? 'border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-text)]'
+                      : activationStatus === 'activated'
+                        ? 'border-[var(--status-ok-border)] bg-[var(--status-ok-bg)] text-[var(--status-ok-text)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)]'
+                  }`}
+                >
+                  <span>{activationMessage}</span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[var(--text-primary)]">
+                  {effectiveSession.courseCode || effectiveSession.course_code || 'Attendance'}
+                  {' · '}
+                  {effectiveSession.courseTitle || effectiveSession.course_title || 'Class attendance'}
+                </span>
                 <Button
                   type="button"
-                  className="mt-4 w-full"
+                  variant="secondary"
+                  className="shrink-0 whitespace-nowrap"
                   onClick={() => void endAndSubmitNow({ stopChain: true, trigger: 'manual' })}
                   disabled={loading !== ''}
                 >
-                  <CheckCircle2 className="mr-2 h-4 w-4" />
+                  <CheckCircle2 className="mr-1.5 h-3.5 w-3.5" />
                   {loading === 'submit' ? 'Ending & Submitting…' : 'End & Submit Now'}
                 </Button>
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                  <button
-                    type="button"
-                    className="text-xs font-semibold text-[var(--text-secondary)] underline-offset-4 hover:underline disabled:opacity-50"
-                    onClick={resendRoomActivation}
-                    disabled={loading !== ''}
-                  >
-                    {loading === 'activation' ? 'Re-sending…' : 'Re-send Room Activation'}
-                  </button>
-                  <span className="text-[11px] text-[var(--text-secondary)]">
-                    Auto-submits at 00:00
-                  </span>
-                </div>
-              </>
-            )}
-            <div className="mt-4 border-t border-[var(--border-subtle)] pt-4">
-              <div className="av-live-grid-stats">
-                <div className="av-live-grid-count">
-                  <strong className="av-tabular">{rosterPresentCount}</strong>
-                  <span className="av-tabular">of {rosterStudents.length} present</span>
-                </div>
-                <div className="av-live-grid-pills">
-                  <span className="av-pill-absent av-tabular">{rosterAbsentCount} absent</span>
-                  <span className="av-pill-manual av-tabular">{rosterManualCount} marked by you</span>
-                </div>
               </div>
-              <div className="av-live-grid-legend mt-3">
-                <span><i className="is-present" /> Present</span>
-                <span><i className="is-absent" /> Absent</span>
-                <span><i className="is-manual" /> Manual</span>
-                <small>Tap to change</small>
+
+              <input
+                type="search"
+                className="box-border min-h-10 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 text-sm text-[var(--text-primary)]"
+                placeholder="Search by roll number or name..."
+                value={rosterSearch}
+                onChange={(event) => setRosterSearch(event.target.value)}
+                aria-label="Search by roll number or name"
+              />
+
+              <div className="av-dual-toggle" role="tablist" aria-label="Session control views">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sessionPanelMode === 'grid'}
+                  className={sessionPanelMode === 'grid' ? 'is-active' : ''}
+                  onClick={() => setSessionPanelMode('grid')}
+                >
+                  Roll Grid
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sessionPanelMode === 'list'}
+                  className={sessionPanelMode === 'list' ? 'is-active' : ''}
+                  onClick={() => setSessionPanelMode('list')}
+                >
+                  Student List
+                </button>
               </div>
-              <div className="mt-3 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto]">
-                <input
-                  type="search"
-                  className="box-border min-h-10 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 text-sm text-[var(--text-primary)]"
-                  placeholder="Search roll number or name…"
-                  value={rosterSearch}
-                  onChange={(event) => setRosterSearch(event.target.value)}
-                  aria-label="Search roster students"
-                />
-                <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter manual attendance roster">
-                  {[
-                    { id: 'ALL', label: `All (${rosterStudents.length})` },
-                    { id: 'ABSENT', label: `Absent (${rosterAbsentCount})` },
-                    { id: 'PRESENT', label: `Present (${rosterPresentCount})` },
-                  ].map((chip) => (
-                    <button
-                      type="button"
-                      key={chip.id}
-                      onClick={() => setRosterFilter(chip.id)}
-                      className={`rounded-full px-3 py-1.5 text-xs font-semibold tabular-nums transition ${
-                        rosterFilter === chip.id
-                          ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-ink)]'
-                          : 'border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)]'
-                      }`}
-                    >
-                      {chip.label}
-                    </button>
-                  ))}
+
+              {sessionPanelMode === 'grid' ? (
+                <div className="grid gap-3">
+                  <div className="av-live-grid-stats">
+                    <div className="av-live-grid-count">
+                      <strong className="av-tabular">{rosterPresentCount}</strong>
+                      <span className="av-tabular">of {rosterStudents.length} present</span>
+                    </div>
+                    <div className="av-live-grid-pills">
+                      <span className="av-pill-absent av-tabular">{rosterAbsentCount} absent</span>
+                      <span className="av-pill-manual av-tabular">{rosterManualCount} marked by you</span>
+                    </div>
+                  </div>
+                  <div className="av-live-grid-legend">
+                    <span><i className="is-present" /> Present</span>
+                    <span><i className="is-absent" /> Absent</span>
+                    <span><i className="is-manual" /> Manual</span>
+                    <small>Tap to change</small>
+                  </div>
+                  {rosterLoading && !rosterStudents.length && (
+                    <div className="p-2"><ListRowSkeleton count={3} /></div>
+                  )}
+                  {rosterStudents.length > 0 && (
+                    <div className="av-roll-matrix" role="grid" aria-label="Manual Attendance Roster Grid">
+                      {rosterStudents.filter((student) => {
+                        const query = rosterSearch.trim().toLowerCase();
+                        if (!query) return true;
+                        return (
+                          String(student.roll_no || '').toLowerCase().includes(query)
+                          || String(student.student_name || '').toLowerCase().includes(query)
+                          || String(student.student_id || '').toLowerCase().includes(query)
+                        );
+                      }).map((student, idx) => {
+                        const isPresent = student.status === 'PRESENT';
+                        const isManual = isPresent && student.method === 'MANUAL_OVERRIDE';
+                        const stateClass = isManual ? 'is-manual' : isPresent ? 'is-present' : 'is-absent';
+                        const rollDisplay = student.roll_no || student.student_id;
+                        return (
+                          <button
+                            type="button"
+                            key={`${effectiveSessionId}-${rollDisplay}-${idx}`}
+                            className={`av-roll-tile av-tabular ${stateClass}`}
+                            title={`${rollDisplay} · ${student.student_name || 'Student'}`}
+                            aria-label={isPresent
+                              ? `Mark ${rollDisplay} absent`
+                              : `Manual mark present ${rollDisplay}`}
+                            disabled={!student.student_id}
+                            onClick={() => student.student_id && void submitManualOverride(effectiveSession, student)}
+                          >
+                            {shortRollTileLabel(rollDisplay, idx)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {!rosterLoading && !rosterStudents.length && (
+                    <p className="p-3 text-xs text-[var(--text-secondary)]">
+                      No students are enrolled in this session roster yet.
+                    </p>
+                  )}
                 </div>
-              </div>
-              <div className="mt-3">
-                {rosterLoading && !rosterStudents.length && (
-                  <div className="p-2"><ListRowSkeleton count={3} /></div>
-                )}
-                {filteredRosterStudents.length > 0 && (
-                  <div className="av-roll-matrix" role="grid" aria-label="Manual Attendance Roster Grid">
+              ) : (
+                <div className="grid gap-3">
+                  <div className="av-live-section-row">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3>Absent so far · <span className="av-tabular">{rosterAbsentCount}</span></h3>
+                      <div className="flex items-center gap-1" role="group" aria-label="Filter manual attendance roster">
+                        {[
+                          { id: 'ABSENT', label: 'Absent' },
+                          { id: 'ALL', label: 'All' },
+                          { id: 'PRESENT', label: 'Present' },
+                        ].map((chip) => (
+                          <button
+                            type="button"
+                            key={chip.id}
+                            onClick={() => setRosterFilter(chip.id)}
+                            className={`rounded-full px-2.5 py-1 text-[11px] font-semibold tabular-nums transition ${
+                              rosterFilter === chip.id
+                                ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-ink)]'
+                                : 'border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)]'
+                            }`}
+                          >
+                            {chip.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <span>Tap to mark manually</span>
+                  </div>
+                  <div className="av-live-absent-card">
+                    {rosterLoading && !rosterStudents.length && (
+                      <div className="p-3"><ListRowSkeleton count={3} /></div>
+                    )}
                     {filteredRosterStudents.map((student, idx) => {
                       const isPresent = student.status === 'PRESENT';
-                      const isManual = isPresent && student.method === 'MANUAL_OVERRIDE';
-                      const stateClass = isManual ? 'is-manual' : isPresent ? 'is-present' : 'is-absent';
                       const rollDisplay = student.roll_no || student.student_id;
                       return (
-                        <button
-                          type="button"
+                        <div
+                          className="av-live-absent-row"
                           key={`${effectiveSessionId}-${rollDisplay}-${idx}`}
-                          className={`av-roll-tile av-tabular ${stateClass}`}
-                          title={`${rollDisplay} · ${student.student_name || 'Student'}`}
-                          aria-label={isPresent
-                            ? `Mark ${rollDisplay} absent`
-                            : `Manual mark present ${rollDisplay}`}
-                          disabled={!student.student_id}
-                          onClick={() => student.student_id && setOverrideTarget({ session: effectiveSession, item: student })}
                         >
-                          {shortRollTileLabel(rollDisplay, idx)}
-                        </button>
+                          <span className="av-live-roll av-tabular">{rollDisplay}</span>
+                          <span className="av-live-name">
+                            {student.student_name || student.student_id || 'Student'}
+                          </span>
+                          {student.student_id && (
+                            <button
+                              type="button"
+                              className={`av-mark-present-btn${isPresent ? ' is-present' : ''}`}
+                              aria-label={isPresent
+                                ? `Mark ${rollDisplay} absent`
+                                : `Manual mark present ${rollDisplay}`}
+                              onClick={() => void submitManualOverride(effectiveSession, student)}
+                            >
+                              {isPresent ? 'Present ✓' : 'Mark present'}
+                            </button>
+                          )}
+                        </div>
                       );
                     })}
+                    {!rosterLoading && !filteredRosterStudents.length && (
+                      <p className="p-3 text-xs text-[var(--text-secondary)]">
+                        {rosterStudents.length ? 'No students match this filter.' : 'No students are enrolled in this session roster yet.'}
+                      </p>
+                    )}
                   </div>
-                )}
-                {!rosterLoading && !filteredRosterStudents.length && (
-                  <p className="p-3 text-xs text-[var(--text-secondary)]">
-                    {rosterStudents.length ? 'No students match this filter.' : 'No students are enrolled in this session roster yet.'}
-                  </p>
-                )}
-              </div>
-              <div className="mt-4 border-t border-[var(--border-subtle)] pt-3">
+                </div>
+              )}
+
+              <div className="pt-1">
                 <button
                   type="button"
                   className="av-end-pdf-btn"
@@ -1279,11 +1346,6 @@ export default function FacultyAttendancePortal({
 
       {activeTab === 'reports' && <FacultyAttendanceReports apiUrl={apiUrl} showEmailSettings={!adminView} />}
       {(initialLoading || retryingSetup) && <ListRowSkeleton count={3} />}
-      <OverrideReasonDrawer
-        target={overrideTarget}
-        onClose={() => setOverrideTarget(null)}
-        onSubmit={submitManualOverride}
-      />
     </motion.div>
   );
 }

@@ -1802,7 +1802,7 @@
   display: grid;
   gap: 10px;
   padding: 18px 20px 22px;
-  background: #0B1320;
+  background: #0f172a;
   color: #FFFFFF;
   border-radius: 0 0 22px 22px;
 }
@@ -1812,6 +1812,48 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+}
+
+.av-live-hero-back {
+  display: inline-grid;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  place-items: center;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.08);
+  color: #FFFFFF;
+  cursor: pointer;
+}
+
+.av-dual-toggle {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--av-line);
+  border-radius: 12px;
+  background: var(--vidyut-subtle);
+}
+
+.av-dual-toggle button {
+  min-height: var(--ctl-sm);
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--av-muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.av-dual-toggle button.is-active {
+  background: var(--av-surface);
+  color: var(--av-ink);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
 .av-live-view-switch {
@@ -1931,12 +1973,12 @@
 }
 
 .av-live-absent-row {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 12px;
   padding: 12px 14px;
-  border-bottom: 1px solid var(--av-line);
+  border-bottom: 1px solid #e2e8f0;
 }
 
 .av-live-absent-row:last-child {
@@ -1944,6 +1986,8 @@
 }
 
 .av-live-roll {
+  flex-shrink: 0;
+  white-space: nowrap;
   font-family: var(--font-mono, "JetBrains Mono", ui-monospace, Consolas, monospace);
   font-size: 12.5px;
   color: var(--av-muted);
@@ -1951,6 +1995,7 @@
 }
 
 .av-live-name {
+  flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1962,6 +2007,7 @@
 
 .av-mark-present-btn {
   min-height: var(--ctl-sm);
+  flex-shrink: 0;
   padding: 0 12px;
   border: 1px solid var(--av-border-input);
   border-radius: 10px;
@@ -1972,6 +2018,12 @@
   font-weight: 650;
   cursor: pointer;
   white-space: nowrap;
+}
+
+.av-mark-present-btn.is-present {
+  border-color: var(--status-ok-border);
+  background: var(--status-ok-bg);
+  color: var(--status-ok-text);
 }
 
 .av-mark-present-btn:hover {

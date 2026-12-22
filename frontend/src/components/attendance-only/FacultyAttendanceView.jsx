@@ -30,7 +30,6 @@ import {
   requestJson,
 } from './attendanceApi';
 import { DailyReportsPanel } from './DailyReportsPanel';
-import { OverrideReasonDrawer } from './OverrideReasonDrawer';
 import { SessionCards } from './SessionCards';
 
 export function classGroupKey(group) {
@@ -72,7 +71,6 @@ export function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
   const [offloadingBle, setOffloadingBle] = useState(false);
   const [cachedTicket, setCachedTicket] = useState(() => readSwrCache(FACULTY_TICKET_CACHE_KEY, { maxAgeMs: 86400000 })?.data || null);
   const [loading, setLoading] = useState(() => !cachedBootstrap);
-  const [overrideTarget, setOverrideTarget] = useState(null);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const mountedRef = useRef(true);
@@ -434,11 +432,7 @@ export function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
       setError(extractErrorMessage(closeError));
     }
   };
-  const override = (session, item) => {
-    setOverrideTarget({ session, item });
-  };
-
-  const submitOverride = async (session, item, reason) => {
+  const override = async (session, item) => {
     const nextStatus = item.status === 'PRESENT' ? 'ABSENT' : 'PRESENT';
     const prevSessions = sessions;
     setSessions((current) => applyOptimisticOverride(current, session.id, item.student_id, nextStatus));
@@ -449,9 +443,13 @@ export function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
     try {
       await requestJson(apiUrl, `/sessions/${encodeURIComponent(session.id)}/override`, {
         method: 'POST',
-        body: JSON.stringify({ student_id: item.student_id, status: nextStatus, reason }),
+        body: JSON.stringify({
+          student_id: item.student_id,
+          status: nextStatus,
+          reason: 'Faculty manual mark',
+        }),
       });
-      setMessage('Attendance override recorded.');
+      setMessage(`${item.roll_no || item.student_id} marked ${nextStatus === 'PRESENT' ? 'Present' : 'Absent'}`);
       void reload().catch(() => {});
     } catch (overrideError) {
       setSessions(prevSessions);
@@ -721,11 +719,6 @@ export function FacultyAttendance({ apiUrl, user, onSelectionChange }) {
         )
       )}
       {tab === 'reports' && <DailyReportsPanel apiUrl={apiUrl} scope="CLASS" />}
-      <OverrideReasonDrawer
-        target={overrideTarget}
-        onClose={() => setOverrideTarget(null)}
-        onSubmit={submitOverride}
-      />
     </AttendanceShell>
   );
 }
