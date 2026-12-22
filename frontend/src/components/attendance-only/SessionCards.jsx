@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { extractErrorMessage } from '../../utils/errorParser.ts';
-import { Button, Icon } from '../ui/DesignSystem';
+import { Button, Icon, StatusPill } from '../ui/DesignSystem';
 import { ListRowSkeleton } from '../SkeletonLoader';
 import {
   Drawer,
@@ -30,6 +30,8 @@ export function shortRollTileLabel(rollNo, fallbackIndex) {
 
 export function SessionCards({ apiUrl, sessions, onClose, onOverride }) {
   const [viewMode, setViewMode] = useState('list');
+  const [rosterFilter, setRosterFilter] = useState('ALL');
+  const [rosterSearch, setRosterSearch] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [auditRows, setAuditRows] = useState({});
   const [auditOpen, setAuditOpen] = useState({});
@@ -68,6 +70,18 @@ export function SessionCards({ apiUrl, sessions, onClose, onOverride }) {
         const presentCount = session.present_count ?? students.filter((student) => student.status === 'PRESENT').length;
         const absentStudents = students.filter((student) => student.status !== 'PRESENT');
         const manualCount = students.filter((student) => student.status === 'PRESENT' && student.method === 'MANUAL_OVERRIDE').length;
+        const normalizedQuery = rosterSearch.trim().toLowerCase();
+        const filteredStudents = students.filter((item) => {
+          const isPresent = item.status === 'PRESENT';
+          if (rosterFilter === 'PRESENT' && !isPresent) return false;
+          if (rosterFilter === 'ABSENT' && isPresent) return false;
+          if (!normalizedQuery) return true;
+          return (
+            String(item.roll_no || '').toLowerCase().includes(normalizedQuery)
+            || String(item.student_name || '').toLowerCase().includes(normalizedQuery)
+            || String(item.student_id || '').toLowerCase().includes(normalizedQuery)
+          );
+        });
         const progress = students.length ? Math.round((presentCount / students.length) * 100) : 0;
         const timerText = formatElapsedTimer(session.created_at, nowMs);
         const contextLabel = [
@@ -81,14 +95,27 @@ export function SessionCards({ apiUrl, sessions, onClose, onOverride }) {
               <>
                 <header className="av-live-navy-header">
                   <div className="av-live-navy-top">
-                    <button
-                      type="button"
-                      className="av-live-view-switch"
-                      onClick={() => setViewMode('grid')}
-                      aria-label="Switch to roll-number grid view"
-                    >
-                      Roll grid
-                    </button>
+                    <div className="inline-flex rounded-full bg-white/10 p-0.5" role="group" aria-label="Session view mode">
+                      <button
+                        type="button"
+                        className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
+                          viewMode === 'list' ? 'bg-white text-slate-900' : 'text-white/80'
+                        }`}
+                        onClick={() => setViewMode('list')}
+                      >
+                        Manual Grid
+                      </button>
+                      <button
+                        type="button"
+                        className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
+                          viewMode === 'grid' ? 'bg-white text-slate-900' : 'text-white/80'
+                        }`}
+                        onClick={() => setViewMode('grid')}
+                        aria-label="Switch to roll-number grid view"
+                      >
+                        Roll Tiles
+                      </button>
+                    </div>
                     <span className="av-live-timer-pill">
                       <i className="av-live-timer-dot" />
                       Live · <span className="av-tabular">{timerText}</span>
@@ -106,29 +133,70 @@ export function SessionCards({ apiUrl, sessions, onClose, onOverride }) {
 
                 <div className="av-live-body">
                   <div className="av-live-section-row">
-                    <h3>Absent so far · <span className="av-tabular">{absentStudents.length}</span></h3>
+                    <h3>Manual Attendance Roster · <span className="av-tabular">{filteredStudents.length}</span></h3>
                     <span>Tap to mark manually</span>
                   </div>
 
+                  <div className="mb-3 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto]">
+                    <input
+                      type="search"
+                      className="box-border min-h-10 w-full rounded-xl border border-[var(--av-line)] bg-[var(--av-surface)] px-3 text-sm text-[var(--av-ink)]"
+                      placeholder="Search roll number or name…"
+                      value={rosterSearch}
+                      onChange={(event) => setRosterSearch(event.target.value)}
+                      aria-label="Filter session roster"
+                    />
+                    <div className="flex items-center gap-1.5" role="group" aria-label="Roster status filter">
+                      {[
+                        { id: 'ALL', label: `All (${students.length})` },
+                        { id: 'ABSENT', label: `Absent (${absentStudents.length})` },
+                        { id: 'PRESENT', label: `Present (${presentCount})` },
+                      ].map((chip) => (
+                        <button
+                          type="button"
+                          key={chip.id}
+                          onClick={() => setRosterFilter(chip.id)}
+                          className={`rounded-full px-3 py-1.5 text-xs font-semibold tabular-nums transition ${
+                            rosterFilter === chip.id
+                              ? 'bg-[var(--av-ink)] text-[var(--av-surface)]'
+                              : 'border border-[var(--av-line)] bg-[var(--av-surface)] text-[var(--av-muted)]'
+                          }`}
+                        >
+                          {chip.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
                   <div className="av-live-absent-card">
-                    {absentStudents.map((item) => (
-                      <div className="av-live-absent-row" key={`${session.id}-${item.roll_no}`}>
-                        <span className="av-live-roll av-tabular">{item.roll_no}</span>
-                        <span className="av-live-name">{item.student_name || item.student_id || 'Not linked'}</span>
-                        {item.student_id && (
-                          <button
-                            type="button"
-                            className="av-mark-present-btn"
-                            aria-label={`Manual mark present ${item.roll_no}`}
-                            onClick={() => onOverride(session, item)}
-                          >
-                            Mark present
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                    {!absentStudents.length && (
-                      <p className="av-empty" style={{ padding: '16px' }}>All students are marked present.</p>
+                    {filteredStudents.map((item) => {
+                      const isPresent = item.status === 'PRESENT';
+                      return (
+                        <div className="av-live-absent-row" key={`${session.id}-${item.roll_no}`}>
+                          <span className="av-live-roll av-tabular">{item.roll_no}</span>
+                          <span className="av-live-name">
+                            {item.student_name || item.student_id || 'Not linked'}
+                          </span>
+                          <StatusPill tone={isPresent ? 'success' : 'warning'}>
+                            {isPresent ? 'PRESENT' : 'ABSENT'}
+                          </StatusPill>
+                          {item.student_id && (
+                            <button
+                              type="button"
+                              className="av-mark-present-btn"
+                              aria-label={isPresent
+                                ? `Mark ${item.roll_no} absent`
+                                : `Manual mark present ${item.roll_no}`}
+                              onClick={() => onOverride(session, item)}
+                            >
+                              {isPresent ? 'Mark absent' : 'Mark present'}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {!filteredStudents.length && (
+                      <p className="av-empty" style={{ padding: '16px' }}>No students match this filter.</p>
                     )}
                   </div>
                 </div>

@@ -83,6 +83,10 @@ async function getFaceLandmarker() {
   return landmarkerPromise;
 }
 
+export function prewarmFaceLandmarker() {
+  return getFaceLandmarker().catch(() => null);
+}
+
 function loadFaceLandmarkerWithTimeout(signal) {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -118,6 +122,7 @@ export async function verifyLocalBlinkGesture(video, onStatus, signal) {
   let eyesWereOpen = false;
   let blinkDetected = false;
   let lastVideoTime = -1;
+  let prevNose = null;
 
   onStatus('Center your face and blink both eyes once');
 
@@ -153,19 +158,30 @@ export async function verifyLocalBlinkGesture(video, onStatus, signal) {
         const rightBlink = categories.find((category) => category.categoryName === 'eyeBlinkRight')?.score || 0;
         const landmarks = result.faceLandmarks?.[0];
         if (landmarks?.length) {
-          const eyesOpen = leftBlink < 0.25 && rightBlink < 0.25;
-          if (!blinkDetected) {
-            if (eyesOpen) eyesWereOpen = true;
-            if (eyesWereOpen && leftBlink > 0.45 && rightBlink > 0.45) {
-              blinkDetected = true;
-              onStatus('Blink detected. Open both eyes and hold still…');
+          const nose = landmarks[1];
+          const noseDelta = (nose && prevNose)
+            ? Math.hypot(nose.x - prevNose.x, nose.y - prevNose.y)
+            : 0;
+          if (nose) prevNose = { x: nose.x, y: nose.y };
+
+          if (noseDelta <= 0.03) {
+            const eyesOpen = leftBlink < 0.32 && rightBlink < 0.32;
+            const blinkAvg = (leftBlink + rightBlink) / 2;
+            const blinkedNow = (leftBlink > 0.36 && rightBlink > 0.36) || blinkAvg > 0.38;
+            if (!blinkDetected) {
+              if (eyesOpen) eyesWereOpen = true;
+              if (eyesWereOpen && blinkedNow) {
+                blinkDetected = true;
+                onStatus('Blink detected. Hold still with eyes open…');
+              }
+            } else if (eyesOpen) {
+              finish(null, landmarks);
+              return;
             }
-          } else if (eyesOpen) {
-            finish(null, landmarks);
-            return;
           }
         } else {
           eyesWereOpen = false;
+          prevNose = null;
         }
       }
       frameId = requestAnimationFrame(detect);

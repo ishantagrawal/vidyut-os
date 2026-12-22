@@ -8,7 +8,7 @@ export default function BrandLoadingScreen({ label = 'Opening Vidyut OS' }) {
       <span>{label}</span>
       <i />
       <style>{`
-        .cv-loader-screen { min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 24px; background: #FAFAFB; color: #111827; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+        .cv-loader-screen { min-height: 100dvh; max-width: 960px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 24px; background: var(--vidyut-canvas, #FAFAFB); color: var(--vidyut-ink, #111827); font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
         .cv-loader-mark { display: grid; width: 52px; height: 52px; place-items: center; border: 1px solid #E5E7EB; border-radius: 15px; background: #FFFFFF; color: #0F62FE; font-size: 15px; font-weight: 800; letter-spacing: -.05em; }
         .cv-loader-screen strong { font-size: 16px; letter-spacing: -.03em; }
         .cv-loader-screen span { color: #64748B; font-size: 12px; }

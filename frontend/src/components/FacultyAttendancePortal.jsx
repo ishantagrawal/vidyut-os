@@ -16,6 +16,7 @@ import {
 import { Button, Card, StatusPill } from './ui/DesignSystem';
 import { ListRowSkeleton } from './SkeletonLoader';
 import { FacultyAttendanceReports } from './AttendanceOnlyPortals';
+import { OverrideReasonDrawer } from './attendance-only/OverrideReasonDrawer';
 
 const FACULTY_QUERY_INTERVAL_MS = 4000;
 const SESSION_DURATION_MINUTES = 10;
@@ -160,6 +161,10 @@ export default function FacultyAttendancePortal({
   const [pendingCompletionsCount, setPendingCompletionsCount] = useState(() => listPendingAttendancePayloads().length);
   const [beaconsMask, setBeaconsMask] = useState(1);
   const [remainingSeconds, setRemainingSeconds] = useState(SESSION_DURATION_MINUTES * 60);
+  const [sessionPanelMode, setSessionPanelMode] = useState('live');
+  const [rosterFilter, setRosterFilter] = useState('ALL');
+  const [rosterSearch, setRosterSearch] = useState('');
+  const [overrideTarget, setOverrideTarget] = useState(null);
   const autoCompletedSessionsRef = useRef(new Set());
   const completingSessionRef = useRef(false);
 
@@ -701,7 +706,92 @@ export default function FacultyAttendancePortal({
   const openSessionForRoom = sessions.find((session) => (
     (session.session_id || session.id) === (effectiveSession?.sessionId || effectiveSession?.id)
   ));
-  const presentCount = Number(openSessionForRoom?.present_count ?? effectiveSession?.present_count ?? 0);
+  const effectiveSessionId = effectiveSession?.sessionId || effectiveSession?.session_id || effectiveSession?.id || '';
+  const { data: sessionDetail, isLoading: rosterLoading } = useQuery({
+    queryKey: ['faculty', 'session-detail', effectiveSessionId, apiUrl],
+    enabled: Boolean(apiUrl && effectiveSessionId),
+    refetchInterval: FACULTY_QUERY_INTERVAL_MS,
+    queryFn: ({ signal }) => getJson(
+      apiUrl,
+      `/api/attendance-v2/sessions/${encodeURIComponent(effectiveSessionId)}`,
+      { signal },
+    ),
+  });
+  const rosterStudents = useMemo(() => (
+    Array.isArray(sessionDetail?.students)
+      ? sessionDetail.students
+      : Array.isArray(effectiveSession?.students)
+        ? effectiveSession.students
+        : []
+  ), [effectiveSession?.students, sessionDetail?.students]);
+  const rosterPresentCount = rosterStudents.filter((student) => student.status === 'PRESENT').length;
+  const rosterAbsentCount = rosterStudents.filter((student) => student.status !== 'PRESENT').length;
+  const filteredRosterStudents = useMemo(() => {
+    const query = rosterSearch.trim().toLowerCase();
+    return rosterStudents.filter((student) => {
+      const isPresent = student.status === 'PRESENT';
+      if (rosterFilter === 'PRESENT' && !isPresent) return false;
+      if (rosterFilter === 'ABSENT' && isPresent) return false;
+      if (!query) return true;
+      return (
+        String(student.roll_no || '').toLowerCase().includes(query)
+        || String(student.student_name || '').toLowerCase().includes(query)
+        || String(student.student_id || '').toLowerCase().includes(query)
+      );
+    });
+  }, [rosterFilter, rosterSearch, rosterStudents]);
+
+  const submitManualOverride = useCallback(async (session, item, reason) => {
+    const targetSessionId = session?.sessionId || session?.session_id || session?.id || effectiveSessionId;
+    if (!targetSessionId || !item?.student_id) return;
+    const nextStatus = item.status === 'PRESENT' ? 'ABSENT' : 'PRESENT';
+    const detailKey = ['faculty', 'session-detail', targetSessionId, apiUrl];
+    const previousDetail = queryClient.getQueryData(detailKey);
+    if (previousDetail?.students) {
+      queryClient.setQueryData(detailKey, {
+        ...previousDetail,
+        students: previousDetail.students.map((student) => (
+          student.student_id === item.student_id
+            ? { ...student, status: nextStatus, method: 'MANUAL_OVERRIDE', override_reason: reason }
+            : student
+        )),
+      });
+    }
+    setError('');
+    try {
+      const response = await apiFetch(`${apiUrl}/api/attendance-v2/sessions/${encodeURIComponent(targetSessionId)}/override`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          student_id: item.student_id,
+          status: nextStatus,
+          reason,
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.detail || `Manual override failed (${response.status}).`);
+      }
+      setNotice(`Marked ${item.roll_no || item.student_id} ${nextStatus}.`);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: detailKey }),
+        queryClient.invalidateQueries({ queryKey }),
+      ]);
+    } catch (overrideError) {
+      if (previousDetail) {
+        queryClient.setQueryData(detailKey, previousDetail);
+      }
+      setError(overrideError.message || 'Could not save the manual attendance override.');
+    }
+  }, [apiUrl, effectiveSessionId, queryClient, queryKey]);
+
+  const presentCount = Number(
+    sessionDetail?.present_count
+    ?? openSessionForRoom?.present_count
+    ?? effectiveSession?.present_count
+    ?? rosterPresentCount
+    ?? 0,
+  );
   const activeBeaconCount = countActiveBeacons(beaconsMask);
   const effectiveRoomName = effectiveSession?.room_code || effectiveSession?.roomId || selectedBeacon?.name;
 
@@ -890,27 +980,145 @@ export default function FacultyAttendancePortal({
               {' · '}
               {user?.full_name || user?.name || 'Faculty'}
             </p>
-            <Button
-              type="button"
-              className="mt-4 w-full"
-              onClick={() => void endAndSubmitNow({ stopChain: true, trigger: 'manual' })}
-              disabled={loading !== ''}
-            >
-              <CheckCircle2 className="mr-2 h-4 w-4" />
-              {loading === 'submit' ? 'Ending & Submitting…' : 'End & Submit Now'}
-            </Button>
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="mt-4 inline-grid w-full grid-cols-2 gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1" role="tablist" aria-label="Session control views">
               <button
                 type="button"
-                className="text-xs font-semibold text-[var(--text-secondary)] underline-offset-4 hover:underline disabled:opacity-50"
-                onClick={resendRoomActivation}
-                disabled={loading !== ''}
+                role="tab"
+                aria-selected={sessionPanelMode === 'live'}
+                onClick={() => setSessionPanelMode('live')}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                  sessionPanelMode === 'live'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                    : 'text-[var(--text-secondary)]'
+                }`}
               >
-                {loading === 'activation' ? 'Re-sending…' : 'Re-send Room Activation'}
+                Live BLE
               </button>
-              <span className="text-[11px] text-[var(--text-secondary)]">
-                Auto-submits at 00:00
-              </span>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sessionPanelMode === 'manual'}
+                onClick={() => setSessionPanelMode('manual')}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold tabular-nums transition ${
+                  sessionPanelMode === 'manual'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                    : 'text-[var(--text-secondary)]'
+                }`}
+              >
+                Manual Grid ({rosterStudents.length})
+              </button>
+            </div>
+            {sessionPanelMode === 'live' && (
+              <>
+                <Button
+                  type="button"
+                  className="mt-4 w-full"
+                  onClick={() => void endAndSubmitNow({ stopChain: true, trigger: 'manual' })}
+                  disabled={loading !== ''}
+                >
+                  <CheckCircle2 className="mr-2 h-4 w-4" />
+                  {loading === 'submit' ? 'Ending & Submitting…' : 'End & Submit Now'}
+                </Button>
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    className="text-xs font-semibold text-[var(--text-secondary)] underline-offset-4 hover:underline disabled:opacity-50"
+                    onClick={resendRoomActivation}
+                    disabled={loading !== ''}
+                  >
+                    {loading === 'activation' ? 'Re-sending…' : 'Re-send Room Activation'}
+                  </button>
+                  <span className="text-[11px] text-[var(--text-secondary)]">
+                    Auto-submits at 00:00
+                  </span>
+                </div>
+              </>
+            )}
+            <div className="mt-4 border-t border-[var(--border-subtle)] pt-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-bold uppercase tracking-wide text-[var(--text-secondary)]">
+                  Manual Attendance Roster Grid
+                </h3>
+                <span className="text-xs tabular-nums text-[var(--text-secondary)]">
+                  {rosterPresentCount} present · {rosterAbsentCount} absent
+                </span>
+              </div>
+              <div className="mt-2.5 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto]">
+                <input
+                  type="search"
+                  className="box-border min-h-10 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 text-sm text-[var(--text-primary)]"
+                  placeholder="Search roll number or name…"
+                  value={rosterSearch}
+                  onChange={(event) => setRosterSearch(event.target.value)}
+                  aria-label="Search roster students"
+                />
+                <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter manual attendance roster">
+                  {[
+                    { id: 'ALL', label: `All (${rosterStudents.length})` },
+                    { id: 'ABSENT', label: `Absent (${rosterAbsentCount})` },
+                    { id: 'PRESENT', label: `Present (${rosterPresentCount})` },
+                  ].map((chip) => (
+                    <button
+                      type="button"
+                      key={chip.id}
+                      onClick={() => setRosterFilter(chip.id)}
+                      className={`rounded-full px-3 py-1.5 text-xs font-semibold tabular-nums transition ${
+                        rosterFilter === chip.id
+                          ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-ink)]'
+                          : 'border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="mt-3 max-h-96 divide-y divide-[var(--border-subtle)] overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
+                {rosterLoading && !rosterStudents.length && (
+                  <div className="p-3"><ListRowSkeleton count={3} /></div>
+                )}
+                {filteredRosterStudents.map((student) => {
+                  const isPresent = student.status === 'PRESENT';
+                  return (
+                    <div
+                      key={`${effectiveSessionId}-${student.roll_no || student.student_id}`}
+                      className="flex items-center justify-between gap-2 px-3 py-2.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-xs font-bold tabular-nums text-[var(--text-primary)]">
+                            {student.roll_no || student.student_id}
+                          </span>
+                          <StatusPill tone={isPresent ? 'success' : 'warning'}>
+                            {isPresent ? 'PRESENT' : 'ABSENT'}
+                          </StatusPill>
+                        </div>
+                        <p className="mt-0.5 truncate text-xs text-[var(--text-secondary)]">
+                          {student.student_name || student.student_id || 'Student'}
+                        </p>
+                      </div>
+                      {student.student_id && (
+                        <Button
+                          type="button"
+                          variant={isPresent ? 'secondary' : 'primary'}
+                          className="shrink-0 whitespace-nowrap"
+                          aria-label={isPresent
+                            ? `Mark ${student.roll_no} absent`
+                            : `Manual mark present ${student.roll_no}`}
+                          onClick={() => setOverrideTarget({ session: effectiveSession, item: student })}
+                        >
+                          {isPresent ? 'Mark absent' : 'Mark present'}
+                        </Button>
+                      )}
+                    </div>
+                  );
+                })}
+                {!rosterLoading && !filteredRosterStudents.length && (
+                  <p className="p-3 text-xs text-[var(--text-secondary)]">
+                    {rosterStudents.length ? 'No students match this filter.' : 'No students are enrolled in this session roster yet.'}
+                  </p>
+                )}
+              </div>
             </div>
           </div>
         )}
@@ -977,6 +1185,11 @@ export default function FacultyAttendancePortal({
 
       {activeTab === 'reports' && <FacultyAttendanceReports apiUrl={apiUrl} showEmailSettings={!adminView} />}
       {(initialLoading || retryingSetup) && <ListRowSkeleton count={3} />}
+      <OverrideReasonDrawer
+        target={overrideTarget}
+        onClose={() => setOverrideTarget(null)}
+        onSubmit={submitManualOverride}
+      />
     </motion.div>
   );
 }

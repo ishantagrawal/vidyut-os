@@ -130,7 +130,11 @@ export async function requestAttendanceApi(apiUrl, path, options = {}) {
       ...requestOptions, headers, signal: requestSignal
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(extractErrorMessage(data, `Request failed (${response.status}).`));
+    if (!response.ok) {
+      const error = new Error(extractErrorMessage(data, `Request failed (${response.status}).`));
+      error.status = response.status;
+      throw error;
+    }
     return data;
   }, signal, timeoutMs);
 }
@@ -141,20 +145,41 @@ export function localDateString() {
 }
 
 export async function downloadPdf(apiUrl, path, filename) {
-  const response = await apiFetch(`${apiUrl}${ROOT}${path}`);
+  const response = await apiFetch(`${apiUrl}${ROOT}${path}`, {
+    method: 'GET',
+    headers: { Accept: 'application/pdf' },
+  });
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
     throw new Error(extractErrorMessage(data, `Could not download PDF (${response.status}).`));
   }
   const blob = await response.blob();
-  if (await savePdfToDownloads(filename, blob)) return true;
+  if (!blob || blob.size === 0) {
+    throw new Error('The downloaded PDF was empty.');
+  }
+  const contentType = String(response.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('application/json') || contentType.includes('text/html')) {
+    const text = await blob.text().catch(() => '');
+    let parsed = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+    throw new Error(extractErrorMessage(parsed, 'The server did not return a valid PDF document.'));
+  }
+  const nativeSaved = await savePdfToDownloads(filename, blob);
+  if (nativeSaved) return nativeSaved;
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
   link.download = filename;
+  link.rel = 'noopener';
+  document.body.appendChild(link);
   link.click();
+  link.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  return false;
+  return { mode: 'browser', uri: '' };
 }
 
 export function bytesFromBase64Url(value) {

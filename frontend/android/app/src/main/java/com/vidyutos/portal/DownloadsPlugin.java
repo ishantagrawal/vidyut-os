@@ -2,6 +2,7 @@ package com.vidyutos.portal;
 
 import android.Manifest;
 import android.content.ContentValues;
+import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -103,6 +104,16 @@ public class DownloadsPlugin extends Plugin {
                     output.write(contents);
                 }
                 savedUri = Uri.fromFile(outputFile);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+                    viewIntent.setDataAndType(savedUri, "application/pdf");
+                    viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    getContext().startActivity(viewIntent);
+                } catch (Exception ignored) {
+                    // Opening a PDF viewer is best-effort; saving to Downloads already succeeded.
+                }
             }
             JSObject result = new JSObject();
             result.put("uri", savedUri.toString());

@@ -187,6 +187,13 @@ def test_firmware_metadata_loads_latest_manifest_from_r2(provisioning_db, monkey
             }
             return {"Body": io.BytesIO(json.dumps(manifest).encode())}
 
+    from pathlib import Path
+    orig_is_file = Path.is_file
+    monkeypatch.setattr(
+        Path,
+        "is_file",
+        lambda self: False if self.name == "manifest.json" else orig_is_file(self),
+    )
     monkeypatch.setattr(main.r2_storage, "is_r2_configured", lambda: True)
     monkeypatch.setattr(main.r2_storage, "r2_config", lambda: {"bucket_name": "test-bucket"})
     monkeypatch.setattr(main.r2_storage, "get_r2_client", lambda: FakeR2Client())

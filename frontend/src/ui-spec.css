@@ -1958,13 +1958,16 @@
   display: flex;
   flex-direction: column;
   min-height: 322px;
-  background: #0B1220;
+  background: #0b132b;
   color: #FFFFFF;
 }
 
 .ptm-login-progress-hero .ptm-login-college strong,
+.ptm-login-progress-hero .ptm-login-progress-heading,
+.ptm-login-progress-hero .ptm-login-hero-copy h1,
 .ptm-login-progress-heading {
-  color: #FFFFFF;
+  color: #ffffff !important;
+  opacity: 1 !important;
 }
 
 .ptm-login-progress-powered-by,
@@ -3085,8 +3088,16 @@
   .ptm-root .ptm-login-screen {
     grid-template-columns: minmax(0, 1fr) minmax(440px, 0.9fr);
     align-items: center;
+    justify-content: center;
     gap: clamp(36px, 7vw, 100px);
     padding: 48px;
+  }
+
+  .ptm-root .ptm-login-screen--progress {
+    max-width: 960px;
+    margin: 0 auto;
+    align-items: center;
+    justify-content: center;
   }
 
   .ptm-login-hero,

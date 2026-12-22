@@ -850,3 +850,31 @@ def test_same_seat_relay_pair_logs_audit_warning_without_dropping(reverse_beacon
     assert len(audits) == 1
     assert "RELAY_SUSPECT_PAIR" in audits[0]["reason"]
     assert audits[0]["actor_id"] == "SYSTEM_RELAY_GUARD"
+
+
+def test_ensure_session_nonce_keeps_valid_nonce_above_30s_and_rotates_with_120s_ttl(reverse_beacon):
+    raw_connection, request, _created_at, now = reverse_beacon
+    backend = request.app.state.attendance_v2_backend
+    conn = backend["get_conn"]()
+    try:
+        unrotated = attendance_v2._ensure_session_nonce(conn, backend, {
+            "id": SESSION_ID,
+            "status": "OPEN",
+            "expires_at": (now + timedelta(minutes=10)).isoformat(timespec="seconds"),
+            "current_nonce": "stable-nonce-value-123456",
+            "nonce_expires_at": (now + timedelta(seconds=60)).isoformat(timespec="seconds"),
+        })
+        assert unrotated["current_nonce"] == "stable-nonce-value-123456"
+
+        rotated = attendance_v2._ensure_session_nonce(conn, backend, {
+            "id": SESSION_ID,
+            "status": "OPEN",
+            "expires_at": (now + timedelta(minutes=10)).isoformat(timespec="seconds"),
+            "current_nonce": "expiring-soon-nonce-12345",
+            "nonce_expires_at": (now + timedelta(seconds=15)).isoformat(timespec="seconds"),
+        })
+        assert rotated["current_nonce"] != "expiring-soon-nonce-12345"
+        ttl_s = (attendance_v2._parse_time(rotated["nonce_expires_at"]) - now).total_seconds()
+        assert 115 <= ttl_s <= 125
+    finally:
+        conn.close()

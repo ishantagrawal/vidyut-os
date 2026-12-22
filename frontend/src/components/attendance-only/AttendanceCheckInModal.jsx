@@ -51,6 +51,7 @@ export function AttendanceCheckIn({
   const [cameraReady, setCameraReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [phase, setPhase] = useState('face');
+  const [faceCaptured, setFaceCaptured] = useState(false);
   const [faceStatus, setFaceStatus] = useState('Center your face and blink both eyes once.');
   const [beaconStatus, setBeaconStatus] = useState(() => ({
     state: isIos ? 'verified' : 'verifying',
@@ -110,6 +111,9 @@ export function AttendanceCheckIn({
   useEffect(() => {
     let active = true;
     const videoEl = videoRef.current;
+    void import('../../utils/faceBiometrics')
+      .then((mod) => mod.prewarmFaceLandmarker?.())
+      .catch(() => {});
     const openCamera = async () => {
       try {
         const stream = await acquireFrontCameraStream({
@@ -148,48 +152,84 @@ export function AttendanceCheckIn({
     };
   }, []);
 
-  async function confirmDeviceSign(controller) {
-    const currentSession = currentSessionRef.current;
-    if (!currentSession || !liveImageRef.current) return;
-    try {
-      const nonceExpiry = Date.parse(currentSession.nonce_expires_at || '');
-      if (Number.isFinite(nonceExpiry) && nonceExpiry <= Date.now()) {
-        throw new Error('The attendance challenge expired. Run the face check again to get a fresh challenge.');
+  const requestBleTokenWithNonceRetry = async (controller, initialSession) => {
+    let activeSession = initialSession;
+    const activeKey = Capacitor.getPlatform() === 'android'
+      ? await ensureStudentAttendanceDeviceKey({
+        apiUrl,
+        studentId: user?.roll_number ?? user?.roll_no ?? user?.user_id,
+        referenceImageBase64: liveImageRef.current,
+      })
+      : getActiveDeviceKey();
+    const alias = activeKey.alias || `vidyut-checkin-${user?.user_id || 'student'}`;
+    const tokenEndpoint = `/sessions/${encodeURIComponent(session.id)}/${isIos ? 'ios-ble-token' : 'android-ble-nonce'}`;
+
+    const fetchFreshSession = async () => {
+      const openList = await requestJson(apiUrl, '/student/open-sessions', {
+        signal: controller.signal,
+        timeoutMs: 15000,
+        retryOnTransient: true,
+      });
+      const refreshed = Array.isArray(openList)
+        ? openList.find((item) => item.id === session.id)
+        : null;
+      if (!refreshed) {
+        throw new Error('This attendance session is no longer open.');
       }
+      currentSessionRef.current = refreshed;
+      return refreshed;
+    };
+
+    const expiresMs = Date.parse(activeSession.nonce_expires_at || '');
+    const remainingMs = Number.isFinite(expiresMs) ? expiresMs - Date.now() : NaN;
+    if (!activeSession.current_nonce || (Number.isFinite(remainingMs) && remainingMs < 45000)) {
+      setFaceStatus('Refreshing session challenge…');
+      activeSession = await fetchFreshSession();
+    }
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
       setFaceStatus("Signing attendance challenge with this device\u2019s key\u2026");
-      const activeKey = Capacitor.getPlatform() === 'android'
-        ? await ensureStudentAttendanceDeviceKey({
-          apiUrl,
-          studentId: user?.roll_number ?? user?.roll_no ?? user?.user_id,
-          referenceImageBase64: liveImageRef.current,
-        })
-        : getActiveDeviceKey();
-      const alias = activeKey.alias || `vidyut-checkin-${user?.user_id || 'student'}`;
-      const signature = await signDeviceChallenge(alias, currentSession.current_nonce);
+      const signature = await signDeviceChallenge(alias, activeSession.current_nonce);
       setFaceStatus('Device key confirmed. Matching your face with the enrolled reference…');
       reportBleStatus({
         stage: 'token_request',
-        pollStatus: 'Requesting BLE token'
+        pollStatus: attempt === 0 ? 'Requesting BLE token' : 'Retrying with fresh challenge',
       });
-      const token = await requestAttendanceApi(
-        apiUrl,
-        `/sessions/${encodeURIComponent(session.id)}/${isIos ? 'ios-ble-token' : 'android-ble-nonce'}`,
-        {
+      try {
+        return await requestAttendanceApi(apiUrl, tokenEndpoint, {
           method: 'POST',
           signal: controller.signal,
-          timeoutMs: 15000,
+          timeoutMs: 45000,
           body: JSON.stringify({
-            session_nonce: currentSession.current_nonce,
+            session_nonce: activeSession.current_nonce,
             credential: {
               id: alias,
               key_id: activeKey.keyId || undefined,
               signature,
-              type: 'ecdsa-device-key'
+              type: 'ecdsa-device-key',
             },
-            live_image_base64: liveImageRef.current
-          })
+            live_image_base64: liveImageRef.current,
+          }),
+        });
+      } catch (postError) {
+        const msg = String(postError?.message || '').toLowerCase();
+        const isExpiredChallenge = attempt === 0
+          && (postError?.status === 409 || msg.includes('challenge expired'));
+        if (!isExpiredChallenge || controller.signal.aborted) {
+          throw postError;
         }
-      );
+        setFaceStatus('Refreshing session challenge…');
+        activeSession = await fetchFreshSession();
+      }
+    }
+    throw new Error('The session challenge expired. Please try again.');
+  };
+
+  async function confirmDeviceSign(controller) {
+    const currentSession = currentSessionRef.current;
+    if (!currentSession || !liveImageRef.current) return;
+    try {
+      const token = await requestBleTokenWithNonceRetry(controller, currentSession);
       setFaceStatus('Face matched. Broadcasting the attendance proof…');
       const effectiveRollId = Number.isInteger(token.roll_id) ? token.roll_id : rollIdRef.current;
       const updateBleStatus = (next) => {
@@ -248,11 +288,13 @@ export function AttendanceCheckIn({
     const controller = new AbortController();
     checkInAbortRef.current = controller;
     setBusy(true);
+    setFaceCaptured(false);
     setError('');
     reportBleStatus(null);
     let timedOut = false;
     try {
       liveImageRef.current = await captureAlignedFaceImage(videoRef.current, setFaceStatus, controller.signal);
+      setFaceCaptured(true);
       setFaceStatus('Blink confirmed. Checking the attendance session…');
       const currentSession = (await requestJson(apiUrl, '/student/open-sessions', {
         signal: controller.signal,
@@ -301,13 +343,13 @@ export function AttendanceCheckIn({
           stage: 'timeout',
           started: false,
           timedOut: true,
-          pollStatus: 'Timed out (30s)',
-          error: 'Reverse-BLE check-in timed out after 30 seconds.'
+          pollStatus: 'Timed out (45s)',
+          error: 'Reverse-BLE check-in timed out after 45 seconds.'
         });
-        setError('Reverse-BLE check-in timed out after 30 seconds. Check Bluetooth and tap Retry.');
+        setError('Reverse-BLE check-in timed out after 45 seconds. Check Bluetooth and tap Retry.');
         setPhase('face');
         setBusy(false);
-      }, 30000);
+      }, 45000);
       // ── Silent ECDSA device-key sign (no passkey prompt) ──
       await confirmDeviceSign(controller);
     } catch (checkInError) {
@@ -318,6 +360,7 @@ export function AttendanceCheckIn({
         setError(msg);
         reportBleStatus({ stage: 'error', started: false, pollStatus: 'Failed', error: msg });
       }
+      setFaceCaptured(false);
       setPhase('face');
     } finally {
       if (bleTimeoutRef.current !== null) {
@@ -355,6 +398,7 @@ export function AttendanceCheckIn({
   if (inline) {
     const roomName = session.room_code || session.beacon?.name || 'classroom';
     const isBroadcasting = bleStatus?.stage === 'advertising';
+    const isBleBroadcasting = bleStatus?.stage === 'advertising' || bleStatus?.stage === 'starting_advertising';
     const inlineStatus = isBroadcasting
       ? `Broadcasting to ${roomName}… ${bleStatus.remainingSeconds ?? 5}s`
       : busy
@@ -362,6 +406,11 @@ export function AttendanceCheckIn({
         : error
           ? 'Check-in needs another try.'
           : 'Center your face and blink once to continue.';
+    const inlineSubtitle = isBleBroadcasting
+      ? 'Keep the app open while your phone broadcasts to the classroom beacon.'
+      : faceCaptured
+        ? 'Face captured — verifying with server, you can lower your phone.'
+        : 'Keep your face centered in the preview.';
     return (
       <div className="mt-5 border-t border-[var(--border-subtle)] pt-6">
         <div className="mb-3 flex items-center justify-between gap-3">
@@ -392,7 +441,7 @@ export function AttendanceCheckIn({
               {inlineStatus}
             </p>
             <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
-              Keep your face centered in the preview.
+              {inlineSubtitle}
             </p>
           </div>
         </div>

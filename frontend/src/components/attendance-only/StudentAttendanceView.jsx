@@ -92,6 +92,7 @@ export function StudentAttendance({
   const [error, setError] = useState('');
   const [offlineCached, setOfflineCached] = useState(false);
   const [reportDate, setReportDate] = useState(localDateString);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
 
   const refreshInFlightRef = useRef(false);
   const refresh = useCallback(async ({ signal, skipIfInFlight = false, manualRetry = false } = {}) => {
@@ -190,30 +191,41 @@ export function StudentAttendance({
     ? Math.max(0, Math.ceil((new Date(deviceStatus.enrollment_window_expires_at).getTime() - now) / 1000))
     : 0;
   const activeSessions = openSessions.filter((session) => session.scope === (tab === 'class' ? 'CLASS' : 'HOSTEL'));
+  useEffect(() => {
+    if (!activeSessions.length) return;
+    void import('../../utils/faceBiometrics')
+      .then((mod) => mod.prewarmFaceLandmarker?.())
+      .catch(() => {});
+  }, [activeSessions.length]);
   const downloadPersonalReport = async (event) => {
     event.preventDefault();
+    if (downloadingPdf) return;
     setError('');
+    setMessage('');
+    setDownloadingPdf(true);
     try {
-      await downloadPdf(
+      const outcome = await downloadPdf(
         apiUrl,
         `/student/daily-report.pdf?date=${encodeURIComponent(reportDate)}`,
         `${reportDate}-personal-attendance.pdf`
       );
+      setMessage(
+        outcome?.mode === 'native'
+          ? `PDF saved to Downloads (${reportDate}-personal-attendance.pdf).`
+          : `Downloaded ${reportDate}-personal-attendance.pdf.`
+      );
     } catch (downloadError) {
-      setError(extractErrorMessage(downloadError));
+      setError(extractErrorMessage(downloadError, 'Could not download the daily attendance PDF.'));
+    } finally {
+      setDownloadingPdf(false);
     }
   };
 
   const totalPresent = summary.reduce((sum, item) => sum + Number(item.present_count || 0), 0);
   const totalHeld = summary.reduce((sum, item) => sum + Number(item.total_sessions || 0), 0);
   const overallPct = totalHeld ? Math.round((totalPresent / totalHeld) * 100) : 0;
-  const subjectsWithSessions = summary.filter((item) => Number(item.total_sessions || 0) > 0);
-  const safeSubjectsCount = summary.filter((item) => subjectAllowance(item.present_count, item.total_sessions).safe).length;
-  const attentionCount = subjectsWithSessions.filter((item) => !subjectAllowance(item.present_count, item.total_sessions).safe).length;
-
-  const heroR = 46;
-  const heroC = 2 * Math.PI * heroR;
-  const heroDashOffset = heroC * (1 - Math.max(0, Math.min(100, overallPct)) / 100);
+  const clampedOverallPct = Math.max(0, Math.min(100, overallPct));
+  const belowTarget = totalHeld > 0 && overallPct < 75;
 
   return (
     <div className="av-root av-student-overview">
@@ -266,53 +278,42 @@ export function StudentAttendance({
             </div>
           ))}
 
-          {/* Dark Navy Hero Ring Card */}
-          <section className="av-st-hero-card" aria-label="Overall class attendance">
-            <div className="av-st-ring-box">
-              <svg className="av-st-ring-svg" viewBox="0 0 120 120" aria-hidden="true">
-                <circle
-                  cx="60" cy="60" r={heroR}
-                  fill="none"
-                  stroke="#1E293B"
-                  strokeWidth="9"
-                />
-                <circle
-                  cx="60" cy="60" r={heroR}
-                  fill="none"
-                  stroke={overallPct >= 75 || !totalHeld ? '#34D399' : '#F59E0B'}
-                  strokeWidth="9"
-                  strokeLinecap="round"
-                  strokeDasharray={heroC}
-                  strokeDashoffset={heroDashOffset}
-                  transform="rotate(-90 60 60)"
-                />
-                {/* 75% threshold tick marker at 9 o'clock (270deg from top) */}
-                <line
-                  x1="6" y1="60" x2="22" y2="60"
-                  stroke="#FB923C"
-                  strokeWidth="2.5"
-                  strokeLinecap="round"
-                />
-              </svg>
-              <div className="av-st-ring-center">
-                <strong className="av-tabular">{totalHeld ? `${overallPct}%` : '—'}</strong>
-                <span>overall</span>
+          {/* Overall Attendance Summary Card */}
+          <section className="av-st-summary-card" aria-label="Overall class attendance">
+            <div className="av-st-summary-top">
+              <div>
+                <h2 className="av-st-summary-label">Overall Attendance</h2>
+                <div className="av-st-summary-pct-row">
+                  <strong className="av-st-summary-pct av-tabular">
+                    {totalHeld ? `${overallPct}%` : '—'}
+                  </strong>
+                  <span className="av-st-summary-ratio av-tabular">
+                    {totalPresent} / {totalHeld} attended
+                  </span>
+                </div>
               </div>
+              <span className={`av-st-target-pill ${belowTarget ? 'is-warn' : 'is-ok'}`}>
+                {belowTarget && <AlertTriangle size={13} strokeWidth={1.75} />}
+                {belowTarget ? 'Below 75% Target' : 'On Track'}
+              </span>
             </div>
-            <div className="av-st-hero-copy">
-              <h2>
-                {summary.length
-                  ? `Safe in ${safeSubjectsCount} of ${summary.length} subject${summary.length === 1 ? '' : 's'}`
-                  : activeSessions.length > 0
-                    ? 'Live class in progress'
-                    : 'No attendance sessions yet'}
-              </h2>
-              {attentionCount > 0 && (
-                <span className="av-st-warn-pill">
-                  <><AlertTriangle size={13} strokeWidth={1.75} /> {attentionCount} needs attention</>
-                </span>
-              )}
-              <p>{formatUpdatedAgo(lastUpdatedAt, now)}</p>
+            <div
+              className="av-st-progress-track"
+              role="progressbar"
+              aria-valuenow={clampedOverallPct}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-label="Overall attendance percentage"
+            >
+              <div
+                className={`av-st-progress-fill ${belowTarget ? 'is-warn' : 'is-ok'}`}
+                style={{ width: `${totalHeld ? clampedOverallPct : 0}%` }}
+              />
+              <span className="av-st-threshold-tick" title="75% minimum target" aria-hidden="true" />
+            </div>
+            <div className="av-st-summary-meta">
+              <span>{formatUpdatedAgo(lastUpdatedAt, now)}</span>
+              <span>75% target</span>
             </div>
           </section>
 
@@ -325,9 +326,7 @@ export function StudentAttendance({
           <div className="av-st-subject-list">
             {summary.map((course) => {
               const info = subjectAllowance(course.present_count, course.total_sessions);
-              const miniR = 16;
-              const miniC = 2 * Math.PI * miniR;
-              const miniOffset = miniC * (1 - Math.max(0, Math.min(100, info.pct)) / 100);
+              const clampedSubjPct = Math.max(0, Math.min(100, info.pct));
               return (
                 <button
                   type="button"
@@ -335,28 +334,24 @@ export function StudentAttendance({
                   key={course.summary_id || course.course_id}
                   onClick={() => setSelected(course)}
                 >
-                  <svg className="av-st-mini-ring" viewBox="0 0 42 42" aria-hidden="true">
-                    <circle cx="21" cy="21" r={miniR} fill="none" stroke="#E2E8F0" strokeWidth="4" />
-                    <circle
-                      cx="21" cy="21" r={miniR}
-                      fill="none"
-                      stroke={info.safe ? '#047857' : '#B45309'}
-                      strokeWidth="4"
-                      strokeLinecap="round"
-                      strokeDasharray={miniC}
-                      strokeDashoffset={miniOffset}
-                      transform="rotate(-90 21 21)"
-                    />
-                  </svg>
-                  <div className="av-st-subject-copy">
-                    <strong>{course.course_title || course.course_code}</strong>
-                    <small className="av-tabular">
-                      {course.present_count} / {course.total_sessions}
-                    </small>
+                  <div className="av-st-subject-top">
+                    <div className="av-st-subject-copy">
+                      <strong>{course.course_title || course.course_code}</strong>
+                      <small className="av-tabular">
+                        {course.present_count} / {course.total_sessions} ({info.pct}%)
+                      </small>
+                    </div>
+                    <span className={`av-st-allowance-pill${info.safe ? ' is-safe' : ' is-warn'}`}>
+                      {info.label}
+                    </span>
                   </div>
-                  <span className={`av-st-allowance-pill${info.safe ? ' is-safe' : ' is-warn'}`}>
-                    {info.label}
-                  </span>
+                  <div className="av-st-progress-track is-thin" aria-hidden="true">
+                    <div
+                      className={`av-st-progress-fill ${info.safe ? 'is-ok' : 'is-warn'}`}
+                      style={{ width: `${Number(course.total_sessions || 0) > 0 ? clampedSubjPct : 0}%` }}
+                    />
+                    <span className="av-st-threshold-tick" />
+                  </div>
                 </button>
               );
             })}
@@ -396,7 +391,9 @@ export function StudentAttendance({
           <div><h2>Daily personal report</h2><p className="av-subtitle">Download only your own attendance for a selected day.</p></div>
           <form className="av-inline-form" onSubmit={downloadPersonalReport}>
             <label>Date<input type="date" required value={reportDate} onChange={(event) => setReportDate(event.target.value)} /></label>
-            <button className="av-secondary">Download PDF</button>
+            <button type="submit" className="av-secondary" disabled={downloadingPdf}>
+              {downloadingPdf ? 'Downloading…' : 'Download PDF'}
+            </button>
           </form>
         </div>
       </section>

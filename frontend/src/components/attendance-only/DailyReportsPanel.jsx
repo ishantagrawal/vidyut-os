@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { extractErrorMessage } from '../../utils/errorParser.ts';
 import { ListRowSkeleton } from '../SkeletonLoader';
+import { StatusPill } from '../ui/DesignSystem';
 import { downloadPdf, localDateString, requestJson } from './attendanceApi';
 
 export function ReportEmailSettings({ apiUrl }) {
@@ -88,6 +89,11 @@ export function DailyReportsPanel({ apiUrl, scope, showEmailSettings = true }) {
   const [reports, setReports] = useState([]);
   const [auditSession, setAuditSession] = useState('');
   const [auditRows, setAuditRows] = useState([]);
+  const [rosterSession, setRosterSession] = useState('');
+  const [rosterStudents, setRosterStudents] = useState([]);
+  const [rosterFilter, setRosterFilter] = useState('ALL');
+  const [rosterLoading, setRosterLoading] = useState(false);
+  const [downloadingId, setDownloadingId] = useState('');
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -110,10 +116,38 @@ export function DailyReportsPanel({ apiUrl, scope, showEmailSettings = true }) {
 
   const download = async (report) => {
     setError(''); setMessage('');
+    setDownloadingId(report.session_id);
     try {
-      const saved = await downloadPdf(apiUrl, `/reports/session/${encodeURIComponent(report.session_id)}.pdf`, `${date}-${report.scope.toLowerCase()}-attendance.pdf`);
-      if (saved) setMessage('PDF saved to Downloads');
-    } catch (downloadError) { setError(extractErrorMessage(downloadError)); }
+      const outcome = await downloadPdf(
+        apiUrl,
+        `/reports/session/${encodeURIComponent(report.session_id)}.pdf`,
+        `${date}-${report.scope.toLowerCase()}-attendance.pdf`
+      );
+      setMessage(outcome?.mode === 'native' ? 'PDF saved to Downloads.' : 'Attendance report downloaded.');
+    } catch (downloadError) {
+      setError(extractErrorMessage(downloadError, 'Could not download the attendance PDF.'));
+    } finally {
+      setDownloadingId('');
+    }
+  };
+  const viewRoster = async (report) => {
+    if (rosterSession === report.session_id) {
+      setRosterSession('');
+      setRosterStudents([]);
+      return;
+    }
+    setError('');
+    setRosterLoading(true);
+    setRosterFilter('ALL');
+    try {
+      const detail = await requestJson(apiUrl, `/sessions/${encodeURIComponent(report.session_id)}`);
+      setRosterStudents(Array.isArray(detail?.students) ? detail.students : []);
+      setRosterSession(report.session_id);
+    } catch (rosterError) {
+      setError(extractErrorMessage(rosterError, 'Could not load the session roster.'));
+    } finally {
+      setRosterLoading(false);
+    }
   };
   const viewAudit = async (report) => {
     if (auditSession === report.session_id) {
@@ -154,10 +188,57 @@ export function DailyReportsPanel({ apiUrl, scope, showEmailSettings = true }) {
           {reports.map((report) => (
             <div key={report.session_id}>
               <div className="av-list-row">
-                <div><strong>{report.title}</strong><small>{report.date} · {report.status} · {report.present}/{report.total} present · {report.absent} absent</small></div>
-                <button type="button" className="av-secondary" onClick={() => void download(report)}>Download PDF</button>
+                <div><strong>{report.title}</strong><small className="tabular-nums">{report.date} · {report.status} · {report.present}/{report.total} present · {report.absent} absent</small></div>
+                <button
+                  type="button"
+                  className="av-secondary"
+                  disabled={downloadingId === report.session_id}
+                  onClick={() => void download(report)}
+                >
+                  {downloadingId === report.session_id ? 'Downloading…' : 'Download PDF'}
+                </button>
+                <button type="button" className="av-secondary" onClick={() => void viewRoster(report)}>
+                  {rosterSession === report.session_id ? 'Hide roster' : 'Roster'}
+                </button>
                 {report.audit_entries > 0 && <button type="button" className="av-secondary" onClick={() => void viewAudit(report)}>{auditSession === report.session_id ? 'Hide audit' : `Audit (${report.audit_entries})`}</button>}
               </div>
+              {rosterSession === report.session_id && (
+                <div className="av-history-list">
+                  <div className="flex flex-wrap items-center gap-1.5 pb-2">
+                    {['ALL', 'PRESENT', 'ABSENT'].map((filterKey) => (
+                      <button
+                        type="button"
+                        key={filterKey}
+                        onClick={() => setRosterFilter(filterKey)}
+                        className={`rounded-full px-2.5 py-1 text-xs font-semibold ${
+                          rosterFilter === filterKey
+                            ? 'bg-[var(--av-ink)] text-[var(--av-surface)]'
+                            : 'border border-[var(--av-line)] bg-[var(--av-surface)] text-[var(--av-muted)]'
+                        }`}
+                      >
+                        {filterKey}
+                      </button>
+                    ))}
+                  </div>
+                  {rosterLoading ? (
+                    <ListRowSkeleton count={3} />
+                  ) : (
+                    <>
+                      {rosterStudents
+                        .filter((student) => rosterFilter === 'ALL' || String(student.status || '').toUpperCase() === rosterFilter)
+                        .map((student) => (
+                          <div className="av-history-row" key={`${report.session_id}-${student.roll_no}`}>
+                            <span className="tabular-nums"><strong>{student.roll_no}</strong> · {student.student_name || student.student_id || 'Student'}</span>
+                            <StatusPill tone={student.status === 'PRESENT' ? 'success' : 'warning'}>
+                              {student.status || 'ABSENT'}
+                            </StatusPill>
+                          </div>
+                        ))}
+                      {!rosterStudents.length && <p className="av-empty">No roster entries found for this session.</p>}
+                    </>
+                  )}
+                </div>
+              )}
               {auditSession === report.session_id && (
                 <div className="av-history-list">
                   {auditRows.map((entry) => (

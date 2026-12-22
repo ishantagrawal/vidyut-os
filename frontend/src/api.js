@@ -59,6 +59,7 @@ const LOCAL_NATIVE_API_URL = 'http://127.0.0.1:8000/api';
 
 const ROUTE_TIMEOUT_MS = 5000;
 const COLD_START_ROUTE_TIMEOUT_MS = 25000;
+const BLE_TOKEN_ROUTE_TIMEOUT_MS = 25000;
 const SAME_ORIGIN_TIMEOUT_MS = 16000;
 const LOGIN_SAME_ORIGIN_TIMEOUT_MS = 15000;
 const LOGIN_COLD_START_RETRY_TIMEOUT_MS = 20000;
@@ -619,6 +620,7 @@ export async function apiFetch(input, init = {}) {
   const requestPath = new URL(rawUrl, window.location.origin).pathname;
   const isLoginRequest = ['/api/auth/login', '/api/login'].includes(requestPath)
     && (init.method || 'GET').toUpperCase() === 'POST';
+  const isBleTokenRequest = /^\/api\/attendance(?:-v2)?\/sessions\/[^/]+\/(?:android-ble-nonce|ios-ble-token)$/.test(requestPath);
 
   if (tenantDomain && !baseHeaders.has('X-Campus-Domain')) {
     baseHeaders.set('X-Campus-Domain', tenantDomain);
@@ -633,6 +635,9 @@ export async function apiFetch(input, init = {}) {
     && Boolean(buildRouteUrl(rawUrl, orderedRoutes[0]?.baseUrl || '/api'));
 
   const getRouteTimeoutMs = (route) => {
+    if (isBleTokenRequest) {
+      return BLE_TOKEN_ROUTE_TIMEOUT_MS;
+    }
     if (route.id === 'same-origin') {
       return isLoginRequest ? LOGIN_SAME_ORIGIN_TIMEOUT_MS : SAME_ORIGIN_TIMEOUT_MS;
     }

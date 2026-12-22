@@ -2493,7 +2493,7 @@ def start_session(body: SessionInput, request: Request):
                 class_group["year"] if scope == "CLASS" else "",
                 class_group["division"] if scope == "CLASS" else "",
                 wing_name, hostel_block, body.beacon_id, json.dumps(beacon_ids), actor["user_id"], expires_at,
-                secrets.token_urlsafe(24), (created_at + timedelta(seconds=30)).isoformat(timespec="seconds"),
+                secrets.token_urlsafe(24), (created_at + timedelta(seconds=120)).isoformat(timespec="seconds"),
                 ble_nonce, ble_nonce_expires_at,
                 session_nonce,
                 created_at.isoformat(timespec="seconds"),
@@ -2544,10 +2544,11 @@ def start_session(body: SessionInput, request: Request):
 def _ensure_session_nonce(conn, backend, session):
     if session["status"] == "OPEN" and not _session_expired(session):
         nonce_expiry = _parse_time(session["nonce_expires_at"])
-        if not nonce_expiry or nonce_expiry <= _now():
+        remaining_seconds = (nonce_expiry - _now()).total_seconds() if nonce_expiry else 0
+        if not nonce_expiry or remaining_seconds < 30:
             now = _now()
             session["current_nonce"] = secrets.token_urlsafe(24)
-            session["nonce_expires_at"] = (now + timedelta(seconds=30)).isoformat(timespec="seconds")
+            session["nonce_expires_at"] = (now + timedelta(seconds=120)).isoformat(timespec="seconds")
             backend["db_exec"](
                 conn,
                 """
