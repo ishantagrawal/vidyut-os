@@ -1,4 +1,4 @@
-"""3-stage commercially free CPU face pipeline: YuNet + MiniFASNetV2 + SFace."""
+﻿"""3-stage commercially free CPU face pipeline: YuNet + MiniFASNetV2 + SFace."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ MINIFASNET_MODEL_FILENAME = "minifasnet_v2.onnx"
 SFACE_MODEL_FILENAME = "face_recognition_sface_2021dec.onnx"
 
 DEFAULT_FACE_DETECTION_MIN_CONFIDENCE = 0.85
-DEFAULT_FACE_SPOOF_MIN_SCORE = 0.78
+DEFAULT_FACE_SPOOF_MIN_SCORE = 0.55
 DEFAULT_FACE_MATCH_MIN_SIMILARITY = 0.40
 
 SPOOF_REJECT_DETAIL = "Spoof or screen reflection detected — use live camera"
@@ -396,7 +396,7 @@ def preprocess_spoof_patch(
 
     patch = image_bgr[y1:y2, x1:x2]
     resized = cv2.resize(patch, target_size, interpolation=cv2.INTER_LINEAR)
-    tensor_hwc = resized.astype(np.float32) / 255.0
+    tensor_hwc = resized.astype(np.float32)
     return np.transpose(tensor_hwc, (2, 0, 1))[None, ...].astype(np.float32)
 
 
@@ -423,9 +423,9 @@ def check_passive_liveness(
         raise HTTPException(status_code=503, detail="The anti-spoofing model returned an invalid prediction.")
 
     probs = _softmax(logits)[0]
-    p_print = float(probs[1])
+    p_print = float(probs[0])
     p_replay = float(probs[2])
-    liveness_score = 1.0 - (p_print + p_replay)
+    liveness_score = float(probs[1])
 
     threshold = get_face_spoof_min_score() if min_score is None else float(min_score)
     if not math.isfinite(liveness_score) or liveness_score < threshold:

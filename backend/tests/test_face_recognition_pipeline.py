@@ -153,7 +153,7 @@ class FaceRecognitionPipelineTests(unittest.TestCase):
 
         def live_run(tensor):
             captured_tensors.append(tensor)
-            return np.array([[4.0, -1.0, -1.0]], dtype=np.float32)
+            return np.array([[-1.0, 4.0, -1.0]], dtype=np.float32)
 
         live_session = _make_fake_session((1, 3, 80, 80), (1, 3), live_run)
         score = face_pipeline.check_passive_liveness(frame, face_row, session=live_session)
@@ -163,13 +163,13 @@ class FaceRecognitionPipelineTests(unittest.TestCase):
         self.assertEqual(tensor.shape, (1, 3, 80, 80))
         self.assertEqual(tensor.dtype, np.float32)
         self.assertGreaterEqual(float(tensor.min()), 0.0)
-        self.assertLessEqual(float(tensor.max()), 1.0)
+        self.assertLessEqual(float(tensor.max()), 255.0)
 
         # Print attack or screen replay below FACE_SPOOF_MIN_SCORE (0.78) raises 403.
         spoof_session = _make_fake_session(
             (1, 3, 80, 80),
             (1, 3),
-            lambda _tensor: np.array([[-1.0, 2.5, 1.5]], dtype=np.float32),
+            lambda _tensor: np.array([[2.5, -1.0, 1.5]], dtype=np.float32),
         )
         with self.assertRaises(HTTPException) as spoof_err:
             face_pipeline.check_passive_liveness(frame, face_row, session=spoof_session)
@@ -186,7 +186,7 @@ class FaceRecognitionPipelineTests(unittest.TestCase):
         spoof_session = _make_fake_session(
             (1, 3, 80, 80),
             (1, 3),
-            lambda _t: np.array([[5.0, -2.0, -2.0]], dtype=np.float32),
+            lambda _t: np.array([[-2.0, 5.0, -2.0]], dtype=np.float32),
         )
         base_vec = np.zeros((1, 128), dtype=np.float32)
         base_vec[0, 0] = 3.0

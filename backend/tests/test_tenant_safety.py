@@ -1266,7 +1266,7 @@ class TenantSafetyTests(unittest.TestCase):
         fake_spoof = SimpleNamespace(
             get_inputs=lambda: [SimpleNamespace(name="input", shape=(1, 3, 80, 80))],
             get_outputs=lambda: [SimpleNamespace(name="output", shape=(1, 3))],
-            run=lambda _out, _feeds: [np.array([[4.0, -1.0, -1.0]], dtype=np.float32)],
+            run=lambda _out, _feeds: [np.array([[-1.0, 4.0, -1.0]], dtype=np.float32)],
         )
         sface_raw = np.ones((1, 128), dtype=np.float32)
         fake_sface = SimpleNamespace(
