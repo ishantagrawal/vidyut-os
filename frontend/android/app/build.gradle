@@ -60,3 +60,17 @@ try {
 } catch(Exception e) {
     logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
 }
+
+tasks.configureEach { task ->
+    if (task.name == "assembleDebug") {
+        task.doLast {
+            def src = file("${buildDir}/outputs/apk/debug/app-debug.apk")
+            def dst = file("${projectDir}/../../public/vidyut-os.apk")
+            if (src.exists()) {
+                dst.parentFile.mkdirs()
+                src.withInputStream { is -> dst.bytes = is.bytes }
+                println "Synced ${src.name} -> ${dst.canonicalPath}"
+            }
+        }
+    }
+}

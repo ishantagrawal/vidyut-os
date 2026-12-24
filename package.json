@@ -8,6 +8,7 @@
     "mobile:sync": "npm --prefix frontend run cap:sync",
     "mobile:android": "npm --prefix frontend run cap:android",
     "mobile:ios": "npm --prefix frontend run cap:ios",
-    "dev:backend": "python -m uvicorn main:app --reload --app-dir backend"
+    "dev:backend": "python -m uvicorn main:app --reload --app-dir backend",
+    "apk:publish": "npm --prefix frontend run build && npx --prefix frontend cap sync android && cmd /c \"cd frontend\\android && gradlew.bat assembleDebug\" && git add frontend/public/vidyut-os.apk && git commit -m \"Update Vidyut OS Android APK\" && git push"
   }
 }
