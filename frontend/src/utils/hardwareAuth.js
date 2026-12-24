@@ -38,6 +38,13 @@ export async function ensureStudentAttendanceDeviceKey({ apiUrl, studentId, refe
   const normalizedStudentId = String(studentId || '').trim().toUpperCase();
   if (!normalizedStudentId) throw new Error('A student ID is required to bind this device.');
 
+  const alias = `vidyut-checkin-${normalizedStudentId}`;
+  const existingAlias = getActiveDeviceKey().alias || alias;
+  const existingKey = await getDeviceKeyMetadata(existingAlias);
+  if (existingKey) {
+    return { alias: existingAlias, keyId: existingKey.keyId };
+  }
+
   const statusResponse = await apiFetch(`${apiUrl}/api/attendance-v2/device/status`, {
     method: 'GET',
     suppressNetworkErrorBanner: true,
@@ -47,7 +54,6 @@ export async function ensureStudentAttendanceDeviceKey({ apiUrl, studentId, refe
     throw new Error(status.detail || `Device enrollment status failed (${statusResponse.status}).`);
   }
 
-  const alias = `vidyut-checkin-${normalizedStudentId}`;
   if (status.device_locked) {
     const activeAlias = getActiveDeviceKey().alias;
     const existingAlias = activeAlias || alias;

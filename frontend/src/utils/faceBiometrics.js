@@ -229,7 +229,7 @@ export function encodeFaceCaptureFrame(video) {
   if (!srcWidth || !srcHeight) {
     throw new Error('The camera did not provide a usable face frame.');
   }
-  const maxDimension = 640;
+  const maxDimension = 400;
   const scale = Math.min(1, maxDimension / Math.max(srcWidth, srcHeight));
   const targetWidth = Math.max(160, Math.round(srcWidth * scale));
   const targetHeight = Math.max(160, Math.round(srcHeight * scale));
@@ -242,7 +242,7 @@ export function encodeFaceCaptureFrame(video) {
     throw new Error('The camera frame could not be prepared.');
   }
   context.drawImage(video, 0, 0, targetWidth, targetHeight);
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
   canvas.width = 0;
   canvas.height = 0;
   return dataUrl;

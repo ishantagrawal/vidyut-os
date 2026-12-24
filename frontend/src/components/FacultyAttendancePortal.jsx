@@ -417,7 +417,22 @@ export default function FacultyAttendancePortal({
     setError('');
     setNotice('');
     setActivationStatus('activating');
-    setActivationMessage('Sending signed activation to beacon…');
+    setActivationMessage('Connecting to room beacon…');
+    const optimisticNow = Date.now();
+    setRemainingSeconds(SESSION_DURATION_MINUTES * 60);
+    setActiveSession({
+      id: 'pending-session',
+      sessionId: 'pending-session',
+      room_code: selectedBeacon.name,
+      roomId: selectedBeacon.name,
+      courseCode: selectedCourse.code,
+      courseTitle: selectedCourse.title,
+      section: selectedGroup?.division || '',
+      deviceAddress: selectedNode.deviceAddress,
+      startedAt: optimisticNow,
+      expires_at: new Date(optimisticNow + SESSION_DURATION_MINUTES * 60 * 1000).toISOString(),
+      isStarting: true,
+    });
     let startedSession = null;
     try {
       const response = await apiFetch(`${apiUrl}/api/attendance-v2/sessions`, {
@@ -471,15 +486,6 @@ export default function FacultyAttendancePortal({
         throw new Error('The server did not return a complete signed room activation.');
       }
       startedSession = signedActivation;
-      const activationResult = await writeReverseBeaconActivation({
-        deviceAddress: selectedNode.deviceAddress,
-        activationPayload: bleActivationPayload,
-        minRssi: -80,
-      });
-      setActivationStatus('activated');
-      setActivationMessage('Beacon Activated ✓');
-      setBeaconsMask(Number(activationResult?.beacons_mask || 1));
-      setRemainingSeconds(SESSION_DURATION_MINUTES * 60);
       setActiveSession({
         ...signedActivation,
         sessionId,
@@ -490,9 +496,18 @@ export default function FacultyAttendancePortal({
         deviceAddress: selectedNode.deviceAddress,
         startedAt: Date.parse(signedActivation.started_at || new Date().toISOString()),
       });
-      setNotice(`Attendance started in ${signedActivation.room_code} (10-minute session).`);
-      await queryClient.invalidateQueries({ queryKey });
+      setActivationMessage('Activating room beacon…');
+      const activationResult = await writeReverseBeaconActivation({
+        deviceAddress: selectedNode.deviceAddress,
+        activationPayload: bleActivationPayload,
+        minRssi: -80,
+      });
+      setActivationStatus('activated');
+      setActivationMessage('Beacon active');
+      setBeaconsMask(Number(activationResult?.beacons_mask || 1));
+      void queryClient.invalidateQueries({ queryKey });
     } catch (startError) {
+      setActiveSession(null);
       if (startedSession?.id) {
         try {
           const closeResponse = await apiFetch(
@@ -521,6 +536,10 @@ export default function FacultyAttendancePortal({
     stopChain = true,
     trigger = 'manual',
   } = {}) => {
+    if (effectiveSession?.isStarting) {
+      setError('Room beacon is still connecting. Wait a second before submitting.');
+      return;
+    }
     const sessionId = effectiveSession?.sessionId || effectiveSession?.session_id || effectiveSession?.id;
     const roomCode = effectiveSession?.room_code || effectiveSession?.roomId;
     const sessionNonce = effectiveSession?.session_nonce;
@@ -539,8 +558,8 @@ export default function FacultyAttendancePortal({
       timedOut = true;
       completingSessionRef.current = false;
       setLoading('');
-      setError('Attendance submission timed out after 20 seconds. Retry when the connection is available.');
-    }, 20000);
+      setError('Attendance submission timed out after 65 seconds. Tap Sync or Retry to confirm.');
+    }, 65000);
     try {
       const deviceAddress = await resolveRoomDeviceAddress(effectiveSession);
       if (timedOut) return;
@@ -652,7 +671,7 @@ export default function FacultyAttendancePortal({
 
       try {
         const result = await submitCompletionPayload(sessionId, payload);
-        if (timedOut) return;
+        setError('');
         localStorage.removeItem(`${PENDING_ATT_PREFIX}${sessionId}`);
         setPendingCompletionsCount(listPendingAttendancePayloads().length);
         clearSessionUi();
@@ -1112,6 +1131,7 @@ export default function FacultyAttendancePortal({
                 {effectiveSession.section || effectiveSession.division || effectiveSession.courseCode || effectiveSession.course_code || 'Course roster'}
                 {' · '}
                 {effectiveRoomName || 'Classroom'}
+                {activationStatus !== 'idle' && activationMessage ? ` · ${activationMessage}` : ''}
               </p>
               <div className="mt-1 flex flex-wrap items-baseline justify-between gap-2">
                 <div className="av-live-big-counter">
@@ -1140,20 +1160,7 @@ export default function FacultyAttendancePortal({
             </header>
 
             <div className="av-live-body">
-              {activationStatus !== 'idle' && (
-                <div
-                  role="status"
-                  className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs font-semibold ${
-                    activationStatus === 'failed'
-                      ? 'border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-text)]'
-                      : activationStatus === 'activated'
-                        ? 'border-[var(--status-ok-border)] bg-[var(--status-ok-bg)] text-[var(--status-ok-text)]'
-                        : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)]'
-                  }`}
-                >
-                  <span>{activationMessage}</span>
-                </div>
-              )}
+
 
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-[var(--text-primary)]">
@@ -1195,15 +1202,12 @@ export default function FacultyAttendancePortal({
 
               {sessionPanelMode === 'grid' ? (
                 <div className="grid gap-3">
-                  <div className="av-live-grid-stats">
-                    <div className="av-live-grid-count">
-                      <strong className="av-tabular">{rosterPresentCount}</strong>
-                      <span className="av-tabular">of {rosterStudents.length} present</span>
-                    </div>
-                    <div className="av-live-grid-pills">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
                       <span className="av-pill-absent av-tabular">{rosterAbsentCount} absent</span>
-                      <span className="av-pill-manual av-tabular">{rosterManualCount} marked by you</span>
+                      <span className="av-pill-manual av-tabular">{rosterManualCount} manual</span>
                     </div>
+                    <span className="text-[11px] font-medium text-[var(--text-secondary)]">Tap roll to toggle</span>
                   </div>
                   <div className="av-live-grid-legend">
                     <span><i className="is-present" /> Present</span>

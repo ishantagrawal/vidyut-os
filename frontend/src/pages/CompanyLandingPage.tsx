@@ -166,7 +166,7 @@ export default function CompanyLandingPage() {
               </p>
               <div className="cv-actions">
                 <a className="cv-button cv-button-primary" href="/app">Explore Vidyut OS <span aria-hidden="true">→</span></a>
-                <a className="cv-button cv-button-secondary" href="#platform">See the platform</a>
+                <a className="cv-button cv-button-secondary" href="/vidyut-os.apk" download="Vidyut-OS.apk">Download Android App <span aria-hidden="true">↓</span></a>
               </div>
               <div className="cv-hero-note">
                 <span className="cv-note-check" aria-hidden="true">✓</span>
@@ -354,7 +354,10 @@ export default function CompanyLandingPage() {
             <span className="cv-eyebrow">A BETTER CAMPUS WORKSPACE STARTS HERE</span>
             <h2>Bring your campus<br /><span>into one view.</span></h2>
             <p>Discover how Vidyut OS connects the people and workflows behind a thriving campus.</p>
-            <a className="cv-button cv-button-primary" href="/app">Open Vidyut OS <span aria-hidden="true">→</span></a>
+            <div className="cv-actions" style={{ justifyContent: 'center' }}>
+              <a className="cv-button cv-button-primary" href="/app">Open Vidyut OS <span aria-hidden="true">→</span></a>
+              <a className="cv-button cv-button-secondary" href="/vidyut-os.apk" download="Vidyut-OS.apk">Download Android APK <span aria-hidden="true">↓</span></a>
+            </div>
           </div>
         </section>
       </div>
@@ -378,6 +381,7 @@ export default function CompanyLandingPage() {
             <div className="cv-footer-column">
               <span>YOUR ACCOUNT</span>
               <a href="/app">Open the app</a>
+              <a href="/vidyut-os.apk" download="Vidyut-OS.apk">Download Android App</a>
               <a href="/privacy-and-data-deletion">Privacy &amp; data rights</a>
               <a href="mailto:compliance@svnitcampus.in">Contact compliance</a>
             </div>

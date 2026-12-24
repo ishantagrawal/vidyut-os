@@ -288,12 +288,17 @@ export function AttendanceCheckIn({
         return;
       }
 
-      const currentSession = (await requestJson(apiUrl, '/student/open-sessions', {
-        signal: controller.signal,
-        timeoutMs: 15000,
-        retryOnTransient: true
-      }))
-        .find((item) => item.id === session.id);
+      let currentSession = session;
+      const initialExpiresMs = Date.parse(currentSession?.nonce_expires_at || '');
+      const initialRemainingMs = Number.isFinite(initialExpiresMs) ? initialExpiresMs - Date.now() : NaN;
+      if (!currentSession?.current_nonce || (Number.isFinite(initialRemainingMs) && initialRemainingMs < 35000)) {
+        currentSession = (await requestJson(apiUrl, '/student/open-sessions', {
+          signal: controller.signal,
+          timeoutMs: 15000,
+          retryOnTransient: true
+        }))
+          .find((item) => item.id === session.id);
+      }
       if (!currentSession) {
         throw new Error('This attendance session is no longer open.');
       }
@@ -446,7 +451,11 @@ export function AttendanceCheckIn({
         )}
         <span>
           {busy
-            ? (faceCaptured || phase === 'signing' ? FACE_VERIFIED_SENDING_COPY : 'Checking face…')
+            ? isBroadcasting
+              ? `Broadcasting (${bleStatus.remainingSeconds ?? 5}s)…`
+              : (faceCaptured || phase === 'signing')
+                ? 'Verifying & signing…'
+                : 'Detecting blink…'
             : !cameraReady
               ? 'Starting camera…'
               : needsFaceUpgrade

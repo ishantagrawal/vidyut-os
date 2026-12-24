@@ -805,13 +805,22 @@ function AuthenticatedApp() {
             <p className="mt-3 text-sm text-[var(--text-secondary)]">
               Student and Faculty attendance and campus tools are available exclusively on the official Vidyut OS Android APK.
             </p>
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="mt-6 min-h-11 rounded-xl bg-[#0F172A] px-5 font-semibold text-white dark:bg-emerald-500 dark:text-slate-950"
-            >
-              Sign out
-            </button>
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+              <a
+                href="/vidyut-os.apk"
+                download="Vidyut-OS.apk"
+                className="inline-flex min-h-11 items-center justify-center rounded-xl bg-[#0F172A] px-5 font-semibold text-white no-underline dark:bg-emerald-500 dark:text-slate-950"
+              >
+                Download Android App (APK)
+              </a>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="min-h-11 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-5 font-semibold text-[var(--text-primary)]"
+              >
+                Sign out
+              </button>
+            </div>
           </section>
         </main>
       </div>
@@ -1114,6 +1123,11 @@ function AuthenticatedApp() {
 
             <footer className="ptm-login-footer">
               <span><Icon name="lock" size={14} /> Locked to your device</span>
+              {!isNativeApp && (
+                <a href="/vidyut-os.apk" download="Vidyut-OS.apk" style={{ color: 'inherit', fontWeight: 600, textDecoration: 'underline' }}>
+                  Download Android APK
+                </a>
+              )}
               <a href="/privacy-and-data-deletion" style={{ color: 'inherit', textDecoration: 'underline' }}>
                 Privacy &amp; Data Deletion
               </a>

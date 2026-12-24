@@ -12,6 +12,7 @@ node_modules/
 local.properties
 android/app/release/
 *.apk
+!frontend/public/vidyut-os.apk
 *.aab
 AUDIT.md
 firmware/classroom_ble_node/.pio/
