@@ -1246,17 +1246,42 @@ class TenantSafetyTests(unittest.TestCase):
         self.assertFalse(status["embedding_enrolled"])
         connection.close.assert_called_once()
 
-    def test_enrollment_uses_shared_mobilefacenet_embedding(self):
+    def test_enrollment_uses_shared_sface_embedding(self):
         import base64
         import cv2
         import numpy as np
+        from types import SimpleNamespace
 
-        image = np.full((112, 112, 3), 127, dtype=np.uint8)
+        image = np.full((320, 320, 3), 127, dtype=np.uint8)
         success, encoded = cv2.imencode(".jpg", image)
         self.assertTrue(success)
         image_base64 = "data:image/jpeg;base64," + base64.b64encode(encoded).decode("ascii")
 
-        encrypted = main._compute_enrollment_embedding(image_base64)
+        face_row = np.array(
+            [100.0, 90.0, 110.0, 120.0, 130.0, 135.0, 180.0, 135.0, 155.0, 165.0, 135.0, 190.0, 175.0, 190.0, 0.94],
+            dtype=np.float32,
+        )
+        fake_detector = Mock()
+        fake_detector.detect.return_value = (1, np.array([face_row], dtype=np.float32))
+        fake_spoof = SimpleNamespace(
+            get_inputs=lambda: [SimpleNamespace(name="input", shape=(1, 3, 80, 80))],
+            get_outputs=lambda: [SimpleNamespace(name="output", shape=(1, 3))],
+            run=lambda _out, _feeds: [np.array([[4.0, -1.0, -1.0]], dtype=np.float32)],
+        )
+        sface_raw = np.ones((1, 128), dtype=np.float32)
+        fake_sface = SimpleNamespace(
+            get_inputs=lambda: [SimpleNamespace(name="input", shape=(1, 3, 112, 112))],
+            get_outputs=lambda: [SimpleNamespace(name="output", shape=(1, 128))],
+            run=lambda _out, _feeds: [sface_raw.copy()],
+        )
+
+        with (
+            patch.object(main, "_face_detector", return_value=fake_detector),
+            patch.object(main, "_face_spoof_session", return_value=fake_spoof),
+            patch.object(main, "_face_recognizer_sf", side_effect=HTTPException(status_code=503, detail="mocked")),
+            patch.object(main, "_face_embedding_session", return_value=fake_sface),
+        ):
+            encrypted = main._compute_enrollment_embedding(image_base64)
         vector = np.frombuffer(
             main._embedding_cipher().decrypt(encrypted.encode("ascii")),
             dtype=np.float32,

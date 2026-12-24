@@ -31,8 +31,10 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request as URLRequest, urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 try:
+    from . import face_pipeline
     from . import r2_storage
 except ImportError:
+    import face_pipeline
     import r2_storage
 from webauthn import (
     generate_authentication_options,
@@ -229,7 +231,7 @@ PASSWORD_HASH_PREFIX = "pbkdf2_sha256$"
 PASSWORD_HASH_ITERATIONS = 600_000
 PASSWORD_MIN_LENGTH = 12
 TEMPORARY_PASSWORD_LENGTH = 10
-FACE_EMBEDDING_MODEL_VERSION = "qualcomm-mobilefacenet-v0.67.0"
+FACE_EMBEDDING_MODEL_VERSION = face_pipeline.FACE_EMBEDDING_MODEL_VERSION
 TENANT_MODULE_DEFAULTS = {
     "grievances": False,
     "mess_pulse": False,
@@ -363,6 +365,7 @@ RATE_LIMITS = {
     "/api/attendance/verify-identity": (12, 60),
     "/api/leave/mark-return": (12, 60),
     "/api/attendance-v2/device/enrollment/complete": (10, 300),
+    "/api/attendance-v2/device/face-reenroll": (10, 300),
     "/api/attendance-v2/check-in": (20, 60),
     "/api/dean/staff/csv": (10, 300),
     "/api/dean/students/csv": (10, 300),
@@ -3905,113 +3908,102 @@ def _beacon_signing_cipher():
     return Fernet(base64.urlsafe_b64encode(key_material))
 
 
-def _resolve_face_embedding_model_path() -> Path:
-    env_path = str(os.getenv("FACE_EMBEDDING_MODEL_PATH") or "").strip()
-    if env_path:
-        env_candidate = Path(env_path).expanduser()
-        if env_candidate.is_file():
-            return env_candidate
-        logger.warning(
-            "Configured FACE_EMBEDDING_MODEL_PATH does not exist (%s); falling back to bundled model paths.",
-            env_path,
-        )
-    base_dir = Path(__file__).resolve().parent
-    candidates = [
-        base_dir / "models" / "mobilefacenet.onnx",
-        base_dir / "frontend" / "public" / "models" / "mobilefacenet.onnx",
-        Path("/home/site/wwwroot/models/mobilefacenet.onnx"),
-        Path("/home/site/wwwroot/frontend/public/models/mobilefacenet.onnx"),
-        Path.cwd() / "models" / "mobilefacenet.onnx",
-        base_dir.parent / "frontend" / "public" / "models" / "mobilefacenet.onnx",
-    ]
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    logger.error(
-        "The shared MobileFaceNet model is unavailable; none of the candidate paths exist: %s",
-        [str(path) for path in candidates],
+def _resolve_face_detector_model_path() -> Path:
+    return face_pipeline.resolve_model_path(
+        face_pipeline.YUNET_MODEL_FILENAME,
+        env_var="FACE_DETECTION_MODEL_PATH",
+        label="YuNet face detection",
     )
-    return candidates[0]
+
+
+def _resolve_face_spoof_model_path() -> Path:
+    return face_pipeline.resolve_model_path(
+        face_pipeline.MINIFASNET_MODEL_FILENAME,
+        env_var="FACE_SPOOF_MODEL_PATH",
+        label="MiniFASNetV2 anti-spoofing",
+    )
+
+
+def _resolve_face_embedding_model_path() -> Path:
+    return face_pipeline.resolve_model_path(
+        face_pipeline.SFACE_MODEL_FILENAME,
+        env_var="FACE_EMBEDDING_MODEL_PATH",
+        label="SFace face recognition",
+    )
+
+
+@lru_cache(maxsize=1)
+def _face_detector():
+    return face_pipeline.load_yunet_detector(
+        _resolve_face_detector_model_path(),
+        is_production=IS_PRODUCTION,
+    )
+
+
+@lru_cache(maxsize=1)
+def _face_spoof_session():
+    return face_pipeline.load_onnx_session(
+        _resolve_face_spoof_model_path(),
+        model_label="MiniFASNetV2 anti-spoofing",
+        expected_input_tail=(3, 80, 80),
+        expected_output_tail=(3,),
+        is_production=IS_PRODUCTION,
+    )
+
+
+@lru_cache(maxsize=1)
+def _face_recognizer_sf():
+    return face_pipeline.load_sface_recognizer(
+        _resolve_face_embedding_model_path(),
+        is_production=IS_PRODUCTION,
+    )
 
 
 @lru_cache(maxsize=1)
 def _face_embedding_session():
-    try:
-        import onnxruntime as ort
-    except ImportError as error:
-        logger.exception("Could not import onnxruntime for the shared MobileFaceNet model.")
-        detail = (
-            "The shared face embedding runtime is unavailable."
-            if IS_PRODUCTION
-            else f"The shared face embedding runtime is unavailable ({type(error).__name__}: {error})."
-        )
-        raise HTTPException(status_code=503, detail=detail) from error
-    model_path = _resolve_face_embedding_model_path()
-    if not model_path.is_file():
-        logger.error("The shared MobileFaceNet model file is missing at %s", model_path)
-        detail = (
-            "The shared MobileFaceNet model is unavailable."
-            if IS_PRODUCTION
-            else f"The shared MobileFaceNet model is unavailable (FileNotFoundError: missing {model_path}) [path={model_path}]."
-        )
-        raise HTTPException(status_code=503, detail=detail)
-    try:
-        session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
-    except Exception as error:
-        logger.exception("Could not load the shared MobileFaceNet model at %s", model_path)
-        detail = (
-            "The shared MobileFaceNet model is unavailable."
-            if IS_PRODUCTION
-            else f"The shared MobileFaceNet model is unavailable ({type(error).__name__}: {error}) [path={model_path}]."
-        )
-        raise HTTPException(status_code=503, detail=detail) from error
-    inputs = session.get_inputs()
-    outputs = session.get_outputs()
-    if (
-        len(inputs) != 2
-        or any(tuple(input_meta.shape) != (1, 3, 112, 112) for input_meta in inputs)
-        or len(outputs) != 1
-        or tuple(outputs[0].shape) != (2, 128)
-    ):
-        logger.error(
-            "Unsupported MobileFaceNet model format at %s (inputs=%s, outputs=%s)",
-            model_path,
-            [(meta.name, meta.shape) for meta in inputs],
-            [(meta.name, meta.shape) for meta in outputs],
-        )
-        detail = (
-            "The shared MobileFaceNet model has an unsupported format."
-            if IS_PRODUCTION
-            else f"The shared MobileFaceNet model has an unsupported format [path={model_path}]."
-        )
-        raise HTTPException(status_code=503, detail=detail)
-    return session
+    return face_pipeline.load_onnx_session(
+        _resolve_face_embedding_model_path(),
+        model_label="SFace face recognition",
+        expected_input_tail=(3, 112, 112),
+        expected_output_tail=(128,),
+        is_production=IS_PRODUCTION,
+    )
 
 
-def _compute_enrollment_embedding(aligned_image_base64: str) -> str:
+def _clear_face_model_caches() -> None:
+    _face_detector.cache_clear()
+    _face_spoof_session.cache_clear()
+    _face_recognizer_sf.cache_clear()
+    _face_embedding_session.cache_clear()
+
+
+def _extract_live_face_embedding(image_bgr, *, check_spoof: bool = True):
+    detector = _face_detector()
+    face_row = face_pipeline.detect_primary_face(image_bgr, detector=detector)
+    if check_spoof:
+        spoof_session = _face_spoof_session()
+        face_pipeline.check_passive_liveness(image_bgr, face_row, session=spoof_session)
+    recognizer = None
+    try:
+        recognizer = _face_recognizer_sf()
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+    aligned = face_pipeline.align_face_crop(image_bgr, face_row, recognizer=recognizer)
+    embedding_session = _face_embedding_session()
+    return face_pipeline.extract_sface_embedding(aligned, session=embedding_session)
+
+
+def _compute_enrollment_embedding(image_base64: str) -> str:
     image = vector = None
     try:
         image = _decode_face_image(
-            aligned_image_base64,
+            image_base64,
             minimum_size=112,
-            maximum_size=112,
-            require_square=True,
+            maximum_size=4096,
+            require_square=False,
         )
-        import cv2
-        import numpy as np
-        rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-        tensor = np.transpose(rgb, (2, 0, 1))[None, ...]
-        session = _face_embedding_session()
-        feeds = {input_meta.name: tensor for input_meta in session.get_inputs()}
-        outputs = session.run([session.get_outputs()[0].name], feeds)
-        embeddings = np.asarray(outputs[0], dtype=np.float32)
-        if embeddings.shape != (2, 128) or not np.isfinite(embeddings).all():
-            raise HTTPException(status_code=503, detail="The enrollment model did not produce valid 128D vectors.")
-        vector = embeddings[0].copy()
-        norm = float(np.linalg.norm(vector))
-        if not math.isfinite(norm) or norm <= 0:
-            raise HTTPException(status_code=400, detail="A usable aligned face crop is required for enrollment.")
-        vector /= norm
+        vector = _extract_live_face_embedding(image, check_spoof=True)
         return _embedding_cipher().encrypt(vector.tobytes()).decode("ascii")
     finally:
         image = None
@@ -4036,8 +4028,8 @@ def _verify_embedding(embedding, encrypted_reference: str) -> bool:
         reference_norm = float(np.linalg.norm(reference))
         if reference_norm == 0:
             raise HTTPException(status_code=503, detail="The enrolled face vector is invalid.")
-        distance = 1.0 - float(np.dot(candidate, reference) / (candidate_norm * reference_norm))
-        return math.isfinite(distance) and distance <= 0.30
+        similarity = face_pipeline.cosine_similarity(candidate, reference)
+        return math.isfinite(similarity) and similarity >= face_pipeline.get_face_match_min_similarity()
     except InvalidToken as error:
         raise HTTPException(status_code=503, detail="The enrolled face vector is unavailable.") from error
     finally:
@@ -4057,22 +4049,13 @@ def _verify_face_image(live_image_base64: str, encrypted_reference: str) -> bool
         reference_image = cv2.imdecode(np.frombuffer(reference_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
         if reference_image is None:
             raise HTTPException(status_code=503, detail="The enrolled face reference could not be read.")
-        from deepface import DeepFace
-        result = DeepFace.verify(
-            img1_path=live_image,
-            img2_path=reference_image,
-            model_name="Facenet",
-            distance_metric="cosine",
-            enforce_detection=True,
-        )
-        return bool(result.get("verified"))
+        live_vector = _extract_live_face_embedding(live_image, check_spoof=True)
+        reference_vector = _extract_live_face_embedding(reference_image, check_spoof=False)
+        similarity = face_pipeline.cosine_similarity(live_vector, reference_vector)
+        return math.isfinite(similarity) and similarity >= face_pipeline.get_face_match_min_similarity()
     except InvalidToken as error:
         logger.exception("Could not decrypt a stored face reference.")
         raise HTTPException(status_code=503, detail="The enrolled face reference is unavailable.") from error
-    except ImportError as error:
-        raise HTTPException(status_code=503, detail="Server-side face verification dependencies are unavailable.") from error
-    except ValueError:
-        return False
     except HTTPException:
         raise
     except Exception as error:

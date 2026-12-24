@@ -46,16 +46,16 @@ jobs:
       - name: Package backend and Linux dependencies for Azure
         run: |
           mkdir -p package/.python_packages/lib/site-packages package/models package/frontend/public/models package/frontend/dist
+          python backend/scripts/fetch_face_models.py --models-dir backend/models
           tar -C backend --exclude='.env' --exclude='.venv' --exclude='venv' --exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' --exclude='tests' -cf - . | tar -C package -xf -
           cp -r frontend/dist/. package/frontend/dist/
           test -f package/frontend/dist/index.html
-          cp backend/models/mobilefacenet.onnx package/models/mobilefacenet.onnx
-          cp backend/models/mobilefacenet.onnx package/frontend/public/models/mobilefacenet.onnx
-          test -f package/models/mobilefacenet.onnx
-          test -f package/frontend/public/models/mobilefacenet.onnx
+          test -f package/models/face_detection_yunet_2023mar.onnx
+          test -f package/models/minifasnet_v2.onnx
+          test -f package/models/face_recognition_sface_2021dec.onnx
           python -m pip install --upgrade pip
           pip install --no-cache-dir -r backend/requirements.txt --target package/.python_packages/lib/site-packages
-          python -c "import sys; sys.path.insert(0, 'package/.python_packages/lib/site-packages'); import onnxruntime as ort, cv2, numpy; s = ort.InferenceSession('package/models/mobilefacenet.onnx', providers=['CPUExecutionProvider']); s2 = ort.InferenceSession('package/frontend/public/models/mobilefacenet.onnx', providers=['CPUExecutionProvider']); print('Verified Linux ORT + CV2 + MobileFaceNet:', ort.__version__, cv2.__version__, len(s.get_inputs()), s2.get_outputs()[0].shape)"
+          python -c "import sys; sys.path.insert(0, 'package/.python_packages/lib/site-packages'); import onnxruntime as ort, cv2, numpy; s_spoof = ort.InferenceSession('package/models/minifasnet_v2.onnx', providers=['CPUExecutionProvider']); s_sface = ort.InferenceSession('package/models/face_recognition_sface_2021dec.onnx', providers=['CPUExecutionProvider']); det = cv2.FaceDetectorYN.create('package/models/face_detection_yunet_2023mar.onnx', '', (320, 320)); print('Verified Linux ORT + CV2 + YuNet/MiniFASNetV2/SFace:', ort.__version__, cv2.__version__, s_spoof.get_outputs()[0].shape, s_sface.get_outputs()[0].shape, det is not None)"
           (cd package && zip -qr "$GITHUB_WORKSPACE/backend.zip" .)
 
       - name: Upload artifact for deployment jobs

@@ -341,6 +341,32 @@ class EcdsaDeviceKeyFlowTests(unittest.TestCase):
         self.assertTrue(enroll_resp.get("success"))
         self.assertTrue(enroll_resp.get("reverse_ble_enabled"))
 
+        resync_nonce = "a" * 64
+        resync_challenge = f"device-enrollment-resync:{self.student_id}:{key_id}:{resync_nonce}"
+        resync_signature = _b64url_nopad(
+            private_key.sign(resync_challenge.encode("utf-8"), ec.ECDSA(hashes.SHA256()))
+        )
+        resync_resp = attendance_v2.resync_student_device_enrollment(
+            attendance_v2.DeviceEnrollmentResyncInput(
+                key_id=key_id,
+                nonce=resync_nonce,
+                signature=resync_signature,
+            ),
+            self._make_request("/api/student/device-enrollment"),
+        )
+        self.assertTrue(resync_resp["device_bound"])
+        self.assertEqual(resync_resp["approved_device_key_id"], key_id)
+
+        with self.assertRaises(HTTPException):
+            attendance_v2.resync_student_device_enrollment(
+                attendance_v2.DeviceEnrollmentResyncInput(
+                    key_id="wrong-device-key",
+                    nonce=resync_nonce,
+                    signature=resync_signature,
+                ),
+                self._make_request("/api/student/device-enrollment"),
+            )
+
         # Recover wrapped BLE HMAC secret as Android HardwareAuthPlugin does
         ephemeral_pub = serialization.load_der_public_key(
             base64.b64decode(enroll_resp["ble_key_ephemeral_public_key"])

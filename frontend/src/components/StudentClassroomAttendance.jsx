@@ -124,6 +124,11 @@ export default function StudentClassroomAttendance({
   useEffect(() => {
     void loadHistoryAndSessions();
   }, [loadHistoryAndSessions]);
+  useEffect(() => {
+    void import('../utils/faceBiometrics')
+      .then((mod) => mod.prewarmFaceLandmarker?.())
+      .catch(() => {});
+  }, []);
 
   const onlineLiveSessions = useMemo(() => {
     const list = (openSessions || [])
@@ -235,7 +240,6 @@ export default function StudentClassroomAttendance({
                     apiUrl={apiUrl}
                     session={activeCheckInSession}
                     user={user}
-                    inline
                     autoStart
                     onBleStatusChange={setBroadcastStatus}
                     onClose={() => {

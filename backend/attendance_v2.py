@@ -34,7 +34,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/attendance-v2", tags=["attendance-v2"])
 reverse_ble_router = APIRouter(prefix="/api/attendance", tags=["reverse-ble"])
-SCHEMA_VERSION = "2026-12-22-v2-reverse-ble-tables"
+student_device_router = APIRouter(tags=["student-device"])
+SCHEMA_VERSION = "2026-12-24-v2-sface-embedding-model"
+EMBEDDING_MODEL_VERSION = "sface_yunet_v1"
 
 TABLES = {
     "attendance_v2_beacons": """
@@ -123,6 +125,7 @@ TABLES = {
             webauthn_credential_id TEXT NOT NULL, public_key_cbor TEXT NOT NULL,
             sign_count INTEGER NOT NULL DEFAULT 0,
             reference_face_embedding_enc TEXT NOT NULL,
+            embedding_model TEXT NOT NULL DEFAULT '',
             ble_secret_enc TEXT NOT NULL DEFAULT '',
             locked_at TEXT NOT NULL, approved_by TEXT NOT NULL,
             PRIMARY KEY (college_id, student_id),
@@ -302,6 +305,18 @@ class RegistrationInput(BaseModel):
     credential: dict
     reference_image_base64: str = Field(min_length=100, max_length=6_000_000)
     ble_public_key: Optional[str] = Field(default=None, min_length=80, max_length=1024)
+
+
+class FaceReenrollInput(BaseModel):
+    challenge: str = Field(min_length=16, max_length=256)
+    credential: dict
+    reference_image_base64: str = Field(min_length=100, max_length=6_000_000)
+
+
+class DeviceEnrollmentResyncInput(BaseModel):
+    key_id: str = Field(min_length=1, max_length=256)
+    nonce: str = Field(min_length=32, max_length=128)
+    signature: str = Field(min_length=80, max_length=256)
 
 
 class CheckInInput(BaseModel):
@@ -1113,6 +1128,7 @@ def _sync_v2_rls(conn, backend):
                 )
         elif table_name == "attendance_v2_student_devices":
             ensure_col(table_name, "ble_secret_enc", "TEXT NOT NULL DEFAULT ''")
+            ensure_col(table_name, "embedding_model", "TEXT NOT NULL DEFAULT ''")
         elif table_name == "attendance_v2_enrollment_windows":
             ensure_col(table_name, "campaign_id", "TEXT NOT NULL DEFAULT ''")
         if use_postgres:
@@ -2730,6 +2746,20 @@ def _check_and_record_checkin_image_hash(conn, backend, college_id: str, student
             logger.warning("Optional face replay hash write skipped: %s: %s", type(exc).__name__, exc)
 
 
+def _embedding_model_version(backend) -> str:
+    return str(backend.get("FACE_EMBEDDING_MODEL_VERSION") or EMBEDDING_MODEL_VERSION)
+
+
+def _assert_compatible_device_embedding(device, backend) -> None:
+    expected_model = _embedding_model_version(backend)
+    stored_model = str(_v2_row_value(device, "embedding_model", default="") or "").strip()
+    if stored_model != expected_model:
+        raise HTTPException(
+            status_code=409,
+            detail="Face recognition was upgraded — tap Update Face Profile for 1-tap face re-enrollment on this device.",
+        )
+
+
 def _issue_reverse_ble_token(session_id, body, request, ios):
     student = _require_roles(request, "Student")
     backend = request.app.state.attendance_v2_backend
@@ -2825,6 +2855,7 @@ def _issue_reverse_ble_token(session_id, body, request, ios):
                 raise HTTPException(status_code=403, detail="Hardware passkey assertion could not be verified.") from error
             new_sign_count = verified.new_sign_count
 
+        _assert_compatible_device_embedding(device, backend)
         embedding_enc = backend["_compute_enrollment_embedding"](live_image)
         live_image = None
         try:
@@ -5606,6 +5637,8 @@ def device_status(request: Request):
             SELECT
                 (SELECT locked_at FROM attendance_v2_student_devices
                  WHERE college_id = ? AND UPPER(student_id) = ? LIMIT 1) AS locked_at,
+                (SELECT embedding_model FROM attendance_v2_student_devices
+                 WHERE college_id = ? AND UPPER(student_id) = ? LIMIT 1) AS embedding_model,
                 (SELECT CASE WHEN COALESCE(biometric_cred_id, '') <> ''
                                   OR COALESCE(device_token_hash, '') <> ''
                              THEN 1 ELSE 0 END
@@ -5623,10 +5656,12 @@ def device_status(request: Request):
               ON c.college_id = w.college_id AND c.campaign_id = w.campaign_id
             LIMIT 1
             """,
-            (college_id, uid, college_id, uid, college_id, uid),
+            (college_id, uid, college_id, uid, college_id, uid, college_id, uid),
         ).fetchone()
         locked_at = status_row["locked_at"] if status_row else None
+        device_embedding_model = str(_v2_row_value(status_row, "embedding_model", default="") or "").strip()
         device_locked = bool(locked_at or (status_row and status_row["legacy_locked"]))
+        face_reenrollment_required = bool(locked_at and device_embedding_model != _embedding_model_version(backend))
         expires_at = status_row["window_expires_at"] if status_row else None
         now = _now()
         is_open = bool(expires_at and (_parse_time(expires_at) or now) > now)
@@ -5641,8 +5676,50 @@ def device_status(request: Request):
         return {
             "device_locked": device_locked,
             "locked_at": locked_at,
+            "embedding_model": device_embedding_model,
+            "face_reenrollment_required": face_reenrollment_required,
             "enrollment_window_expires_at": expires_at if is_open else None,
             "enrollment_campaign_id": campaign_id if is_open else "",
+        }
+    finally:
+        conn.close()
+
+
+@student_device_router.post("/api/student/device-enrollment")
+def resync_student_device_enrollment(body: DeviceEnrollmentResyncInput, request: Request):
+    student = _require_roles(request, "Student")
+    backend = request.app.state.attendance_v2_backend
+    college_id = backend["ACTIVE_COLLEGE_ID"].get()
+    student_id = student["user_id"].upper()
+    conn = backend["get_conn"]()
+    try:
+        device = backend["db_exec"](
+            conn,
+            """
+            SELECT webauthn_credential_id, public_key_cbor
+            FROM attendance_v2_student_devices
+            WHERE college_id = ? AND UPPER(student_id) = ?
+            """,
+            (college_id, student_id),
+        ).fetchone()
+        if not device:
+            raise HTTPException(
+                status_code=409,
+                detail="No approved device key exists on the server. Complete device enrollment first.",
+            )
+        approved_key_id = str(device["webauthn_credential_id"] or "")
+        if not hmac.compare_digest(approved_key_id, body.key_id):
+            raise HTTPException(status_code=403, detail="This local key is not the server-approved device key.")
+        challenge = f"device-enrollment-resync:{student_id}:{approved_key_id}:{body.nonce}"
+        try:
+            public_key = _load_p256_public_key_spki(str(device["public_key_cbor"] or ""))
+            _verify_p256_signature(public_key, challenge, body.signature)
+        except Exception as error:
+            raise HTTPException(status_code=403, detail="The local device key could not be verified.") from error
+        return {
+            "success": True,
+            "device_bound": True,
+            "approved_device_key_id": approved_key_id,
         }
     finally:
         conn.close()
@@ -5788,18 +5865,19 @@ def complete_device_enrollment(body: RegistrationInput, request: Request):
             backend["_embedding_cipher"]().encrypt(ble_secret).decode("ascii")
             if ble_secret else ""
         )
+        expected_model = _embedding_model_version(backend)
         backend["db_exec"](
             conn,
             """
             INSERT INTO attendance_v2_student_devices
                 (college_id, student_id, webauthn_credential_id, public_key_cbor, sign_count,
-                 reference_face_embedding_enc, ble_secret_enc, locked_at, approved_by)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 reference_face_embedding_enc, embedding_model, ble_secret_enc, locked_at, approved_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 backend["ACTIVE_COLLEGE_ID"].get(), student["user_id"], credential_id,
                 public_key_stored,
-                sign_count, embedding_enc, ble_secret_enc, _now_text(), window["approved_by"],
+                sign_count, embedding_enc, expected_model, ble_secret_enc, _now_text(), window["approved_by"],
             ),
         )
         backend["db_exec"](
@@ -5823,7 +5901,12 @@ def complete_device_enrollment(body: RegistrationInput, request: Request):
         conn.commit()
         if backend.get("invalidate_user_cache"):
             backend["invalidate_user_cache"](student["user_id"])
-        result = {"success": True, "device_locked": True, "reverse_ble_enabled": bool(ble_secret)}
+        result = {
+            "success": True,
+            "device_locked": True,
+            "reverse_ble_enabled": bool(ble_secret),
+            "embedding_model": expected_model,
+        }
         if ble_secret and body.ble_public_key:
             result.update(ble_secret_wrapped)
         return result
@@ -5831,6 +5914,85 @@ def complete_device_enrollment(body: RegistrationInput, request: Request):
         conn.rollback()
         if backend["DB_INTEGRITY_ERRORS"] and isinstance(error, backend["DB_INTEGRITY_ERRORS"]):
             raise HTTPException(status_code=409, detail="This account already has an active device. Ask Student Onboarding Staff to reset it before enrolling again.") from error
+        raise
+    finally:
+        body.reference_image_base64 = ""
+        conn.close()
+
+
+@router.post("/device/face-reenroll")
+def face_reenroll_device(body: FaceReenrollInput, request: Request):
+    """Upgrade a legacy MobileFaceNet vector to SFace+YuNet on an already-bound device."""
+    student = _require_roles(request, "Student")
+    _require_attendance_enabled(request)
+    backend = request.app.state.attendance_v2_backend
+    college_id = backend["ACTIVE_COLLEGE_ID"].get()
+    student_upper = student["user_id"].upper()
+    conn = backend["get_conn"]()
+    try:
+        device = backend["db_exec"](
+            conn,
+            """
+            SELECT * FROM attendance_v2_student_devices
+            WHERE college_id = ? AND UPPER(student_id) = ?
+            """,
+            (college_id, student_upper),
+        ).fetchone()
+        if not device:
+            raise HTTPException(status_code=403, detail="Enroll an approved device before updating your face profile.")
+
+        expected_model = _embedding_model_version(backend)
+        stored_model = str(_v2_row_value(device, "embedding_model", default="") or "").strip()
+        if stored_model == expected_model:
+            raise HTTPException(
+                status_code=409,
+                detail="Your face profile is already up to date. Ask Student Onboarding Staff to reset enrollment if needed.",
+            )
+
+        credential_dict = body.credential if isinstance(body.credential, dict) else {}
+        if not _is_ecdsa_device_key_credential(credential_dict):
+            raise HTTPException(status_code=403, detail="Device-key signature is required to update your face profile.")
+        approved_key_id = str(device["webauthn_credential_id"] or "")
+        expected_prefix = f"face-reenroll:{student_upper}:{approved_key_id}:"
+        if not str(body.challenge).startswith(expected_prefix):
+            raise HTTPException(status_code=400, detail="Invalid face re-enrollment challenge.")
+        _verify_ecdsa_device_key_credential(
+            credential_dict,
+            stored_key_id=approved_key_id,
+            stored_spki_b64=device["public_key_cbor"],
+            challenge_b64url=body.challenge,
+        )
+        new_sign_count = int(device["sign_count"]) + 1
+        embedding_enc = backend["_compute_enrollment_embedding"](body.reference_image_base64)
+        backend["db_exec"](
+            conn,
+            """
+            UPDATE attendance_v2_student_devices
+            SET reference_face_embedding_enc = ?, embedding_model = ?, sign_count = ?
+            WHERE college_id = ? AND UPPER(student_id) = ?
+            """,
+            (embedding_enc, expected_model, new_sign_count, college_id, student_upper),
+        )
+        backend["db_exec"](
+            conn,
+            """
+            UPDATE users
+            SET face_embedding_encrypted = CASE WHEN COALESCE(face_embedding_encrypted, '') <> '' THEN ? ELSE face_embedding_encrypted END,
+                face_embedding_model = CASE WHEN COALESCE(face_embedding_encrypted, '') <> '' THEN ? ELSE face_embedding_model END
+            WHERE college_id = ? AND UPPER(user_id) = ? AND role = 'Student'
+            """,
+            (embedding_enc, expected_model, college_id, student_upper),
+        )
+        conn.commit()
+        if backend.get("invalidate_user_cache"):
+            backend["invalidate_user_cache"](student["user_id"])
+        return {
+            "success": True,
+            "embedding_model": expected_model,
+            "face_reenrollment_required": False,
+        }
+    except Exception:
+        conn.rollback()
         raise
     finally:
         body.reference_image_base64 = ""
@@ -5919,6 +6081,7 @@ def check_in(body: CheckInInput, request: Request):
             except (backend["WebAuthnException"], ValueError, TypeError) as error:
                 raise HTTPException(status_code=403, detail="Hardware passkey assertion could not be verified.") from error
             new_sign_count = verified.new_sign_count
+        _assert_compatible_device_embedding(device, backend)
         embedding_enc = backend["_compute_enrollment_embedding"](live_image)
         live_image = None
         candidate_bytes = backend["_embedding_cipher"]().decrypt(embedding_enc.encode("ascii"))
@@ -6298,3 +6461,4 @@ def install(app, backend):
     app.router.lifespan_context = combined_lifespan
     app.include_router(router)
     app.include_router(reverse_ble_router)
+    app.include_router(student_device_router)

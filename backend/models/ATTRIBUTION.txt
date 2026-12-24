@@ -1,12 +1,44 @@
-MediaPipe Face Landmarker model and Tasks Vision runtime assets.
+OpenCV Zoo & Anti-Spoofing ONNX Models Attribution (Commercially Free — MIT / Apache-2.0)
 
-Model source:
-https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+1. YuNet Face Detection & 5-Point Landmark Alignment (face_detection_yunet_2023mar.onnx)
+   Source: https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet
+   Download: https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx
+   License: MIT License
+   Copyright (c) Shiqi Yu and contributors, OpenCV Zoo
 
-Runtime package: @mediapipe/tasks-vision (Apache-2.0)
-https://github.com/google-ai-edge/mediapipe
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
 
-MobileFaceNet ONNX model, v0.67.0, float precision.
-Source: https://huggingface.co/qualcomm/MobileFaceNet
-Model weights are from foamliu/MobileFaceNet and are licensed under Apache-2.0.
-License text: MOBILEFACENET-LICENSE.txt
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+2. OpenCV SFace Face Recognition (face_recognition_sface_2021dec.onnx)
+   Source: https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface
+   Download: https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx
+   License: Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+   Copyright (c) Yaoyao Zhong et al., OpenCV Zoo
+
+3. MiniFASNetV2 Passive Anti-Spoofing (minifasnet_v2.onnx)
+   Source: https://huggingface.co/garciafido/minifasnet-v2-anti-spoofing-onnx
+   Upstream: https://github.com/minivision-ai/Silent-Face-Anti-Spoofing
+   Download: https://huggingface.co/garciafido/minifasnet-v2-anti-spoofing-onnx/resolve/main/minifasnet_v2.onnx
+   SHA-256: d7b3cd9ba8a7ceb13baa8c4720902e27ca3112eff52f926c08804af6b6eecc7b
+   License: Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+   Copyright (c) Minivision AI & garciafido
+
+4. Frontend MediaPipe Face Landmarker & Tasks Vision Runtime
+   Model source: https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+   Runtime package: @mediapipe/tasks-vision (Apache License, Version 2.0)
+   Repository: https://github.com/google-ai-edge/mediapipe

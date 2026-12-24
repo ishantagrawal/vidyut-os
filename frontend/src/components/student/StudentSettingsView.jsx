@@ -12,7 +12,16 @@ import {
 } from '../ui/primitives';
 import { formatWingLabel } from './StudentOverflowMenu';
 
-export function StudentSettingsView({ safeUser, openDeviceSetup, onLogout }) {
+export function StudentSettingsView({
+  hasLocalDeviceKey,
+  deviceBindingVerified,
+  resyncingDeviceBinding,
+  deviceBindingError,
+  onResyncDeviceBinding,
+  openDeviceSetup,
+  onLogout,
+}) {
+  const needsServerSync = hasLocalDeviceKey && !deviceBindingVerified;
   return (
     <div className="flex flex-col gap-3 pt-1">
       <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
@@ -27,18 +36,32 @@ export function StudentSettingsView({ safeUser, openDeviceSetup, onLogout }) {
           <div className="min-w-0">
             <h2 className="text-sm font-semibold text-[var(--text-primary)]">Device Status</h2>
             <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-              {safeUser.biometric_status === 'Locked' ? 'Verified and bound to this phone' : 'This phone is not bound yet'}
+              {deviceBindingVerified
+                ? 'Verified and bound to this phone'
+                : needsServerSync
+                  ? 'Pending server verification — tap to complete binding'
+                  : 'This phone is not bound yet'}
             </p>
           </div>
         </div>
         <button
           type="button"
-          className="min-h-9 shrink-0 rounded-full bg-[var(--bg-elevated)] px-3 text-xs font-semibold text-[var(--text-primary)]"
-          onClick={openDeviceSetup}
+          className="min-h-9 shrink-0 rounded-full bg-[var(--bg-elevated)] px-3 text-xs font-semibold text-[var(--text-primary)] disabled:opacity-60"
+          disabled={resyncingDeviceBinding}
+          onClick={needsServerSync ? onResyncDeviceBinding : openDeviceSetup}
         >
-          {safeUser.biometric_status === 'Locked' ? 'Details' : 'Set up'}
+          {resyncingDeviceBinding
+            ? 'Syncing…'
+            : needsServerSync
+              ? 'Complete binding'
+              : deviceBindingVerified
+                ? 'Details'
+                : 'Set up'}
         </button>
       </section>
+      {deviceBindingError && (
+        <p className="text-xs text-red-600 dark:text-red-400" role="alert">{deviceBindingError}</p>
+      )}
 
       <button
         type="button"

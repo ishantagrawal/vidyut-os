@@ -1008,8 +1008,8 @@ def test_android_ble_nonce_endpoint_e2e_creates_missing_replay_table_without_500
         """
         INSERT INTO attendance_v2_student_devices
             (college_id, student_id, webauthn_credential_id, public_key_cbor,
-             reference_face_embedding_enc, ble_secret_enc, locked_at, approved_by)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             reference_face_embedding_enc, embedding_model, ble_secret_enc, locked_at, approved_by)
+        VALUES (?, ?, ?, ?, ?, 'sface_yunet_v1', ?, ?, ?)
         """,
         (COLLEGE_ID, STUDENT_ID, key_id, spki_b64, ref_enc, ble_secret_enc, created_at, FACULTY_ID),
     )

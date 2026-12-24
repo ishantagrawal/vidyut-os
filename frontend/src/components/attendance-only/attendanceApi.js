@@ -25,17 +25,14 @@ export function isTransientRequestError(error) {
 
 export async function captureAlignedFaceImage(video, onStatus, signal) {
   onStatus('Loading the on-device face check…');
-  const [faceBiometrics, faceEmbedding] = await withRequestTimeout(
-    () => Promise.all([
-      import('../../utils/faceBiometrics'),
-      import('../../utils/faceEmbedding')
-    ]),
+  const faceBiometrics = await withRequestTimeout(
+    () => import('../../utils/faceBiometrics'),
     signal,
     30000,
     'Face verification resources took too long to load. Check your connection and try again.'
   );
-  const landmarks = await faceBiometrics.verifyLocalBlinkGesture(video, onStatus, signal);
-  return faceEmbedding.encodeAlignedFaceReference(video, landmarks);
+  await faceBiometrics.verifyActiveLiveness(video, onStatus, signal);
+  return faceBiometrics.encodeFaceCaptureFrame(video);
 }
 
 export async function withRequestTimeout(

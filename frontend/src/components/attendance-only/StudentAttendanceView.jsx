@@ -93,6 +93,7 @@ export function StudentAttendance({
   const [now, setNow] = useState(() => Date.now());
   const [selected, setSelected] = useState(null);
   const [checkIn, setCheckIn] = useState(null);
+  const [reenrollingFace, setReenrollingFace] = useState(false);
   const [enrolling, setEnrolling] = useState(enrollmentRequested);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
@@ -202,11 +203,10 @@ export function StudentAttendance({
     ? Math.max(0, Math.ceil((new Date(deviceStatus.enrollment_window_expires_at).getTime() - now) / 1000))
     : 0;
   useEffect(() => {
-    if (!activeSessions.length) return;
     void import('../../utils/faceBiometrics')
       .then((mod) => mod.prewarmFaceLandmarker?.())
       .catch(() => {});
-  }, [activeSessions.length]);
+  }, []);
   const downloadPersonalReport = async (event) => {
     event.preventDefault();
     if (downloadingPdf) return;
@@ -260,18 +260,29 @@ export function StudentAttendance({
           apiUrl={apiUrl}
           session={checkIn}
           user={user}
-          inline
+          autoStart
           onClose={() => setCheckIn(null)}
           onDone={(result) => {
             setCheckIn(null);
-            setMessage(result?.iosBleAdvertised
-              ? 'iPhone BLE proof broadcast for 5 seconds; attendance is recorded when the ESP32 uploads its batch.'
-              : 'Android BLE proof broadcast for 5 seconds; attendance is recorded when the ESP32 uploads its batch.');
+            if (result?.reenrolled) {
+              setMessage('Face profile updated for this device. Tap Check In Now to mark attendance.');
+            } else {
+              setMessage(result?.iosBleAdvertised
+                ? 'iPhone BLE proof broadcast for 5 seconds; attendance is recorded when the ESP32 uploads its batch.'
+                : 'Android BLE proof broadcast for 5 seconds; attendance is recorded when the ESP32 uploads its batch.');
+            }
             void refresh();
           }}
         />
       ) : (
-        <button type="button" className="av-st-check-in" onClick={() => setCheckIn(session)}>
+        <button
+          type="button"
+          className="av-st-check-in"
+          onClick={() => {
+            setReenrollingFace(false);
+            setCheckIn(session);
+          }}
+        >
           Check In Now
         </button>
       )}
@@ -330,6 +341,37 @@ export function StudentAttendance({
         </div>
       )}
       {message && <button className="av-message" onClick={() => setMessage('')}>{message} ×</button>}
+      {deviceStatus?.device_locked && deviceStatus?.face_reenrollment_required && !checkIn && (
+        <div className="av-enrollment-banner" role="region" aria-label="Face profile update required">
+          {reenrollingFace ? (
+            <AttendanceCheckIn
+              apiUrl={apiUrl}
+              session={null}
+              user={user}
+              mode="reenroll"
+              autoStart
+              onClose={() => setReenrollingFace(false)}
+              onDone={() => {
+                setReenrollingFace(false);
+                setMessage('Face profile updated for this device.');
+                void refresh();
+              }}
+            />
+          ) : (
+            <>
+              <div className="av-enrollment-banner-copy">
+                <strong>Face check upgrade required</strong>
+                <small>Look at the camera and blink or turn your head slightly to upgrade your face profile on this device.</small>
+              </div>
+              <div className="av-enrollment-banner-actions">
+                <button type="button" className="av-primary" onClick={() => setReenrollingFace(true)}>
+                  Update Face Profile
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
 
       {tab === 'class' ? (
         <>

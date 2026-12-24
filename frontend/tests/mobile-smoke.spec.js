@@ -1606,7 +1606,8 @@ test('Student Attendance tab shows one live card and inline face check flow', as
   await expect(page.getByRole('button', { name: 'Check In Now' })).toHaveCount(1);
   await page.getByRole('button', { name: 'Check In Now' }).click();
   await expect(page.getByText('Face check')).toBeVisible();
-  await expect(page.getByText('Blink once')).toBeVisible();
+  await expect(page.getByText('Look at the camera and blink or turn your head slightly')).toBeVisible();
+  await expect(page.getByText('Blink or turn head slightly')).toBeVisible();
   await expect(page.getByText('Verifying')).toBeVisible();
   await expect(page.getByText('Broadcasting to Room-101')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Cancel' })).toBeVisible();
@@ -1615,6 +1616,63 @@ test('Student Attendance tab shows one live card and inline face check flow', as
     await expectNoHorizontalOverflow(page);
     await expect(page.getByRole('button', { name: 'Hostel Attendance' })).toBeVisible();
   }
+});
+
+test('Active liveness triggers on eyeglass blink, 11deg head turn, or smile and rejects blur or low confidence', async ({ page }) => {
+  await page.goto('/app');
+  const outcome = await page.evaluate(async () => {
+    const { evaluateActiveLivenessFrame } = await import('/src/utils/faceBiometrics.js');
+    const makeLandmarks = (x = 0.5, y = 0.5) => {
+      const arr = Array.from({ length: 468 }, () => ({ x: 0.5, y: 0.5, z: 0 }));
+      arr[1] = { x, y, z: 0, presence: 0.95 };
+      arr[33] = { x: 0.4, y: 0.45, z: 0 };
+      arr[263] = { x: 0.6, y: 0.45, z: 0 };
+      return arr;
+    };
+    const makeFrame = ({ x = 0.5, y = 0.5, confidence = 0.95, yawDeg = 0, leftBlink = 0.1, rightBlink = 0.1, smileLeft = 0.05, smileRight = 0.05 } = {}) => {
+      const landmarks = makeLandmarks(x, y);
+      landmarks[1].presence = confidence;
+      const yawRad = (yawDeg * Math.PI) / 180;
+      return {
+        faceConfidence: confidence,
+        faceLandmarks: [landmarks],
+        faceBlendshapes: [{
+          categories: [
+            { categoryName: 'eyeBlinkLeft', score: leftBlink },
+            { categoryName: 'eyeBlinkRight', score: rightBlink },
+            { categoryName: 'mouthSmileLeft', score: smileLeft },
+            { categoryName: 'mouthSmileRight', score: smileRight },
+          ],
+        }],
+        facialTransformationMatrixes: [{
+          rows: 4,
+          columns: 4,
+          data: [
+            Math.cos(yawRad), 0, -Math.sin(yawRad), 0,
+            0, 1, 0, 0,
+            Math.sin(yawRad), 0, Math.cos(yawRad), 0,
+            0, 0, 0, 1,
+          ],
+        }],
+      };
+    };
+
+    const state = { eyesWereOpen: false, prevNose: null };
+    const neutral = evaluateActiveLivenessFrame(makeFrame(), state);
+    const blurred = evaluateActiveLivenessFrame(makeFrame({ x: 0.56, leftBlink: 0.6 }), state);
+    const lowConf = evaluateActiveLivenessFrame(makeFrame({ x: 0.56, confidence: 0.80, yawDeg: 15 }), state);
+    const blinkOk = evaluateActiveLivenessFrame(makeFrame({ x: 0.56, leftBlink: 0.38, rightBlink: 0.1 }), { eyesWereOpen: true, prevNose: { x: 0.56, y: 0.5 } });
+    const yawOk = evaluateActiveLivenessFrame(makeFrame({ x: 0.56, yawDeg: -11.5 }), { eyesWereOpen: false, prevNose: { x: 0.56, y: 0.5 } });
+    const smileOk = evaluateActiveLivenessFrame(makeFrame({ x: 0.56, smileLeft: 0.4, smileRight: 0.35 }), { eyesWereOpen: false, prevNose: { x: 0.56, y: 0.5 } });
+    return { neutral, blurred, lowConf, blinkOk, yawOk, smileOk };
+  });
+
+  expect(outcome.neutral.triggered).toBe(false);
+  expect(outcome.blurred).toEqual({ triggered: false, reason: 'motion_blur' });
+  expect(outcome.lowConf).toEqual({ triggered: false, reason: 'not_centered' });
+  expect(outcome.blinkOk).toMatchObject({ triggered: true, gesture: 'blink' });
+  expect(outcome.yawOk).toMatchObject({ triggered: true, gesture: 'head_turn' });
+  expect(outcome.smileOk).toMatchObject({ triggered: true, gesture: 'smile' });
 });
 
 test('Light and Dark theme switcher persists cleanly with zero console errors or horizontal overflow', async ({ page }) => {

@@ -537,6 +537,7 @@ class StartupResilienceTests(unittest.TestCase):
             "year": "NO", "division": "NO", "ble_nonce": "NO", "ble_nonce_expires_at": "NO",
         })
         existing_columns["attendance_v2_student_devices"]["ble_secret_enc"] = "NO"
+        existing_columns["attendance_v2_student_devices"]["embedding_model"] = "NO"
         existing_columns["attendance_v2_enrollment_windows"]["campaign_id"] = "NO"
 
         existing_indexes = {f"idx_{t}_college_id" for t in tenant_tables} | {
@@ -741,6 +742,7 @@ class StartupResilienceTests(unittest.TestCase):
             "year": "NO", "division": "NO", "ble_nonce": "NO", "ble_nonce_expires_at": "NO",
         })
         existing_columns["attendance_v2_student_devices"]["ble_secret_enc"] = "NO"
+        existing_columns["attendance_v2_student_devices"]["embedding_model"] = "NO"
         existing_columns["attendance_v2_enrollment_windows"]["campaign_id"] = "NO"
         existing_columns["attendance_v2_hostel_wing_members"]["hostel_block"] = "NO"
 

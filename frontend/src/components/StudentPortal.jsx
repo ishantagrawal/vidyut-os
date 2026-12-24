@@ -9,6 +9,11 @@ import {
   publishAttendanceSnapshot,
   refreshLiveSessionData,
 } from '../utils/liveSessionStore';
+import {
+  getLocalDeviceKey,
+  isServerDeviceBindingConfirmed,
+  resyncDeviceBinding,
+} from '../utils/deviceBinding';
 import StudentClassroomAttendance from './StudentClassroomAttendance';
 import usePortalBackNavigation from '../hooks/usePortalBackNavigation';
 import { ProgressBar, Sidebar, TabBar } from './ui/DesignSystem';
@@ -65,6 +70,9 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [settingsReturnPage, setSettingsReturnPage] = useState('home');
   const [deviceEnrollmentRequested, setDeviceEnrollmentRequested] = useState(false);
+  const [deviceKeyState, setDeviceKeyState] = useState({ userId: null, key: null, checked: false });
+  const [resyncingDeviceBinding, setResyncingDeviceBinding] = useState(false);
+  const [deviceBindingError, setDeviceBindingError] = useState('');
   const previousPageRef = useRef(page);
 
   const [calYear, setCalYear] = useState(() => new Date().getFullYear());
@@ -144,6 +152,23 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
   const showAttendance = modules?.attendance === true;
   const showAttendanceV2 = modules?.class_attendance === true || modules?.hostel_attendance === true;
   const showOutpass = modules?.gate_outpass === true;
+  const deviceKeyChecked = deviceKeyState.userId === safeUser.user_id && deviceKeyState.checked;
+  const localDeviceKey = deviceKeyState.userId === safeUser.user_id ? deviceKeyState.key : null;
+  const deviceBindingVerified = isServerDeviceBindingConfirmed(safeUser, localDeviceKey);
+
+  useEffect(() => {
+    let active = true;
+    getLocalDeviceKey()
+      .then((key) => {
+        if (active) setDeviceKeyState({ userId: safeUser.user_id, key, checked: true });
+      })
+      .catch((error) => {
+        if (!active) return;
+        setDeviceBindingError(error.message || 'Could not check this phone’s local device key.');
+        setDeviceKeyState({ userId: safeUser.user_id, key: null, checked: true });
+      });
+    return () => { active = false; };
+  }, [safeUser.user_id]);
 
   const visibleEvents = useMemo(
     () => data.events.filter((event) => event.status === 'Approved' || event.status === 'Completed'),
@@ -274,6 +299,22 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
     }
     setDeviceEnrollmentRequested(true);
     setPage('attendance_v2');
+  };
+  const handleDeviceBindingResync = async () => {
+    if (resyncingDeviceBinding) return;
+    setResyncingDeviceBinding(true);
+    setDeviceBindingError('');
+    try {
+      const binding = await resyncDeviceBinding({ apiUrl, user: safeUser });
+      onUserUpdate?.({
+        device_bound: binding.device_bound,
+        approved_device_key_id: binding.approved_device_key_id,
+      });
+    } catch (error) {
+      setDeviceBindingError(error.message || 'Could not verify this phone’s device binding.');
+    } finally {
+      setResyncingDeviceBinding(false);
+    }
   };
   const handleOverflowNavigation = (destination) => {
     setMoreMenuOpen(false);
@@ -571,7 +612,11 @@ export default function StudentPortal({ user, apiUrl, onUserUpdate, onLogout, mo
 
           {page === 'settings' && (
             <StudentSettingsView
-              safeUser={safeUser}
+              hasLocalDeviceKey={Boolean(localDeviceKey)}
+              deviceBindingVerified={deviceKeyChecked && deviceBindingVerified}
+              resyncingDeviceBinding={resyncingDeviceBinding}
+              deviceBindingError={deviceBindingError}
+              onResyncDeviceBinding={handleDeviceBindingResync}
               openDeviceSetup={openDeviceSetup}
               onLogout={onLogout}
             />

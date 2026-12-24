@@ -1,7 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { verifyLocalBlinkGesture } from '../utils/faceBiometrics';
-import { compressVideoTo160JpegDataUrl } from '../utils/cameraFrame';
-import { captureLivenessEmbedding, encodeAlignedFaceReference } from '../utils/faceEmbedding';
+import { FACE_CHECK_PROMPT_COPY } from '../utils/faceCheckCopy.js';
 import './LocalFaceCheckModal.css';
 
 export default function LocalFaceCheckModal({ onResult, purpose = 'attendance', challenge }) {
@@ -42,9 +40,16 @@ export default function LocalFaceCheckModal({ onResult, purpose = 'attendance', 
         }
         videoElement.srcObject = stream;
         await videoElement.play();
-        const liveness = purpose === 'attendance'
-          ? await captureLivenessEmbedding(videoElement, setStatus, controller.signal, challenge)
-          : await verifyLocalBlinkGesture(videoElement, setStatus, controller.signal);
+        let liveness;
+        let encodeFaceCaptureFrame;
+        if (purpose === 'attendance') {
+          const { captureLivenessEmbedding } = await import('../utils/faceEmbedding');
+          liveness = await captureLivenessEmbedding(videoElement, setStatus, controller.signal, challenge);
+        } else {
+          const faceBiometrics = await import('../utils/faceBiometrics');
+          encodeFaceCaptureFrame = faceBiometrics.encodeFaceCaptureFrame;
+          liveness = await faceBiometrics.verifyActiveLiveness(videoElement, setStatus, controller.signal);
+        }
         if (active) {
           if (!videoElement.videoWidth || !videoElement.videoHeight) {
             throw new Error('The camera did not provide a usable face frame. Try again.');
@@ -55,9 +60,9 @@ export default function LocalFaceCheckModal({ onResult, purpose = 'attendance', 
             onResultRef.current({ success: true, ...liveness });
             return;
           }
-          const imageBase64 = await compressVideoTo160JpegDataUrl(videoElement);
+          const imageBase64 = encodeFaceCaptureFrame(videoElement);
           const embeddingImageBase64 = purpose === 'enrollment'
-            ? encodeAlignedFaceReference(videoElement, liveness)
+            ? imageBase64
             : undefined;
           stream.getTracks().forEach((track) => track.stop());
           videoElement.srcObject = null;
@@ -86,7 +91,7 @@ export default function LocalFaceCheckModal({ onResult, purpose = 'attendance', 
           {purpose === 'enrollment' ? 'Enroll face verification' : purpose === 'return' ? 'Confirm your return' : 'Verify your identity'}
         </h2>
         <p>
-          Center your face and blink both eyes once. {purpose === 'attendance'
+          {FACE_CHECK_PROMPT_COPY}. {purpose === 'attendance'
             ? 'Live face frames stay on this device; a 128D embedding is sent securely for 1:1 verification.'
             : purpose === 'enrollment'
               ? 'One enrollment frame and its aligned crop are sent securely for'

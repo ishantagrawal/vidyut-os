@@ -19,13 +19,14 @@ import {
 } from '../../utils/deviceKey.js';
 import { computeBleRollId } from '../../utils/bleRollId.js';
 import { impactSuccess } from '../../utils/nativeFeedback';
-import { Icon } from '../ui/DesignSystem';
 import {
-  STATUS_POLL_TIMEOUT_MS,
+  FACE_CHECK_PROMPT_COPY,
+  FACE_VERIFIED_SENDING_COPY,
+} from '../../utils/faceCheckCopy.js';
+import {
   captureAlignedFaceImage,
   requestAttendanceApi,
   requestJson,
-  useDismissSheet,
 } from './attendanceApi';
 
 export function AttendanceCheckIn({
@@ -34,8 +35,8 @@ export function AttendanceCheckIn({
   user,
   onDone,
   onClose,
-  inline = false,
   autoStart = false,
+  mode = 'checkin',
   onBleStatusChange,
 }) {
   const videoRef = useRef(null);
@@ -48,65 +49,20 @@ export function AttendanceCheckIn({
   const prepareCheckInRef = useRef(null);
   const autoStartTriggeredRef = useRef(false);
   const isIos = Capacitor.getPlatform() === 'ios';
+  const isReenrollMode = mode === 'reenroll';
   const [cameraReady, setCameraReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [phase, setPhase] = useState('face');
   const [faceCaptured, setFaceCaptured] = useState(false);
-  const [faceStatus, setFaceStatus] = useState('Center your face and blink both eyes once.');
-  const [beaconStatus, setBeaconStatus] = useState(() => ({
-    state: isIos ? 'verified' : 'verifying',
-    beaconName: session.beacon?.name || session.class_group || 'Class'
-  }));
+  const [faceStatus, setFaceStatus] = useState(FACE_CHECK_PROMPT_COPY);
   const [bleStatus, setBleStatus] = useState(null);
-  const [showBleDiag, setShowBleDiag] = useState(false);
+  const [needsFaceUpgrade, setNeedsFaceUpgrade] = useState(isReenrollMode);
   const [error, setError] = useState('');
-  const dismissProps = useDismissSheet(onClose);
 
   const reportBleStatus = (next) => {
     setBleStatus(next);
     onBleStatusChange?.(next);
   };
-
-  useEffect(() => {
-    if (isIos) return undefined;
-    let active = true;
-    const verifyController = new AbortController();
-    const verifyBeacon = async () => {
-      try {
-        const sessions = await requestJson(apiUrl, '/student/open-sessions', {
-          signal: verifyController.signal,
-          timeoutMs: STATUS_POLL_TIMEOUT_MS,
-          retryOnTransient: true
-        });
-        if (!active || verifyController.signal.aborted) return;
-        const matched = Array.isArray(sessions)
-          ? sessions.find((item) => item.id === session.id)
-          : null;
-        const hasBeacon = Boolean(
-          matched && (
-            matched.beacon?.id
-            || matched.beacon?.name
-            || (Array.isArray(matched.beacons) && matched.beacons.length > 0)
-          )
-        );
-        setBeaconStatus({
-          state: hasBeacon ? 'verified' : 'unverified',
-          beaconName: matched?.beacon?.name || session.beacon?.name || session.class_group || 'Class'
-        });
-      } catch (verifyError) {
-        if (!active || verifyController.signal.aborted || verifyError?.name === 'AbortError') return;
-        setBeaconStatus((prev) => (prev.state === 'verified' ? prev : {
-          ...prev,
-          state: 'unverified'
-        }));
-      }
-    };
-    void verifyBeacon();
-    return () => {
-      active = false;
-      verifyController.abort();
-    };
-  }, [apiUrl, isIos, session.beacon?.name, session.class_group, session.id]);
 
   useEffect(() => {
     let active = true;
@@ -152,6 +108,37 @@ export function AttendanceCheckIn({
     };
   }, []);
 
+  const performFaceReenroll = async (controller) => {
+    const activeKey = getActiveDeviceKey();
+    const studentUpper = String(user?.user_id || user?.roll_number || user?.roll_no || '').trim().toUpperCase();
+    const alias = activeKey.alias || `vidyut-checkin-${studentUpper || 'student'}`;
+    if (!activeKey.keyId) {
+      throw new Error('Bound device key was not found on this phone. Ask Student Onboarding Staff to unlock enrollment.');
+    }
+    const nonce = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const challenge = `face-reenroll:${studentUpper}:${activeKey.keyId}:${nonce}`;
+    const signature = await signDeviceChallenge(alias, challenge);
+    await requestJson(apiUrl, '/device/face-reenroll', {
+      method: 'POST',
+      signal: controller.signal,
+      timeoutMs: 45000,
+      body: JSON.stringify({
+        challenge,
+        credential: {
+          id: alias,
+          key_id: activeKey.keyId,
+          signature,
+          type: 'ecdsa-device-key',
+        },
+        reference_image_base64: liveImageRef.current,
+      }),
+    });
+    setNeedsFaceUpgrade(false);
+    setFaceStatus('Face profile updated.');
+    liveImageRef.current = '';
+    onDone({ reenrolled: true });
+  };
+
   const requestBleTokenWithNonceRetry = async (controller, initialSession) => {
     let activeSession = initialSession;
     const activeKey = Capacitor.getPlatform() === 'android'
@@ -183,14 +170,11 @@ export function AttendanceCheckIn({
     const expiresMs = Date.parse(activeSession.nonce_expires_at || '');
     const remainingMs = Number.isFinite(expiresMs) ? expiresMs - Date.now() : NaN;
     if (!activeSession.current_nonce || (Number.isFinite(remainingMs) && remainingMs < 45000)) {
-      setFaceStatus('Refreshing session challenge…');
       activeSession = await fetchFreshSession();
     }
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      setFaceStatus("Signing attendance challenge with this device\u2019s key\u2026");
       const signature = await signDeviceChallenge(alias, activeSession.current_nonce);
-      setFaceStatus('Device key confirmed. Matching your face with the enrolled reference…');
       reportBleStatus({
         stage: 'token_request',
         pollStatus: attempt === 0 ? 'Requesting BLE token' : 'Retrying with fresh challenge',
@@ -214,11 +198,12 @@ export function AttendanceCheckIn({
       } catch (postError) {
         const msg = String(postError?.message || '').toLowerCase();
         const isExpiredChallenge = attempt === 0
-          && (postError?.status === 409 || msg.includes('challenge expired'));
+          && (postError?.status === 409 || msg.includes('challenge expired'))
+          && !msg.includes('re-enrollment')
+          && !msg.includes('upgraded');
         if (!isExpiredChallenge || controller.signal.aborted) {
           throw postError;
         }
-        setFaceStatus('Refreshing session challenge…');
         activeSession = await fetchFreshSession();
       }
     }
@@ -230,7 +215,6 @@ export function AttendanceCheckIn({
     if (!currentSession || !liveImageRef.current) return;
     try {
       const token = await requestBleTokenWithNonceRetry(controller, currentSession);
-      setFaceStatus('Face matched. Broadcasting the attendance proof…');
       const effectiveRollId = Number.isInteger(token.roll_id) ? token.roll_id : rollIdRef.current;
       const updateBleStatus = (next) => {
         const pollLabel = next.stage === 'advertising'
@@ -289,13 +273,21 @@ export function AttendanceCheckIn({
     checkInAbortRef.current = controller;
     setBusy(true);
     setFaceCaptured(false);
+    setFaceStatus(FACE_CHECK_PROMPT_COPY);
     setError('');
     reportBleStatus(null);
     let timedOut = false;
     try {
       liveImageRef.current = await captureAlignedFaceImage(videoRef.current, setFaceStatus, controller.signal);
       setFaceCaptured(true);
-      setFaceStatus('Blink confirmed. Checking the attendance session…');
+      setFaceStatus(FACE_VERIFIED_SENDING_COPY);
+
+      if (needsFaceUpgrade || isReenrollMode) {
+        setPhase('signing');
+        await performFaceReenroll(controller);
+        return;
+      }
+
       const currentSession = (await requestJson(apiUrl, '/student/open-sessions', {
         signal: controller.signal,
         timeoutMs: 15000,
@@ -303,18 +295,8 @@ export function AttendanceCheckIn({
       }))
         .find((item) => item.id === session.id);
       if (!currentSession) {
-        setBeaconStatus((prev) => ({ ...prev, state: 'unverified' }));
         throw new Error('This attendance session is no longer open.');
       }
-      setBeaconStatus({
-        state: (
-          isIos
-          || currentSession.beacon?.id
-          || currentSession.beacon?.name
-          || (Array.isArray(currentSession.beacons) && currentSession.beacons.length > 0)
-        ) ? 'verified' : 'unverified',
-        beaconName: currentSession.beacon?.name || currentSession.class_group || 'Class'
-      });
       const rollId = computeBleRollId(
         user?.roll_number ?? user?.roll_no ?? user?.user_id,
         user?.ble_roll_id ?? user?.roll_id
@@ -325,7 +307,6 @@ export function AttendanceCheckIn({
       currentSessionRef.current = currentSession;
       rollIdRef.current = rollId;
       setPhase('signing');
-      setFaceStatus('Face check passed. Signing attendance challenge…');
       reportBleStatus({
         stage: 'signing',
         rollId,
@@ -357,11 +338,15 @@ export function AttendanceCheckIn({
       currentSessionRef.current = null;
       if (!timedOut && !controller.signal.aborted) {
         const msg = extractErrorMessage(checkInError, 'Could not verify this check-in.');
+        if (checkInError?.status === 409 && (msg.toLowerCase().includes('re-enrollment') || msg.toLowerCase().includes('upgraded'))) {
+          setNeedsFaceUpgrade(true);
+        }
         setError(msg);
         reportBleStatus({ stage: 'error', started: false, pollStatus: 'Failed', error: msg });
       }
       setFaceCaptured(false);
       setPhase('face');
+      setFaceStatus(FACE_CHECK_PROMPT_COPY);
     } finally {
       if (bleTimeoutRef.current !== null) {
         window.clearTimeout(bleTimeoutRef.current);
@@ -382,316 +367,95 @@ export function AttendanceCheckIn({
     void prepareCheckInRef.current?.();
   }, [autoStart, cameraReady]);
 
-  /* ── derive a smooth ring progress per phase ── */
-  const ringProgress = busy
-    ? 0.75                       // indeterminate pulse feel
-    : phase === 'signing'
-      ? 1.0                      // face done → full ring
-      : cameraReady
-        ? 0.33                   // camera live → 1/3 filled
-        : 0.0;
-
-  /* SVG ring maths */
-  const R = 108;                 // radius inside the 240 px viewfinder
-  const C = 2 * Math.PI * R;    // circumference ≈ 678.6
-
-  if (inline) {
-    const roomName = session.room_code || session.beacon?.name || 'classroom';
-    const isBroadcasting = bleStatus?.stage === 'advertising';
-    const currentStep = isBroadcasting ? 3 : busy && (faceCaptured || phase === 'signing') ? 2 : 1;
-    const steps = [
-      { number: 1, label: 'Blink once' },
+  const roomName = session?.room_code || session?.beacon?.name || 'classroom';
+  const isBroadcasting = bleStatus?.stage === 'advertising';
+  const currentStep = isBroadcasting ? 3 : busy && (faceCaptured || phase === 'signing') ? 2 : 1;
+  const steps = isReenrollMode || needsFaceUpgrade
+    ? [
+      { number: 1, label: 'Blink or turn head slightly' },
+      { number: 2, label: 'Updating face profile' },
+    ]
+    : [
+      { number: 1, label: 'Blink or turn head slightly' },
       { number: 2, label: 'Verifying' },
       { number: 3, label: `Broadcasting to ${roomName}` },
     ];
-    return (
-      <div className="av-face-check">
-        <div className="mb-3 flex items-center justify-between gap-3">
-          <p className="text-sm font-semibold text-[var(--text-primary)]">Face check</p>
-          <button
-            type="button"
-            onClick={onClose}
-            className="shrink-0 rounded-full px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
-          >
-            Cancel
-          </button>
-        </div>
-        <div className="flex items-center gap-4">
-          <div className="av-face-camera">
-            <video
-              ref={videoRef}
-              autoPlay
-              playsInline
-              muted
-              data-testid="av-camera-video"
-              className="h-full w-full object-cover"
-              style={{ transform: 'scaleX(-1)' }}
-            />
-            <span className="av-face-camera-oval" />
-          </div>
-          <div className="min-w-0 flex-1">
-            <ol className="av-face-steps" aria-label="Face check progress" aria-live="polite">
-              {steps.map((step) => (
-                <li
-                  key={step.number}
-                  className={step.number < currentStep ? 'is-complete' : step.number === currentStep ? 'is-current' : ''}
-                >
-                  <span>{step.number}</span>
-                  <span>{step.label}</span>
-                  {step.number === 3 && isBroadcasting && (
-                    <small>{bleStatus.remainingSeconds ?? 5}s</small>
-                  )}
-                </li>
-              ))}
-            </ol>
-            <p className="sr-only" role="status" aria-live="polite">{faceStatus}</p>
-          </div>
-        </div>
-        {error && <p className="mt-3 text-xs text-rose-600 dark:text-rose-400" role="alert">{error}</p>}
-        <button
-          type="button"
-          onClick={prepareCheckIn}
-          disabled={busy || !cameraReady}
-          aria-live="polite"
-          className="mt-4 flex min-h-12 w-full items-center justify-center gap-2 rounded-full bg-[#0F172A] px-4 text-sm font-semibold text-white transition-all disabled:cursor-wait disabled:opacity-80 dark:bg-emerald-500 dark:text-slate-950"
-        >
-          {busy && (
-            <span
-              aria-hidden="true"
-              className={`h-5 w-5 shrink-0 rounded-full ${isBroadcasting ? '' : 'animate-spin border-2 border-current border-r-transparent'}`}
-              style={isBroadcasting ? {
-                background: `conic-gradient(#34d399 ${((5 - (bleStatus.remainingSeconds ?? 5)) / 5) * 100}%, transparent 0)`,
-                mask: 'radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1px))',
-              } : undefined}
-            />
-          )}
-          <span>{busy ? 'Please wait…' : !cameraReady ? 'Starting camera…' : error ? 'Try again' : 'Blink once to start'}</span>
-        </button>
-      </div>
-    );
-  }
 
   return (
-    <div className="av-checkin-screen">
-      {/* ── top bar ── */}
-      <header className="av-checkin-header">
-        <button type="button" className="av-checkin-back" onClick={onClose} aria-label="Back to attendance">
-          <Icon name="arrow" size={20} />
-        </button>
-        <span className="av-checkin-title-bar">Mark attendance</span>
-      </header>
-
-      {/* ── session pill ── */}
-      <div className="av-live-badge">
-        <i className="av-live-dot" />
-        <span>
-          {session.course_code || session.wing_name}
-          {(session.beacon?.name || session.class_group) && ' · '}
-          {session.beacon?.name || session.class_group || ''}
-        </span>
-      </div>
-
-      {/* ── camera viewfinder with progress ring ── */}
-      <div className="av-viewfinder-wrap">
-        {/* SVG progress ring rendered on top of the circular camera crop */}
-        <svg
-          className="av-ring-svg"
-          viewBox="0 0 240 240"
-          aria-hidden="true"
-        >
-          {/* faint track */}
-          <circle
-            cx="120" cy="120" r={R}
-            fill="none"
-            stroke="rgba(255,255,255,0.12)"
-            strokeWidth="3"
-          />
-          {/* coloured progress arc */}
-          <circle
-            className={`av-ring-arc${busy ? ' is-spinning' : ''}`}
-            cx="120" cy="120" r={R}
-            fill="none"
-            stroke={phase === 'signing' && !busy ? '#34d399' : '#6366f1'}
-            strokeWidth="3"
-            strokeLinecap="round"
-            strokeDasharray={C}
-            strokeDashoffset={C * (1 - ringProgress)}
-            style={{ transition: 'stroke-dashoffset 0.6s cubic-bezier(.4,0,.2,1), stroke 0.4s' }}
-          />
-        </svg>
-
-        {/* circular camera crop */}
-        <div className={`av-checkin-camera${cameraReady ? ' is-ready' : ''}`}>
-          <video ref={videoRef} autoPlay playsInline muted data-testid="av-camera-video" />
-          {/* oval face guide overlay */}
-          <div className="av-face-oval" aria-hidden="true">
-            <svg viewBox="0 0 160 200" fill="none">
-              <ellipse
-                cx="80" cy="100" rx="58" ry="76"
-                stroke="rgba(255,255,255,0.45)"
-                strokeWidth="1.5"
-                strokeDasharray="6 5"
-              />
-            </svg>
-          </div>
-          {/* subtle corner brackets */}
-          <span className="av-corner av-corner--tl" aria-hidden="true" />
-          <span className="av-corner av-corner--tr" aria-hidden="true" />
-          <span className="av-corner av-corner--bl" aria-hidden="true" />
-          <span className="av-corner av-corner--br" aria-hidden="true" />
-        </div>
-      </div>
-
-      {/* ── instruction text ── */}
-      <div className="av-checkin-hint">
-        <h1 id="av-checkin-title">
-          {busy
-            ? (phase === 'signing' ? 'Signing with device key…' : 'Scanning…')
-            : phase === 'signing'
-              ? 'Face verified'
-              : cameraReady
-                ? 'Blink once to verify'
-                : 'Starting camera…'}
-        </h1>
-        <p>
-          {busy
-            ? (faceStatus || 'Please wait…')
-            : phase === 'signing'
-              ? 'Device signature confirmed. Submitting attendance…'
-              : 'Hold your phone at eye level and keep your face in the oval.'}
-        </p>
-      </div>
-
-      {/* ── bottom verification card ── */}
-      <section
-        className="av-checkin-panel"
-        role="region"
-        aria-labelledby="av-checkin-title"
-        {...dismissProps}
-      >
-        {/* drag handle */}
-        <div className="av-panel-handle" aria-hidden="true" />
-
-        {/* step rows */}
-        <div className="av-step-row">
-          <span className={`av-step-icon${cameraReady ? ' is-done' : ''}`} aria-hidden="true">
-            {cameraReady ? <Icon name="check" size={14} /> : <span className="av-step-spinner" />}
-          </span>
-          <div>
-            <strong>Device verified</strong>
-            <small>{cameraReady ? 'This phone is linked to your account' : 'Starting secure camera check'}</small>
-          </div>
-        </div>
-
-        <div className="av-step-row">
-          <span
-            className={`av-step-icon${
-              beaconStatus.state === 'verified'
-                ? ' is-done'
-                : beaconStatus.state === 'verifying'
-                  ? ' is-active'
-                  : ''
-            }`}
-            aria-hidden="true"
-          >
-            {beaconStatus.state === 'verified'
-              ? <Icon name="check" size={14} />
-              : beaconStatus.state === 'verifying'
-                ? <span className="av-step-spinner" />
-                : <Icon name="bell" size={14} />}
-          </span>
-          <div>
-            <strong>
-              {isIos
-                ? 'iPhone online check-in'
-                : beaconStatus.state === 'verified'
-                  ? `In ${beaconStatus.beaconName}`
-                  : `Checking ${beaconStatus.beaconName}`}
-            </strong>
-            <small>
-              {isIos
-                ? 'Token issued after device-key verification'
-                : beaconStatus.state === 'verified'
-                  ? 'Class beacon found nearby'
-                  : beaconStatus.state === 'verifying'
-                    ? 'Verifying active session & room beacon…'
-                    : 'Waiting for session beacon confirmation'}
-            </small>
-          </div>
-          {beaconStatus.state === 'verified' && (
-            <span className="av-beacon-bars" aria-hidden="true">
-              <span style={{ height: 8 }} />
-              <span style={{ height: 13 }} />
-              <span style={{ height: 18 }} />
-              <span style={{ height: 24, opacity: 0.4 }} />
-            </span>
-          )}
-        </div>
-
-        <div className="av-step-row">
-          <span className={`av-step-icon${phase === 'signing' ? ' is-done' : busy ? ' is-active' : ''}`} aria-hidden="true">
-            {phase === 'signing'
-              ? <Icon name="check" size={14} />
-              : busy
-                ? <span className="av-step-spinner" />
-                : null}
-          </span>
-          <div>
-            <strong>{phase === 'signing' ? 'Face verified' : 'Face check'}</strong>
-            <small>{faceStatus || (phase === 'signing' ? 'Blink confirmed' : 'Looking for a blink')}</small>
-          </div>
-        </div>
-
-        {bleStatus && (
-          <div className="av-ble-diag-wrap">
-            <button
-              type="button"
-              className="av-ble-diag-toggle"
-              aria-expanded={showBleDiag}
-              onClick={() => setShowBleDiag((open) => !open)}
-            >
-              <span>BLE diagnostics ({bleStatus.pollStatus || bleStatus.stage})</span>
-              <span>{showBleDiag ? 'Hide' : 'Details'}</span>
-            </button>
-            {showBleDiag && (
-              <div className="av-ble-diag" role="status" aria-live="polite" data-testid="av-ble-diag">
-                <div><span>Roll ID</span><strong className="av-tabular">{bleStatus.rollId ?? '--'}</strong></div>
-                <div><span>Nonce</span><strong className="av-tabular">{bleStatus.sessionNonce || '--'}</strong></div>
-                <div>
-                  <span>BLE Advertiser</span>
-                  <strong>
-                    {bleStatus.error
-                      ? `Failed: ${bleStatus.error}`
-                      : bleStatus.started
-                        ? 'Started'
-                        : bleStatus.stage === 'starting_advertising'
-                          ? 'Starting…'
-                          : 'Pending'}
-                  </strong>
-                </div>
-                <div><span>Status</span><strong>{bleStatus.pollStatus || bleStatus.stage}</strong></div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {error && <p className="av-error" role="alert">{error}</p>}
-
-        {/* CTA button – single step now that signing is automatic */}
+    <div className="av-face-check">
+      <div className="mb-3 flex items-center justify-between gap-3">
+        <p className="text-sm font-semibold text-[var(--text-primary)]">Face check</p>
         <button
-          className="av-checkin-cta"
-          disabled={busy || !cameraReady}
-          onClick={prepareCheckIn}
-          data-testid="av-checkin-face-btn"
+          type="button"
+          onClick={onClose}
+          className="shrink-0 rounded-full px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
         >
-          {busy ? (phase === 'signing' ? 'Broadcasting BLE…' : 'Scanning…') : error ? 'Retry' : 'Begin face check'}
+          Cancel
         </button>
-
-        <p className="av-checkin-manual">
-          <Icon name="file" size={15} />
-          Phone issue? Ask your faculty or Warden to mark you manually.
-        </p>
-      </section>
+      </div>
+      <p className="mb-3 text-xs font-medium text-[var(--text-secondary)]" role="status" aria-live="polite">
+        {faceStatus}
+      </p>
+      <div className="flex items-center gap-4">
+        <div className="av-face-camera">
+          <video
+            ref={videoRef}
+            autoPlay
+            playsInline
+            muted
+            data-testid="av-camera-video"
+            className="h-full w-full object-cover"
+            style={{ transform: 'scaleX(-1)' }}
+          />
+          <span className="av-face-camera-oval" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <ol className="av-face-steps" aria-label="Face check progress" aria-live="polite">
+            {steps.map((step) => (
+              <li
+                key={step.number}
+                className={step.number < currentStep ? 'is-complete' : step.number === currentStep ? 'is-current' : ''}
+              >
+                <span>{step.number}</span>
+                <span>{step.label}</span>
+                {step.number === 3 && isBroadcasting && (
+                  <small>{bleStatus.remainingSeconds ?? 5}s</small>
+                )}
+              </li>
+            ))}
+          </ol>
+        </div>
+      </div>
+      {error && <p className="mt-3 text-xs text-rose-600 dark:text-rose-400" role="alert">{error}</p>}
+      <button
+        type="button"
+        onClick={prepareCheckIn}
+        disabled={busy || !cameraReady}
+        aria-live="polite"
+        className="mt-4 flex min-h-12 w-full items-center justify-center gap-2 rounded-full bg-[#0F172A] px-4 text-sm font-semibold text-white transition-all disabled:cursor-wait disabled:opacity-80 dark:bg-emerald-500 dark:text-slate-950"
+      >
+        {busy && (
+          <span
+            aria-hidden="true"
+            className={`h-5 w-5 shrink-0 rounded-full ${isBroadcasting ? '' : 'animate-spin border-2 border-current border-r-transparent'}`}
+            style={isBroadcasting ? {
+              background: `conic-gradient(#34d399 ${((5 - (bleStatus.remainingSeconds ?? 5)) / 5) * 100}%, transparent 0)`,
+              mask: 'radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1px))',
+            } : undefined}
+          />
+        )}
+        <span>
+          {busy
+            ? (faceCaptured || phase === 'signing' ? FACE_VERIFIED_SENDING_COPY : 'Checking face…')
+            : !cameraReady
+              ? 'Starting camera…'
+              : needsFaceUpgrade
+                ? 'Update Face Profile'
+                : error
+                  ? 'Try again'
+                  : 'Start face check'}
+        </span>
+      </button>
     </div>
   );
 }
